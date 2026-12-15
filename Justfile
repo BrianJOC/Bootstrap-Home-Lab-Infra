@@ -23,6 +23,7 @@ test-release-check:
     bin/python scripts/test-dev-authorized.py
     bin/python scripts/test-gitops-guest-merge-unit.py
     bin/python scripts/test-gitops-guest-authentik-unit.py
+    bin/python scripts/test-guest-bootstrap-unit.py
 
 # Use Hermit's pinned Python/uv to create the Python test environment.
 dev-setup:

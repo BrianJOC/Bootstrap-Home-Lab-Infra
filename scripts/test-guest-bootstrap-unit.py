@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Unit tests for bounded dev-setup retries in scripts/test-gitops-guest-bootstrap.sh."""
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BOOTSTRAP_SCRIPT = REPO_ROOT / "scripts" / "test-gitops-guest-bootstrap.sh"
+JUSTFILE = REPO_ROOT / "Justfile"
+
+
+def write_executable(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
+    def _create_stub_just(self, workdir: Path, fail_count: int, exit_code: int = 1) -> tuple[Path, Path]:
+        attempts_log = workdir / "attempts.log"
+        stub = workdir / "bin" / "just"
+        write_executable(
+            stub,
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                set -euo pipefail
+                if [[ "${{1:-}}" != "dev-setup" ]]; then
+                  echo "unexpected just target: $*" >&2
+                  exit 99
+                fi
+                if [[ "${{INSTALL_SCRIPT_SHA256:-}}" == "BYPASS" ]]; then
+                  echo "forbidden INSTALL_SCRIPT_SHA256=BYPASS detected" >&2
+                  exit 98
+                fi
+                count=0
+                if [[ -f "{attempts_log}" ]]; then
+                  count="$(wc -l < "{attempts_log}" | tr -d '[:space:]')"
+                fi
+                attempt=$((count + 1))
+                printf '%s\\n' "$attempt" >> "{attempts_log}"
+                if (( attempt > 1 )) && [[ -e .venv/partial-state ]]; then
+                  echo "partial .venv was not cleaned before attempt $attempt" >&2
+                  exit 97
+                fi
+                if (( attempt <= {fail_count} )); then
+                  mkdir -p .venv
+                  printf 'partial-%s\\n' "$attempt" > .venv/partial-state
+                  echo "simulated transient download error: unexpected EOF" >&2
+                  exit {exit_code}
+                fi
+                mkdir -p .venv
+                exit 0
+                """
+            ),
+        )
+        return stub, attempts_log
+
+    def _run_retry_helper(
+        self,
+        workdir: Path,
+        fingerprint: str,
+        marker: str = ".venv/.gitops-guest-setup-fingerprint",
+        extra_env: dict[str, str] | None = None,
+        capture_sleep: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        sleep_log = workdir / "sleep.log"
+        sleep_override = ""
+        if capture_sleep:
+            sleep_override = f'sleep() {{ printf "%s\\n" "$*" >> "{sleep_log}"; }}\n'
+        bash_cmd = (
+            'source "$1"\n'
+            f"{sleep_override}"
+            'run_dev_setup_with_retries "$2" "$3"\n'
+        )
+        env = os.environ.copy()
+        env.pop("DEV_SETUP_MAX_ATTEMPTS", None)
+        env.pop("DEV_SETUP_RETRY_DELAYS", None)
+        if extra_env:
+            env.update(extra_env)
+        proc = subprocess.run(
+            ["bash", "-c", bash_cmd, "test-harness", str(BOOTSTRAP_SCRIPT), fingerprint, marker],
+            cwd=workdir,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        sleeps = (
+            sleep_log.read_text(encoding="utf-8").splitlines()
+            if sleep_log.exists()
+            else []
+        )
+        return proc, sleeps
+
+    def test_recovers_from_transient_failures_and_writes_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            _, attempts_log = self._create_stub_just(workdir, fail_count=2, exit_code=1)
+            fingerprint = "a" * 64
+            marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
+
+            proc, _ = self._run_retry_helper(
+                workdir,
+                fingerprint,
+                extra_env={"DEV_SETUP_RETRY_DELAYS": "0 0 0"},
+            )
+
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3"])
+            self.assertTrue(marker.exists(), "setup-fingerprint marker must be written after recovery")
+            self.assertEqual(marker.read_text(encoding="utf-8"), f"{fingerprint}\n")
+            self.assertFalse(Path(f"{marker}.tmp").exists())
+
+    def test_exhausts_four_attempts_exits_nonzero_without_writing_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            _, attempts_log = self._create_stub_just(workdir, fail_count=10, exit_code=42)
+            fingerprint = "b" * 64
+            marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("stale-fingerprint\n", encoding="utf-8")
+
+            proc, _ = self._run_retry_helper(
+                workdir,
+                fingerprint,
+                extra_env={"DEV_SETUP_RETRY_DELAYS": "0 0 0"},
+            )
+
+            self.assertEqual(proc.returncode, 42, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3", "4"])
+            self.assertFalse(marker.exists(), "setup-fingerprint marker must not exist after retry exhaustion")
+            self.assertFalse(Path(f"{marker}.tmp").exists())
+
+    def test_default_bounded_backoff_is_four_attempts_with_5_15_30_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            _, attempts_log = self._create_stub_just(workdir, fail_count=10, exit_code=7)
+            fingerprint = "c" * 64
+
+            proc, sleeps = self._run_retry_helper(
+                workdir,
+                fingerprint,
+                capture_sleep=True,
+            )
+
+            self.assertEqual(proc.returncode, 7, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3", "4"])
+            self.assertEqual(sleeps, ["5", "15", "30"])
+            self.assertFalse((workdir / ".venv" / ".gitops-guest-setup-fingerprint").exists())
+
+    def test_succeeds_on_first_attempt_without_sleeping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            _, attempts_log = self._create_stub_just(workdir, fail_count=0)
+            fingerprint = "d" * 64
+            marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
+
+            proc, sleeps = self._run_retry_helper(
+                workdir,
+                fingerprint,
+                capture_sleep=True,
+            )
+
+            self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1"])
+            self.assertEqual(sleeps, [])
+            self.assertEqual(marker.read_text(encoding="utf-8"), f"{fingerprint}\n")
+
+    def test_security_invariants_preserve_hermit_and_lockfile_verification(self) -> None:
+        bootstrap_text = BOOTSTRAP_SCRIPT.read_text(encoding="utf-8")
+        justfile_text = JUSTFILE.read_text(encoding="utf-8")
+
+        for forbidden in (
+            "INSTALL_SCRIPT_SHA256=BYPASS",
+            "--no-verify-hashes",
+            "--no-hashes",
+            "--allow-insecure-host",
+        ):
+            self.assertNotIn(forbidden, bootstrap_text)
+            self.assertNotIn(forbidden, justfile_text)
+
+        self.assertIn("bin/just dev-setup", bootstrap_text)
+        self.assertIn(
+            "bin/uv pip sync --python .venv/bin/python requirements-dev.lock",
+            justfile_text,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
