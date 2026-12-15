@@ -31,7 +31,7 @@ dev-setup:
     bin/uv pip sync --python .venv/bin/python requirements-dev.lock
     ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local" \
       .venv/bin/ansible-galaxy collection install \
-      -r ansible/requirements.yml -p ansible/collections --force
+      -r ansible/requirements.yml -p ansible/collections
 
 # Refresh the hashed Python dependency lock with Hermit's pinned Python and uv.
 dev-lock:

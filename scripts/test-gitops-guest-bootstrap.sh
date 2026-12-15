@@ -3,24 +3,25 @@
 # own isolated bootstrap controller. No administrator-laptop secrets are used.
 set -Eeuo pipefail
 
+compute_setup_fingerprint() {
+  (
+    export LC_ALL=C
+    sha256sum requirements-dev.in requirements-dev.lock \
+      ansible/requirements.yml bin/hermit.hcl bin/.*.pkg Justfile | sha256sum | awk '{print $1}'
+  )
+}
+
 run_dev_setup_with_retries() {
-  local setup_fingerprint="$1"
+  local setup_fingerprint="${1:-}"
   local setup_marker="${2:-.venv/.gitops-guest-setup-fingerprint}"
-  local max_attempts="${DEV_SETUP_MAX_ATTEMPTS:-4}"
-  local retry_delays_raw="${DEV_SETUP_RETRY_DELAYS:-5 15 30}"
-  local -a retry_delays=()
-  local delay_count=0
+  local max_attempts=4
+  local -a retry_delays=(5 15 30)
   local attempt=1
   local exit_code=0
 
-  if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
-    echo "invalid DEV_SETUP_MAX_ATTEMPTS: $max_attempts" >&2
+  if [[ -z "$setup_fingerprint" ]]; then
+    echo "setup_fingerprint must not be empty" >&2
     return 2
-  fi
-
-  if [[ -n "$retry_delays_raw" ]]; then
-    IFS=' ' read -r -a retry_delays <<< "$retry_delays_raw"
-    delay_count="${#retry_delays[@]}"
   fi
 
   rm -f "$setup_marker" "$setup_marker.tmp"
@@ -43,23 +44,9 @@ run_dev_setup_with_retries() {
       return "$exit_code"
     fi
 
-    local delay_index=$(( attempt - 1 ))
-    local delay=30
-    if (( delay_index < delay_count )); then
-      delay="${retry_delays[$delay_index]}"
-    elif (( delay_count > 0 )); then
-      delay="${retry_delays[$(( delay_count - 1 ))]}"
-    fi
-
-    if ! [[ "$delay" =~ ^[0-9]+$ ]]; then
-      echo "invalid DEV_SETUP_RETRY_DELAYS entry: $delay" >&2
-      return 2
-    fi
-
+    local delay="${retry_delays[$(( attempt - 1 ))]}"
     echo "dev-setup attempt ${attempt}/${max_attempts} failed (exit ${exit_code}); retrying in ${delay}s" >&2
-    if (( delay > 0 )); then
-      sleep "$delay"
-    fi
+    sleep "$delay"
     attempt=$(( attempt + 1 ))
   done
 
@@ -114,8 +101,7 @@ EOF
   # Keep the expensive pinned Python and Ansible collection setup across stage
   # retries. Rebuild it whenever any dependency input or Hermit pin changes, or
   # when a required part of the environment is missing.
-  setup_fingerprint="$(sha256sum requirements-dev.in requirements-dev.lock \
-    ansible/requirements.yml bin/hermit.hcl bin/.*.pkg Justfile | sha256sum | awk '{print $1}')"
+  setup_fingerprint="$(compute_setup_fingerprint)"
   setup_marker=.venv/.gitops-guest-setup-fingerprint
   setup_is_current=false
   if [[ -f "$setup_marker" ]] && [[ "$(cat "$setup_marker")" == "$setup_fingerprint" ]] && \

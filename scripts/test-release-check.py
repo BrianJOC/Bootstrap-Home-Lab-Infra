@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -369,14 +370,13 @@ class ReleaseTests(unittest.TestCase):
                     self.assertNotEqual(release.toolchain_setup_fingerprint(root), expected)
                     (root / rel).write_bytes(original)
 
-        # Verify against real repository sha256sum pipeline from scripts/test-gitops-guest-bootstrap.sh.
+        # Verify directly against compute_setup_fingerprint in scripts/test-gitops-guest-bootstrap.sh.
         real_fp = release.toolchain_setup_fingerprint()
-        cmd = (
-            "sha256sum requirements-dev.in requirements-dev.lock "
-            "ansible/requirements.yml bin/hermit.hcl bin/.*.pkg Justfile "
-            "| sha256sum | awk '{print $1}'"
-        )
-        shell_fp = subprocess.check_output(["bash", "-euo", "pipefail", "-c", cmd], cwd=release.ROOT, text=True).strip()
+        shell_fp = subprocess.check_output(
+            ["bash", "-euo", "pipefail", "-c", 'source scripts/test-gitops-guest-bootstrap.sh && compute_setup_fingerprint'],
+            cwd=release.ROOT,
+            text=True,
+        ).strip()
         self.assertEqual(real_fp, shell_fp)
 
     def test_toolchain_cache_hit_verifies_sha256_and_extracts_allowlisted_targets(self):
@@ -388,6 +388,10 @@ class ReleaseTests(unittest.TestCase):
             guest_root = guest_home / "bootstrap-gitops-test"
             guest_home.mkdir()
             guest_root.mkdir()
+            guest_scripts = guest_root / "scripts"
+            guest_scripts.mkdir()
+            shutil.copy2(release.ROOT / "scripts/release-check.py", guest_scripts / "release-check.py")
+            shutil.copy2(release.ROOT / "scripts/dev-authorized.py", guest_scripts / "dev-authorized.py")
             archive = out_dir / "guest-toolchain-cache" / f"aarch64-{fp}.tar.gz"
             self._write_cache_archive(
                 archive,
@@ -415,6 +419,7 @@ class ReleaseTests(unittest.TestCase):
                     seen_commands.append(argv)
                     env = os.environ.copy()
                     env["HOME"] = str(guest_home)
+                    env["PATH"] = f"{Path(sys.executable).parent}:{env.get('PATH', '')}"
                     result = subprocess.run(argv, stdin=stdin, env=env, capture_output=True)
                     status = "PASS" if result.returncode == 0 else "FAIL"
                     self.record(name, status, "command completed" if status == "PASS" else result.stderr.decode(errors="replace"))
@@ -433,7 +438,8 @@ class ReleaseTests(unittest.TestCase):
 
             self.assertTrue(restored)
             self.assertEqual(len(seen_commands), 1)
-            self.assertIn('filter="data"', " ".join(seen_commands[0]))
+            self.assertIn("cache-extract", " ".join(seen_commands[0]))
+            self.assertIn('filter="data"', (release.ROOT / "scripts/release-check.py").read_text())
             self.assertEqual((guest_home / ".cache/hermit/pkg/python3/bin/python3.12").read_text(), "py-bin")
             self.assertEqual(os.readlink(guest_home / ".cache/hermit/pkg/python3/bin/python3"), "python3.12")
             self.assertEqual((guest_home / ".cache/uv/archive-v0/wheel.whl").read_text(), "uv-wheel")
@@ -507,6 +513,10 @@ class ReleaseTests(unittest.TestCase):
                 guest_home / ".cache/uv/wheels/pkg.whl": "wheel",
                 guest_root / "ansible/collections/ansible_collections/ansible/posix/META/runtime.yml": "meta: 1\n",
             }
+            guest_scripts = guest_root / "scripts"
+            guest_scripts.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(release.ROOT / "scripts/release-check.py", guest_scripts / "release-check.py")
+            shutil.copy2(release.ROOT / "scripts/dev-authorized.py", guest_scripts / "dev-authorized.py")
             forbidden_files = {
                 guest_root / ".env": "CF_DNS_API_TOKEN=secret\n",
                 guest_root / "test/.env": "BOOTSTRAP_ADMIN_PASSWORD=secret\n",
@@ -515,6 +525,8 @@ class ReleaseTests(unittest.TestCase):
                 guest_home / "gitops-test-vault-init.json": "{\"root_token\":\"s.secret\"}\n",
                 guest_root / "terraform/main.tfstate": "{\"serial\":1}\n",
                 guest_root / "terraform/main.tfstate.backup": "{\"serial\":0}\n",
+                guest_home / ".cache/hermit/leaked.tfplan": "plan-bytes\n",
+                guest_home / ".cache/uv/leaked.tfvars": "token=secret\n",
                 guest_root / "logs/release-check/run.log": "log-line\n",
                 guest_root / ".venv/bin/python": "host-incompatible-venv\n",
             }
@@ -534,6 +546,7 @@ class ReleaseTests(unittest.TestCase):
             def fake_capture(argv, stdout_path, stderr_log, timeout):
                 env = os.environ.copy()
                 env["HOME"] = str(guest_home)
+                env["PATH"] = f"{Path(sys.executable).parent}:{env.get('PATH', '')}"
                 with stdout_path.open("wb") as out_f, stderr_log.open("wb") as err_f:
                     stdout_path.chmod(0o600)
                     stderr_log.chmod(0o600)
@@ -574,7 +587,7 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn(".cache/uv/wheels/pkg.whl", names)
             self.assertIn("ansible/collections/ansible_collections/ansible/posix/META/runtime.yml", names)
             self.assertNotIn(".cache/hermit/escape-link", names)
-            for forbidden in (".env", "test/keys", "vault-init.json", "tfstate", "logs", ".venv"):
+            for forbidden in (".env", "test/keys", "vault-init.json", "tfstate", ".tfplan", ".tfvars", "logs", ".venv"):
                 self.assertFalse(any(forbidden in n for n in names), f"forbidden path {forbidden} leaked into {names}")
 
     def test_export_toolchain_cache_rejects_untrusted_guest_archive_members(self):

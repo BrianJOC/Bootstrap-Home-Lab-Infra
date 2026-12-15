@@ -16,8 +16,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import shutil
 import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -62,6 +64,17 @@ TOOLCHAIN_CACHE_FORBIDDEN_NAMES = frozenset({
     "test_id_ed25519.pub",
     "config.yaml",
 })
+TOOLCHAIN_CACHE_FORBIDDEN_SUFFIXES = (".tfstate", ".tfplan", ".tfvars", ".pem", ".key")
+
+
+def _guest_timeout_command(command, timeout):
+    # GNU timeout runs inside Linux too: losing SSH must not leave an
+    # unlimited remote process running while another invocation starts.
+    return f"timeout --signal=TERM --kill-after=15s {max(1, timeout - 20)}s sh -c {shlex.quote(command)}"
+
+
+def _is_valid_arch(arch):
+    return isinstance(arch, str) and arch not in {".", ".."} and bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", arch))
 
 
 def source_paths():
@@ -240,10 +253,7 @@ class Runner:
                         f"inspect log; retry bin/just {recipe}")
 
     def guest(self, name, command, timeout=120):
-        # GNU timeout runs inside Linux too: losing SSH must not leave an
-        # unlimited remote bootstrap running while another invocation starts.
-        remote = "timeout --signal=TERM --kill-after=15s " + str(max(1, timeout - 20))
-        remote += "s sh -c " + shlex.quote(command)
+        remote = _guest_timeout_command(command, timeout)
         return self.run(name, dev.ssh_command(remote), timeout,
                         "inspect guest log; fix the first failing stage, then retry")
 
@@ -331,129 +341,6 @@ def sync_source(runner, files):
                           "source transfer failed; SSH identity must already be trusted", archive)
 
 
-CACHE_EXTRACT_SCRIPT = r'''import pathlib,shutil,sys,tarfile,tempfile
-PREFIXES=((".cache","hermit"),(".cache","uv"),("ansible","collections"))
-FORBIDDEN={".env","vault-init.json","test_id_ed25519","test_id_ed25519.pub","config.yaml"}
-def norm(raw):
-    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/"):
-        return None
-    parts=[]
-    for p in raw.split("/"):
-        if p in ("","."): continue
-        if p=="..": return None
-        parts.append(p)
-    return tuple(parts) if parts else None
-def match(parts):
-    for pre in PREFIXES:
-        if parts[:len(pre)]==pre: return pre
-    return None
-def bad(parts):
-    return any(p in FORBIDDEN for p in parts) or ".tfstate" in "/".join(parts)
-def resolve(parts,link,sym):
-    if not link or "\x00" in link or "\\" in link or link.startswith("/"): return None
-    st=list(parts[:-1]) if sym else []
-    for p in link.split("/"):
-        if p in ("","."): continue
-        if p=="..":
-            if not st: return None
-            st.pop()
-        else:
-            st.append(p)
-    return tuple(st) if st else None
-guest_root=pathlib.Path(sys.argv[1])
-home=pathlib.Path.home()
-with tempfile.TemporaryFile() as buf:
-    shutil.copyfileobj(sys.stdin.buffer,buf)
-    buf.seek(0)
-    with tarfile.open(fileobj=buf,mode="r:gz") as tar:
-        members=tar.getmembers()
-        if not members:
-            raise SystemExit("empty toolchain cache archive")
-        home_members=[]
-        repo_members=[]
-        for m in members:
-            if not (m.isreg() or m.isdir() or m.issym() or m.islnk()):
-                raise SystemExit("unsupported member type")
-            parts=norm(m.name)
-            pre=match(parts) if parts else None
-            if pre is None or bad(parts):
-                raise SystemExit("non-allowlisted cache member")
-            if m.issym() or m.islnk():
-                tgt=resolve(parts,m.linkname,m.issym())
-                if tgt is None or match(tgt)!=pre or bad(tgt):
-                    raise SystemExit("unsafe cache link target")
-            if pre[0]==".cache":
-                home_members.append(m)
-            else:
-                repo_members.append(m)
-        if home_members:
-            (home/".cache").mkdir(parents=True,exist_ok=True)
-            tar.extractall(home,members=home_members,filter="data")
-        if repo_members:
-            (guest_root/"ansible").mkdir(parents=True,exist_ok=True)
-            tar.extractall(guest_root,members=repo_members,filter="data")
-'''
-
-CACHE_EXPORT_SCRIPT = r'''import os,pathlib,sys,tarfile
-FORBIDDEN={".env","vault-init.json","test_id_ed25519","test_id_ed25519.pub","config.yaml"}
-def bad(parts):
-    return any(p in FORBIDDEN for p in parts) or ".tfstate" in "/".join(parts)
-def safe_symlink(member_parts,prefix,target):
-    if not target or "\x00" in target or "\\" in target or target.startswith("/"):
-        return False
-    st=list(member_parts[:-1])
-    for p in target.split("/"):
-        if p in ("","."): continue
-        if p=="..":
-            if not st: return False
-            st.pop()
-        else:
-            st.append(p)
-    tgt=tuple(st)
-    return bool(tgt) and tgt[:len(prefix)]==prefix and not bad(tgt)
-guest_root=pathlib.Path(sys.argv[1])
-home=pathlib.Path.home()
-roots=(
-    (home/".cache"/"hermit",(".cache","hermit")),
-    (home/".cache"/"uv",(".cache","uv")),
-    (guest_root/"ansible"/"collections",("ansible","collections")),
-)
-with tarfile.open(fileobj=sys.stdout.buffer,mode="w|gz") as tar:
-    for root,prefix in roots:
-        if not root.exists() or root.is_symlink() or not root.is_dir():
-            continue
-        tar.add(root,arcname="/".join(prefix),recursive=False)
-        for dirpath,dirnames,filenames in os.walk(root,followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            rel_dir=pathlib.Path(dirpath).relative_to(root)
-            base_parts=prefix+(rel_dir.parts if rel_dir.parts!=(".",) else ())
-            kept_dirs=[]
-            for name in dirnames:
-                full=os.path.join(dirpath,name)
-                parts=base_parts+(name,)
-                if bad(parts):
-                    continue
-                if os.path.islink(full):
-                    if safe_symlink(parts,prefix,os.readlink(full)):
-                        tar.add(full,arcname="/".join(parts),recursive=False)
-                elif os.path.isdir(full):
-                    tar.add(full,arcname="/".join(parts),recursive=False)
-                    kept_dirs.append(name)
-            dirnames[:]=kept_dirs
-            for name in filenames:
-                full=os.path.join(dirpath,name)
-                parts=base_parts+(name,)
-                if bad(parts):
-                    continue
-                if os.path.islink(full):
-                    if safe_symlink(parts,prefix,os.readlink(full)):
-                        tar.add(full,arcname="/".join(parts),recursive=False)
-                elif os.path.isfile(full):
-                    tar.add(full,arcname="/".join(parts),recursive=False)
-'''
-
-
 def toolchain_setup_fingerprint(root=None):
     """Match the exact sha256sum pipeline in scripts/test-gitops-guest-bootstrap.sh."""
     base = ROOT if root is None else Path(root)
@@ -524,7 +411,31 @@ def _resolve_cache_link(member_parts, linkname, is_symlink):
 
 
 def _is_forbidden_cache_parts(parts):
-    return any(part in TOOLCHAIN_CACHE_FORBIDDEN_NAMES for part in parts) or ".tfstate" in "/".join(parts)
+    joined = "/".join(parts)
+    if ".tfstate" in joined or ".tfvars.json" in joined:
+        return True
+    for part in parts:
+        if part in TOOLCHAIN_CACHE_FORBIDDEN_NAMES:
+            return True
+        if any(part.endswith(suffix) for suffix in TOOLCHAIN_CACHE_FORBIDDEN_SUFFIXES):
+            return True
+    return False
+
+
+def _validate_cache_member(member):
+    if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+        return None, "unsupported_member_type"
+    parts = _normalize_cache_member_path(member.name)
+    if parts is None:
+        return None, "invalid_member_path"
+    prefix = _match_cache_prefix(parts)
+    if prefix is None or _is_forbidden_cache_parts(parts):
+        return None, "non_allowlisted_member"
+    if member.issym() or member.islnk():
+        target = _resolve_cache_link(parts, member.linkname, member.issym())
+        if target is None or _match_cache_prefix(target) != prefix or _is_forbidden_cache_parts(target):
+            return None, "unsafe_link_target"
+    return prefix, "valid"
 
 
 def validate_toolchain_archive(archive_path):
@@ -537,19 +448,84 @@ def validate_toolchain_archive(archive_path):
     if not members:
         return False, "empty_archive"
     for member in members:
-        if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
-            return False, "unsupported_member_type"
-        parts = _normalize_cache_member_path(member.name)
-        if parts is None:
-            return False, "invalid_member_path"
-        prefix = _match_cache_prefix(parts)
-        if prefix is None or _is_forbidden_cache_parts(parts):
-            return False, "non_allowlisted_member"
-        if member.issym() or member.islnk():
-            target = _resolve_cache_link(parts, member.linkname, member.issym())
-            if target is None or _match_cache_prefix(target) != prefix or _is_forbidden_cache_parts(target):
-                return False, "unsafe_link_target"
+        prefix, reason = _validate_cache_member(member)
+        if prefix is None:
+            return False, reason
     return True, "valid"
+
+
+def extract_toolchain_cache_stream(guest_root, stream, home=None):
+    """Extract a verified gzip toolchain cache stream strictly into allowlisted guest paths."""
+    guest_path = Path(guest_root)
+    home_path = Path.home() if home is None else Path(home)
+    with tempfile.TemporaryFile() as buf:
+        shutil.copyfileobj(stream, buf)
+        buf.seek(0)
+        with tarfile.open(fileobj=buf, mode="r:gz") as tar:
+            members = tar.getmembers()
+            if not members:
+                raise ValueError("empty toolchain cache archive")
+            home_members = []
+            repo_members = []
+            for member in members:
+                prefix, reason = _validate_cache_member(member)
+                if prefix is None:
+                    raise ValueError(f"rejected toolchain cache member: {reason}")
+                if prefix[0] == ".cache":
+                    home_members.append(member)
+                else:
+                    repo_members.append(member)
+            if home_members:
+                (home_path / ".cache").mkdir(parents=True, exist_ok=True)
+                tar.extractall(home_path, members=home_members, filter="data")
+            if repo_members:
+                (guest_path / "ansible").mkdir(parents=True, exist_ok=True)
+                tar.extractall(guest_path, members=repo_members, filter="data")
+
+
+def export_toolchain_cache_stream(guest_root, stream, home=None):
+    """Stream strictly allowlisted guest toolchain caches as a gzip tar archive."""
+    guest_path = Path(guest_root)
+    home_path = Path.home() if home is None else Path(home)
+    roots = tuple(
+        ((home_path.joinpath(*prefix) if prefix[0] == ".cache" else guest_path.joinpath(*prefix)), prefix)
+        for prefix in TOOLCHAIN_CACHE_PREFIXES
+    )
+    with tarfile.open(fileobj=stream, mode="w|gz") as tar:
+        for root, prefix in roots:
+            if not root.exists() or root.is_symlink() or not root.is_dir():
+                continue
+            tar.add(root, arcname="/".join(prefix), recursive=False)
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                rel_dir = Path(dirpath).relative_to(root)
+                base_parts = prefix + (rel_dir.parts if rel_dir.parts != (".",) else ())
+                kept_dirs = []
+                for name in dirnames:
+                    full = os.path.join(dirpath, name)
+                    parts = base_parts + (name,)
+                    if _is_forbidden_cache_parts(parts):
+                        continue
+                    if os.path.islink(full):
+                        target = _resolve_cache_link(parts, os.readlink(full), is_symlink=True)
+                        if target is not None and _match_cache_prefix(target) == prefix and not _is_forbidden_cache_parts(target):
+                            tar.add(full, arcname="/".join(parts), recursive=False)
+                    elif os.path.isdir(full):
+                        tar.add(full, arcname="/".join(parts), recursive=False)
+                        kept_dirs.append(name)
+                dirnames[:] = kept_dirs
+                for name in filenames:
+                    full = os.path.join(dirpath, name)
+                    parts = base_parts + (name,)
+                    if _is_forbidden_cache_parts(parts):
+                        continue
+                    if os.path.islink(full):
+                        target = _resolve_cache_link(parts, os.readlink(full), is_symlink=True)
+                        if target is not None and _match_cache_prefix(target) == prefix and not _is_forbidden_cache_parts(target):
+                            tar.add(full, arcname="/".join(parts), recursive=False)
+                    elif os.path.isfile(full):
+                        tar.add(full, arcname="/".join(parts), recursive=False)
 
 
 def _file_sha256(path):
@@ -565,7 +541,7 @@ def toolchain_cache_dir():
 
 
 def toolchain_cache_paths(arch, setup_fp):
-    if not isinstance(arch, str) or arch in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", arch):
+    if not _is_valid_arch(arch):
         raise ValueError("invalid guest architecture identifier")
     if not isinstance(setup_fp, str) or not re.fullmatch(r"[0-9a-f]{64}", setup_fp):
         raise ValueError("invalid toolchain setup fingerprint")
@@ -626,7 +602,7 @@ def guest_arch(runner):
     for line in log.read_text(errors="replace").splitlines():
         if line.startswith(TOOLCHAIN_ARCH_PREFIX):
             arch = line[len(TOOLCHAIN_ARCH_PREFIX):].strip()
-            if arch not in {".", ".."} and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", arch):
+            if _is_valid_arch(arch):
                 return arch
     return None
 
@@ -647,8 +623,12 @@ def restore_toolchain_cache(runner, arch, setup_fp):
             runner.record("toolchain-cache", "CORRUPT",
                           f"host toolchain cache rejected ({reason}); removed and falling back to upstream dev-setup")
         return False
-    command = "umask 077; python3 -c " + shlex.quote(CACHE_EXTRACT_SCRIPT) + " " + shlex.quote(dev.GUEST_ROOT)
-    remote = "timeout --signal=TERM --kill-after=15s 280s sh -c " + shlex.quote(command)
+    guest_script = str(PurePosixPath(dev.GUEST_ROOT) / "scripts/release-check.py")
+    command = (
+        f"umask 077; python3 {shlex.quote(guest_script)} cache-extract"
+        f" --guest-root {shlex.quote(dev.GUEST_ROOT)}"
+    )
+    remote = _guest_timeout_command(command, 300)
     with archive_path.open("rb") as handle:
         return runner.run(
             "toolchain-cache",
@@ -672,8 +652,12 @@ def export_toolchain_cache(runner, arch, setup_fp):
     tmp_archive = archive_path.with_name(archive_path.name + ".tmp")
     tmp_sidecar = sidecar_path.with_name(sidecar_path.name + ".tmp")
     log = OUT / f"{time.time_ns()}-toolchain-cache-export.log"
-    command = "umask 077; python3 -c " + shlex.quote(CACHE_EXPORT_SCRIPT) + " " + shlex.quote(dev.GUEST_ROOT)
-    remote = "timeout --signal=TERM --kill-after=15s 280s sh -c " + shlex.quote(command)
+    guest_script = str(PurePosixPath(dev.GUEST_ROOT) / "scripts/release-check.py")
+    command = (
+        f"umask 077; python3 {shlex.quote(guest_script)} cache-export"
+        f" --guest-root {shlex.quote(dev.GUEST_ROOT)}"
+    )
+    remote = _guest_timeout_command(command, 300)
     try:
         code = execute_capture_file(dev.ssh_command(remote), tmp_archive, log, 300)
         if code != 0:
@@ -921,9 +905,16 @@ def verify(runner):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "source", "standup", "verify"))
+    parser.add_argument("command", choices=("status", "source", "standup", "verify", "cache-extract", "cache-export"))
+    parser.add_argument("--guest-root", default=dev.GUEST_ROOT)
     args = parser.parse_args()
     os.umask(0o077)
+    if args.command == "cache-extract":
+        extract_toolchain_cache_stream(args.guest_root, sys.stdin.buffer)
+        return 0
+    if args.command == "cache-export":
+        export_toolchain_cache_stream(args.guest_root, sys.stdout.buffer)
+        return 0
     with locked():
         files = source_paths()
         state = load_state(OUT / "state.json", fingerprint(files))

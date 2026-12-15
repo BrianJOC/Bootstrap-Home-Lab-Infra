@@ -66,27 +66,17 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
         workdir: Path,
         fingerprint: str,
         marker: str = ".venv/.gitops-guest-setup-fingerprint",
-        extra_env: dict[str, str] | None = None,
-        capture_sleep: bool = False,
     ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         sleep_log = workdir / "sleep.log"
-        sleep_override = ""
-        if capture_sleep:
-            sleep_override = f'sleep() {{ printf "%s\\n" "$*" >> "{sleep_log}"; }}\n'
         bash_cmd = (
             'source "$1"\n'
-            f"{sleep_override}"
+            f'sleep() {{ printf "%s\\n" "$*" >> "{sleep_log}"; }}\n'
             'run_dev_setup_with_retries "$2" "$3"\n'
         )
-        env = os.environ.copy()
-        env.pop("DEV_SETUP_MAX_ATTEMPTS", None)
-        env.pop("DEV_SETUP_RETRY_DELAYS", None)
-        if extra_env:
-            env.update(extra_env)
         proc = subprocess.run(
             ["bash", "-c", bash_cmd, "test-harness", str(BOOTSTRAP_SCRIPT), fingerprint, marker],
             cwd=workdir,
-            env=env,
+            env=os.environ.copy(),
             text=True,
             capture_output=True,
             check=False,
@@ -105,14 +95,11 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
             fingerprint = "a" * 64
             marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
 
-            proc, _ = self._run_retry_helper(
-                workdir,
-                fingerprint,
-                extra_env={"DEV_SETUP_RETRY_DELAYS": "0 0 0"},
-            )
+            proc, sleeps = self._run_retry_helper(workdir, fingerprint)
 
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
             self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3"])
+            self.assertEqual(sleeps, ["5", "15"])
             self.assertTrue(marker.exists(), "setup-fingerprint marker must be written after recovery")
             self.assertEqual(marker.read_text(encoding="utf-8"), f"{fingerprint}\n")
             self.assertFalse(Path(f"{marker}.tmp").exists())
@@ -126,33 +113,28 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text("stale-fingerprint\n", encoding="utf-8")
 
-            proc, _ = self._run_retry_helper(
-                workdir,
-                fingerprint,
-                extra_env={"DEV_SETUP_RETRY_DELAYS": "0 0 0"},
-            )
+            proc, sleeps = self._run_retry_helper(workdir, fingerprint)
 
             self.assertEqual(proc.returncode, 42, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
             self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3", "4"])
+            self.assertEqual(sleeps, ["5", "15", "30"])
             self.assertFalse(marker.exists(), "setup-fingerprint marker must not exist after retry exhaustion")
             self.assertFalse(Path(f"{marker}.tmp").exists())
 
-    def test_default_bounded_backoff_is_four_attempts_with_5_15_30_seconds(self) -> None:
+    def test_rejects_empty_fingerprint_before_touching_venv_or_invoking_just(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp)
-            _, attempts_log = self._create_stub_just(workdir, fail_count=10, exit_code=7)
-            fingerprint = "c" * 64
+            _, attempts_log = self._create_stub_just(workdir, fail_count=0)
+            marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("existing\n", encoding="utf-8")
 
-            proc, sleeps = self._run_retry_helper(
-                workdir,
-                fingerprint,
-                capture_sleep=True,
-            )
+            proc, sleeps = self._run_retry_helper(workdir, "")
 
-            self.assertEqual(proc.returncode, 7, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
-            self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1", "2", "3", "4"])
-            self.assertEqual(sleeps, ["5", "15", "30"])
-            self.assertFalse((workdir / ".venv" / ".gitops-guest-setup-fingerprint").exists())
+            self.assertEqual(proc.returncode, 2)
+            self.assertFalse(attempts_log.exists(), "dev-setup must not execute when fingerprint is empty")
+            self.assertEqual(sleeps, [])
+            self.assertEqual(marker.read_text(encoding="utf-8"), "existing\n")
 
     def test_succeeds_on_first_attempt_without_sleeping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,18 +143,14 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
             fingerprint = "d" * 64
             marker = workdir / ".venv" / ".gitops-guest-setup-fingerprint"
 
-            proc, sleeps = self._run_retry_helper(
-                workdir,
-                fingerprint,
-                capture_sleep=True,
-            )
+            proc, sleeps = self._run_retry_helper(workdir, fingerprint)
 
             self.assertEqual(proc.returncode, 0, msg=f"stdout={proc.stdout}\nstderr={proc.stderr}")
             self.assertEqual(attempts_log.read_text(encoding="utf-8").splitlines(), ["1"])
             self.assertEqual(sleeps, [])
             self.assertEqual(marker.read_text(encoding="utf-8"), f"{fingerprint}\n")
 
-    def test_security_invariants_preserve_hermit_and_lockfile_verification(self) -> None:
+    def test_security_and_cache_invariants_preserve_hermit_lockfile_and_collections_cache(self) -> None:
         bootstrap_text = BOOTSTRAP_SCRIPT.read_text(encoding="utf-8")
         justfile_text = JUSTFILE.read_text(encoding="utf-8")
 
@@ -190,6 +168,9 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
             "bin/uv pip sync --python .venv/bin/python requirements-dev.lock",
             justfile_text,
         )
+        # dev-setup must not pass --force to ansible-galaxy so pre-seeded collections caches are reused.
+        self.assertNotIn("-r ansible/requirements.yml -p ansible/collections --force", justfile_text)
+        self.assertIn("-r ansible/requirements.yml -p ansible/collections", justfile_text)
 
 
 if __name__ == "__main__":
