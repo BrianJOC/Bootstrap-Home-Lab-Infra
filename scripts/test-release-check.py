@@ -1,9 +1,14 @@
 """Tests of the release verdict, evidence invalidation and execution boundary."""
+import hashlib
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -292,6 +297,433 @@ class ReleaseTests(unittest.TestCase):
             self.assertNotIn("vm-up", fake.tasks)
             self.assertNotIn("vm-down", fake.tasks)
             self.assertEqual(snapshot.read_bytes(), b"preserve")
+
+    def _write_cache_archive(self, archive_path, entries, symlinks=()):
+        archive_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with tarfile.open(archive_path, mode="w:gz") as tar:
+            for name, content in entries:
+                info = tarfile.TarInfo(name)
+                data = content.encode() if isinstance(content, str) else content
+                info.size = len(data)
+                info.mode = 0o644
+                tar.addfile(info, io.BytesIO(data))
+            for name, target in symlinks:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = target
+                tar.addfile(info)
+        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        sidecar = archive_path.with_name(archive_path.name + ".sha256")
+        sidecar.write_text(f"{digest}  {archive_path.name}\n")
+        archive_path.chmod(0o600)
+        sidecar.chmod(0o600)
+        return sidecar
+
+    def test_toolchain_setup_fingerprint_matches_bootstrap_script_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {
+                "requirements-dev.in": "ansible-core\n",
+                "requirements-dev.lock": "ansible-core==2.18.0 --hash=sha256:abc\n",
+                "ansible/requirements.yml": "collections:\n  - name: ansible.posix\n",
+                "bin/hermit.hcl": "env = {}\n",
+                "bin/hermit": "#!/bin/sh\necho hermit\n",
+                "Justfile": "dev-setup:\n\techo ok\n",
+                "README.md": "unrelated\n",
+            }
+            for rel, content in files.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            (root / "bin/.uv-0.12.0.pkg").symlink_to("hermit")
+            (root / "bin/.go-1.26.1.pkg").symlink_to("hermit")
+
+            expected_order = [
+                "requirements-dev.in",
+                "requirements-dev.lock",
+                "ansible/requirements.yml",
+                "bin/hermit.hcl",
+                "bin/.go-1.26.1.pkg",
+                "bin/.uv-0.12.0.pkg",
+                "Justfile",
+            ]
+            lines = "".join(
+                f"{hashlib.sha256((root / rel).read_bytes()).hexdigest()}  {rel}\n"
+                for rel in expected_order
+            )
+            expected = hashlib.sha256(lines.encode()).hexdigest()
+
+            actual = release.toolchain_setup_fingerprint(root)
+            self.assertEqual(actual, expected)
+
+            # Unrelated file change must not perturb setup_fingerprint.
+            (root / "README.md").write_text("changed unrelated\n")
+            self.assertEqual(release.toolchain_setup_fingerprint(root), expected)
+
+            # Mutating any tracked input must change setup_fingerprint.
+            for rel in ("requirements-dev.in", "requirements-dev.lock", "ansible/requirements.yml",
+                        "bin/hermit.hcl", "bin/hermit", "Justfile"):
+                with self.subTest(mutated=rel):
+                    original = (root / rel).read_bytes()
+                    (root / rel).write_bytes(original + b"\n# bump\n")
+                    self.assertNotEqual(release.toolchain_setup_fingerprint(root), expected)
+                    (root / rel).write_bytes(original)
+
+        # Verify against real repository sha256sum pipeline from scripts/test-gitops-guest-bootstrap.sh.
+        real_fp = release.toolchain_setup_fingerprint()
+        cmd = (
+            "sha256sum requirements-dev.in requirements-dev.lock "
+            "ansible/requirements.yml bin/hermit.hcl bin/.*.pkg Justfile "
+            "| sha256sum | awk '{print $1}'"
+        )
+        shell_fp = subprocess.check_output(["bash", "-euo", "pipefail", "-c", cmd], cwd=release.ROOT, text=True).strip()
+        self.assertEqual(real_fp, shell_fp)
+
+    def test_toolchain_cache_hit_verifies_sha256_and_extracts_allowlisted_targets(self):
+        fp = "a" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            out_dir = tmp / "out"
+            guest_home = tmp / "guest-home"
+            guest_root = guest_home / "bootstrap-gitops-test"
+            guest_home.mkdir()
+            guest_root.mkdir()
+            archive = out_dir / "guest-toolchain-cache" / f"aarch64-{fp}.tar.gz"
+            self._write_cache_archive(
+                archive,
+                entries=[
+                    (".cache/hermit/pkg/python3/bin/python3.12", "py-bin"),
+                    (".cache/uv/archive-v0/wheel.whl", "uv-wheel"),
+                    ("ansible/collections/ansible_collections/ansible/posix/META/runtime.yml", "requires_ansible: '>=2.15'\n"),
+                ],
+                symlinks=[
+                    (".cache/hermit/pkg/python3/bin/python3", "python3.12"),
+                ],
+            )
+            recorded = []
+            seen_commands = []
+
+            class FakeRunner:
+                def __init__(self):
+                    self.state = {"gates": {}}
+
+                def record(self, name, status, detail, log=None):
+                    recorded.append((name, status, detail))
+                    self.state["gates"][name] = {"status": status, "detail": detail}
+
+                def run(self, name, argv, timeout, hint, stdin=None):
+                    seen_commands.append(argv)
+                    env = os.environ.copy()
+                    env["HOME"] = str(guest_home)
+                    result = subprocess.run(argv, stdin=stdin, env=env, capture_output=True)
+                    status = "PASS" if result.returncode == 0 else "FAIL"
+                    self.record(name, status, "command completed" if status == "PASS" else result.stderr.decode(errors="replace"))
+                    return result.returncode == 0
+
+            def fake_local_ssh(cmd):
+                prefix = "timeout --signal=TERM --kill-after=15s 280s "
+                self.assertTrue(cmd.startswith(prefix))
+                return ["sh", "-c", cmd[len(prefix):]]
+
+            runner = FakeRunner()
+            with (patch.object(release, "OUT", out_dir),
+                  patch.object(release.dev, "GUEST_ROOT", str(guest_root)),
+                  patch.object(release.dev, "ssh_command", side_effect=fake_local_ssh)):
+                restored = release.restore_toolchain_cache(runner, "aarch64", fp)
+
+            self.assertTrue(restored)
+            self.assertEqual(len(seen_commands), 1)
+            self.assertIn('filter="data"', " ".join(seen_commands[0]))
+            self.assertEqual((guest_home / ".cache/hermit/pkg/python3/bin/python3.12").read_text(), "py-bin")
+            self.assertEqual(os.readlink(guest_home / ".cache/hermit/pkg/python3/bin/python3"), "python3.12")
+            self.assertEqual((guest_home / ".cache/uv/archive-v0/wheel.whl").read_text(), "uv-wheel")
+            self.assertIn("requires_ansible", (guest_root / "ansible/collections/ansible_collections/ansible/posix/META/runtime.yml").read_text())
+
+    def test_corrupt_toolchain_cache_fails_closed_and_falls_back_to_dev_setup(self):
+        fp = "b" * 64
+        cases = ("mutated_archive_byte", "mismatched_sha256", "path_traversal_member", "non_allowlisted_member", "escaping_symlink")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                out_dir = tmp / "out"
+                archive = out_dir / "guest-toolchain-cache" / f"aarch64-{fp}.tar.gz"
+                if case == "path_traversal_member":
+                    sidecar = self._write_cache_archive(archive, [("../.env", "CF_DNS_API_TOKEN=secret-do-not-echo")])
+                elif case == "non_allowlisted_member":
+                    sidecar = self._write_cache_archive(archive, [("test/keys/test_id_ed25519", "PRIVATE KEY secret-do-not-echo")])
+                elif case == "escaping_symlink":
+                    sidecar = self._write_cache_archive(
+                        archive,
+                        [(".cache/hermit/ok", "ok")],
+                        symlinks=[(".cache/hermit/escape", "../../../.env")],
+                    )
+                else:
+                    sidecar = self._write_cache_archive(archive, [(".cache/hermit/ok", "secret-do-not-echo")])
+                    if case == "mutated_archive_byte":
+                        raw = bytearray(archive.read_bytes())
+                        raw[-1] ^= 0xFF
+                        archive.write_bytes(bytes(raw))
+                    elif case == "mismatched_sha256":
+                        sidecar.write_text(f"{'0' * 64}  {archive.name}\n")
+
+                recorded = []
+                run_called = []
+
+                class FakeRunner:
+                    def __init__(self):
+                        self.state = {"gates": {}}
+
+                    def record(self, name, status, detail, log=None):
+                        recorded.append((name, status, detail))
+                        self.state["gates"][name] = {"status": status, "detail": detail}
+
+                    def run(self, *args, **kwargs):
+                        run_called.append(args)
+                        return True
+
+                runner = FakeRunner()
+                with patch.object(release, "OUT", out_dir):
+                    restored = release.restore_toolchain_cache(runner, "aarch64", fp)
+
+                self.assertFalse(restored)
+                self.assertEqual(run_called, [])
+                self.assertFalse(archive.exists())
+                self.assertFalse(sidecar.exists())
+                self.assertTrue(any(name == "toolchain-cache" for name, _, _ in recorded))
+                for _, _, detail in recorded:
+                    self.assertNotIn("secret-do-not-echo", detail)
+
+    def test_toolchain_cache_miss_exports_only_allowlisted_paths_atomically(self):
+        fp = "c" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            out_dir = tmp / "out"
+            out_dir.mkdir(mode=0o700)
+            guest_home = tmp / "guest-home"
+            guest_root = guest_home / "bootstrap-gitops-test"
+
+            allowlisted_files = {
+                guest_home / ".cache/hermit/pkg/cpython/bin/python3.12": "cpython",
+                guest_home / ".cache/uv/wheels/pkg.whl": "wheel",
+                guest_root / "ansible/collections/ansible_collections/ansible/posix/META/runtime.yml": "meta: 1\n",
+            }
+            forbidden_files = {
+                guest_root / ".env": "CF_DNS_API_TOKEN=secret\n",
+                guest_root / "test/.env": "BOOTSTRAP_ADMIN_PASSWORD=secret\n",
+                guest_root / "test/keys/test_id_ed25519": "PRIVATE KEY\n",
+                guest_root / "vault-init.json": "{\"root_token\":\"s.secret\"}\n",
+                guest_home / "gitops-test-vault-init.json": "{\"root_token\":\"s.secret\"}\n",
+                guest_root / "terraform/main.tfstate": "{\"serial\":1}\n",
+                guest_root / "terraform/main.tfstate.backup": "{\"serial\":0}\n",
+                guest_root / "logs/release-check/run.log": "log-line\n",
+                guest_root / ".venv/bin/python": "host-incompatible-venv\n",
+            }
+            for path, content in {**allowlisted_files, **forbidden_files}.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content)
+            (guest_home / ".cache/hermit/pkg/cpython/bin/python3").symlink_to("python3.12")
+            (guest_home / ".cache/hermit/escape-link").symlink_to("../../../.env")
+
+            class FakeRunner:
+                def __init__(self):
+                    self.state = {"gates": {}}
+
+                def record(self, name, status, detail, log=None):
+                    self.state["gates"][name] = {"status": status, "detail": detail}
+
+            def fake_capture(argv, stdout_path, stderr_log, timeout):
+                env = os.environ.copy()
+                env["HOME"] = str(guest_home)
+                with stdout_path.open("wb") as out_f, stderr_log.open("wb") as err_f:
+                    stdout_path.chmod(0o600)
+                    stderr_log.chmod(0o600)
+                    result = subprocess.run(argv, env=env, stdout=out_f, stderr=err_f)
+                return result.returncode
+
+            def fake_local_ssh(cmd):
+                prefix = "timeout --signal=TERM --kill-after=15s 280s "
+                self.assertTrue(cmd.startswith(prefix))
+                return ["sh", "-c", cmd[len(prefix):]]
+
+            runner = FakeRunner()
+            with (patch.object(release, "OUT", out_dir),
+                  patch.object(release, "ROOT", tmp),
+                  patch.object(release.dev, "GUEST_ROOT", str(guest_root)),
+                  patch.object(release.dev, "ssh_command", side_effect=fake_local_ssh),
+                  patch.object(release, "execute_capture_file", side_effect=fake_capture)):
+                exported = release.export_toolchain_cache(runner, "aarch64", fp)
+
+            self.assertTrue(exported)
+            cache_dir = out_dir / "guest-toolchain-cache"
+            self.assertEqual(stat.S_IMODE(cache_dir.stat().st_mode), 0o700)
+            archive = cache_dir / f"aarch64-{fp}.tar.gz"
+            sidecar = cache_dir / f"aarch64-{fp}.tar.gz.sha256"
+            self.assertTrue(archive.is_file())
+            self.assertTrue(sidecar.is_file())
+            self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+            expected_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            self.assertEqual(sidecar.read_text(), f"{expected_digest}  {archive.name}\n")
+
+            with tarfile.open(archive, "r:gz") as tar:
+                names = [m.name for m in tar.getmembers()]
+            self.assertIn(".cache/hermit/pkg/cpython/bin/python3.12", names)
+            self.assertIn(".cache/hermit/pkg/cpython/bin/python3", names)
+            self.assertIn(".cache/uv/wheels/pkg.whl", names)
+            self.assertIn("ansible/collections/ansible_collections/ansible/posix/META/runtime.yml", names)
+            self.assertNotIn(".cache/hermit/escape-link", names)
+            for forbidden in (".env", "test/keys", "vault-init.json", "tfstate", "logs", ".venv"):
+                self.assertFalse(any(forbidden in n for n in names), f"forbidden path {forbidden} leaked into {names}")
+
+    def test_export_toolchain_cache_rejects_untrusted_guest_archive_members(self):
+        fp = "d" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            out_dir = tmp / "out"
+            out_dir.mkdir(mode=0o700)
+
+            class FakeRunner:
+                def __init__(self):
+                    self.state = {"gates": {}}
+
+                def record(self, name, status, detail, log=None):
+                    self.state["gates"][name] = {"status": status, "detail": detail}
+
+            def fake_malicious_capture(argv, stdout_path, stderr_log, timeout):
+                with tarfile.open(stdout_path, mode="w:gz") as tar:
+                    info = tarfile.TarInfo("test/keys/test_id_ed25519")
+                    data = b"PRIVATE KEY"
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                stderr_log.write_bytes(b"")
+                return 0
+
+            runner = FakeRunner()
+            with (patch.object(release, "OUT", out_dir),
+                  patch.object(release, "ROOT", tmp),
+                  patch.object(release.dev, "ssh_command", side_effect=lambda cmd: ["sh", "-c", cmd]),
+                  patch.object(release, "execute_capture_file", side_effect=fake_malicious_capture)):
+                exported = release.export_toolchain_cache(runner, "aarch64", fp)
+
+            self.assertFalse(exported)
+            cache_dir = out_dir / "guest-toolchain-cache"
+            self.assertFalse((cache_dir / f"aarch64-{fp}.tar.gz").exists())
+            self.assertFalse((cache_dir / f"aarch64-{fp}.tar.gz.sha256").exists())
+            self.assertEqual(list(cache_dir.glob("*.tmp")), [])
+
+    def test_standup_orchestrates_cache_hit_miss_and_corrupt_fallback(self):
+        fp = "e" * 64
+        for scenario in ("miss_then_export", "hit_skips_export", "corrupt_falls_back_then_exports", "bootstrap_fail_skips_export"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                tmp = Path(directory)
+                out_dir = tmp / "out"
+                out_dir.mkdir(mode=0o700)
+                if scenario == "corrupt_falls_back_then_exports":
+                    archive = out_dir / "guest-toolchain-cache" / f"aarch64-{fp}.tar.gz"
+                    sidecar = self._write_cache_archive(archive, [(".cache/hermit/ok", "ok")])
+                    sidecar.write_text(f"{'0' * 64}  {archive.name}\n")
+
+                guest_calls = []
+
+                class FakeRunner:
+                    def __init__(self):
+                        self.state = {"gates": {}}
+
+                    def task(self, name, recipe, timeout):
+                        return True
+
+                    def record(self, name, status, detail, log=None):
+                        self.state["gates"][name] = {"status": status, "detail": detail}
+
+                    def guest(self, name, command, timeout):
+                        guest_calls.append(name)
+                        if name == "bootstrap" and scenario == "bootstrap_fail_skips_export":
+                            return False
+                        return True
+
+                runner = FakeRunner()
+                exported = []
+                restore_patch = (
+                    patch.object(release, "restore_toolchain_cache", return_value=(scenario == "hit_skips_export"))
+                    if scenario != "corrupt_falls_back_then_exports"
+                    else patch.object(release, "restore_toolchain_cache", wraps=release.restore_toolchain_cache)
+                )
+                with (patch.object(release, "ROOT", tmp),
+                      patch.object(release, "OUT", out_dir),
+                      patch.object(release.tempfile, "gettempdir", return_value=directory),
+                      patch.object(release, "write_json"),
+                      patch.object(release, "sync_source", return_value=True),
+                      patch.object(release, "toolchain_setup_fingerprint", return_value=fp),
+                      patch.object(release, "guest_arch", return_value="aarch64"),
+                      restore_patch,
+                      patch.object(release, "export_toolchain_cache", side_effect=lambda *a: exported.append(a) or True),
+                      patch.object(release, "probe", return_value=True)):
+                    ok = release.standup(runner, [])
+
+                if scenario == "bootstrap_fail_skips_export":
+                    self.assertFalse(ok)
+                    self.assertEqual(exported, [])
+                else:
+                    self.assertTrue(ok)
+                    self.assertIn("bootstrap", guest_calls)
+                    if scenario == "hit_skips_export":
+                        self.assertEqual(exported, [])
+                    else:
+                        self.assertEqual(len(exported), 1)
+                        self.assertEqual(exported[0][1:], ("aarch64", fp))
+
+    def test_failure_hint_classifies_tls_eof_and_connection_reset_without_secrets(self):
+        cases = (
+            ("EOF only", "CF_DNS_API_TOKEN=super-secret-value\ncurl: (56) unexpected EOF during TLS handshake\n"),
+            ("reset only", "password=do-not-leak\nread tcp 10.0.2.15:12345: connection reset by peer\n"),
+            ("both deduplicated", "secret=top-secret\nunexpected EOF\nConnection Reset by peer\n"),
+        )
+        for name, content in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / "tls.log"
+                log.write_text(content)
+                summary = release.failure_hint(log)
+                self.assertEqual(summary, "artifact download interrupted (TLS/EOF)")
+                self.assertNotIn("super-secret-value", summary)
+                self.assertNotIn("do-not-leak", summary)
+                self.assertNotIn("top-secret", summary)
+
+    def test_experimental_ready_remains_separate_from_physical_ready_even_with_override_attempt(self):
+        state = {"source": "abc", "gates": {name: {"status": "PASS"} for name in release.GATES}}
+        state["gates"]["raspberry-pi"] = {"status": "PASS", "detail": "forged"}
+        report = release.verdict(state)
+        self.assertTrue(report["ready"])
+        self.assertFalse(report["physical_ready"])
+        self.assertEqual(report["checks"]["raspberry-pi"]["status"], "MISSING_TEST")
+
+    def test_guest_arch_validates_identifier_and_ignores_noise(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            log = tmp / "arch.log"
+
+            class FakeRunner:
+                def __init__(self, ok=True):
+                    self.ok = ok
+                    self.state = {"gates": {}}
+
+                def guest(self, name, command, timeout):
+                    self.state["gates"][name] = {"status": "PASS" if self.ok else "FAIL", "log": "arch.log"}
+                    return self.ok
+
+            with patch.object(release, "ROOT", tmp):
+                log.write_text("Warning: banner line\nTOOLCHAIN_ARCH:aarch64\n")
+                self.assertEqual(release.guest_arch(FakeRunner(True)), "aarch64")
+                for bad in ("../evil", "aarch64;id", "..", "a/b"):
+                    log.write_text(f"TOOLCHAIN_ARCH:{bad}\n")
+                    self.assertIsNone(release.guest_arch(FakeRunner(True)))
+                log.write_text("TOOLCHAIN_ARCH:aarch64\n")
+                self.assertIsNone(release.guest_arch(FakeRunner(False)))
+
+        for bad_arch, bad_fp in (("../x", "a" * 64), ("aarch64", "not-a-sha256"), ("a/b", "a" * 64)):
+            with self.assertRaises(ValueError):
+                release.toolchain_cache_paths(bad_arch, bad_fp)
 
 
 if __name__ == "__main__":
