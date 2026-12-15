@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0.0",
+  "verdict_id": "VRD-tr-m103-principles-r3",
+  "ticket_id": "tr-m103",
+  "spec_hash": "sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9",
+  "evaluated_commit_sha": "d3e340f842dbf284dcd08b1234b0d33aa21c6518",
+  "evidence_packet_sha256": "sha256:cf691a09040d3cdefce422dc415e8bf07f47b66f6dbe6648456a818f93ed1411",
+  "reviewer": {
+    "skill": "review-principles",
+    "kind": "cross_model_agent",
+    "model": "isolated-principles-auditor",
+    "isolation_mode": "read_only_ephemeral_fresh_context",
+    "builder_reasoning_stripped": true,
+    "review_axis": [
+      "constraints_compliance",
+      "layering_and_craft",
+      "single_source_of_truth",
+      "toolchain_cache_fidelity",
+      "cli_ergonomics",
+      "test_integrity",
+      "weed_to_rule"
+    ]
+  },
+  "verdict": "PASS",
+  "cycle_index": 3,
+  "max_cycles": 3,
+  "certance_gates": {
+    "G1_provenance": {
+      "status": "PASS",
+      "waivable": false,
+      "detail": "Verified commit d3e340f842dbf284dcd08b1234b0d33aa21c6518 against out-of-band receipts VGR-20261215T053618Z-diff-integrity, VGR-20261215T053618Z-secret-guard, VGR-20261215T053618Z-assumption-graph, and VGR-20261215T053618Z-decision-coverage (all VERIFIED, exit 0)."
+    },
+    "G2_test_integrity": {
+      "status": "PASS",
+      "detail": "diff-integrity reports 0 deleted assertions, 0 new skips, and 0 new suppressions. test-release-check.txt passes 57/57 unit tests across 5 suites."
+    },
+    "G3_behavioral_evidence": {
+      "status": "PASS",
+      "detail": "Closed frontier slices tr-m101, tr-m102, and tr-m103 are backed by passing local unit receipts (test-release-check.txt exit 0), sanitized baseline evidence, and intact preserved disk. Live ARM64 QEMU execution runs downstream in open ticket tr-m104."
+    },
+    "G4_contract_check": {
+      "status": "PASS",
+      "detail": "Conforms to constraints.md and SPEC-HND-2026-0001: zero domain/layering violations, single-source helpers, subparser scoping, intra-root symlink relativization, legitimate package assets preserved, --force dropped from ansible-galaxy collection install, and strict ready vs physical_ready separation."
+    },
+    "G5_blast_radius": {
+      "status": "PASS",
+      "detail": "All 13 changed files lie strictly within HND-2026-0001.yaml allowed_paths with zero forbidden_paths touched and per-slice counts within max_files_per_slice=8."
+    }
+  },
+  "decision_coverage": {
+    "DEC-001": "NOT_VERIFIED",
+    "DEC-002": "VERIFIED",
+    "DEC-003": "VERIFIED",
+    "DEC-004": "VERIFIED"
+  },
+  "findings": [
+    {
+      "id": "FND-01",
+      "severity": "advisory",
+      "category": "cache_fidelity_linux_case_sensitivity",
+      "location": "scripts/test-gitops-guest-bootstrap.sh:111-114",
+      "grounded_by": "Installed Ansible collections on disk use lowercase meta/runtime.yml whereas pre-existing setup_is_current checks reference uppercase META/runtime.yml.",
+      "claim": "On case-sensitive Linux ext4 inside the ARM64 Ubuntu guest, checking uppercase META/runtime.yml always evaluates false, causing resumed-guest reruns to re-execute bin/just dev-setup instead of taking the setup_is_current fast path.",
+      "remediation": "Update the four collection metadata checks in scripts/test-gitops-guest-bootstrap.sh:111-114 and matching fixture paths in scripts/test-release-check.py:401,515 from META/runtime.yml to meta/runtime.yml in a follow-up cleanup.",
+      "candidate_rule": "unit_test: assert scripts/test-gitops-guest-bootstrap.sh collection readiness paths match exact on-disk casing under ansible/collections"
+    }
+  ],
+  "expires_on_commit_change": true
+}
