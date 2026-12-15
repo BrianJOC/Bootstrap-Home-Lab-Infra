@@ -1,0 +1,12 @@
+# Trusted Computing Base (TCB) & Governance Ownership
+# Explicit non-wildcard rules protecting CI, garden config, invariants, and scoped auth helpers.
+
+/.github/workflows/ @BrianJOC
+/.github/CODEOWNERS @BrianJOC
+/.trellis/garden.yaml @BrianJOC
+/AGENTS.md @BrianJOC
+/constraints.md @BrianJOC
+/feature-map.md @BrianJOC
+/docs/ @BrianJOC
+/scripts/dev-authorized.py @BrianJOC
+/scripts/release-check.py @BrianJOC
