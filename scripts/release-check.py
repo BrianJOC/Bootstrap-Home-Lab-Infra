@@ -62,9 +62,8 @@ TOOLCHAIN_CACHE_FORBIDDEN_NAMES = frozenset({
     "vault-init.json",
     "test_id_ed25519",
     "test_id_ed25519.pub",
-    "config.yaml",
 })
-TOOLCHAIN_CACHE_FORBIDDEN_SUFFIXES = (".tfstate", ".tfplan", ".tfvars", ".pem", ".key")
+TOOLCHAIN_CACHE_FORBIDDEN_SUFFIXES = (".tfstate", ".tfplan", ".tfvars")
 
 
 def _guest_timeout_command(command, timeout):
@@ -483,6 +482,28 @@ def extract_toolchain_cache_stream(guest_root, stream, home=None):
                 tar.extractall(guest_path, members=repo_members, filter="data")
 
 
+def _add_cache_symlink(tar, full, parts, root_resolved, prefix):
+    """Export an intra-root symlink (relativizing safe absolute targets) or drop escapes fail-closed."""
+    raw_target = os.readlink(full)
+    if not raw_target or "\x00" in raw_target or "\\" in raw_target:
+        return
+    if raw_target.startswith("/"):
+        try:
+            target_resolved = Path(raw_target).resolve(strict=False)
+            target_resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            return
+        rel_link = PurePosixPath(os.path.relpath(target_resolved, Path(full).parent.resolve())).as_posix()
+    else:
+        rel_link = raw_target
+    resolved = _resolve_cache_link(parts, rel_link, is_symlink=True)
+    if resolved is None or _match_cache_prefix(resolved) != prefix or _is_forbidden_cache_parts(resolved):
+        return
+    info = tar.gettarinfo(full, arcname="/".join(parts))
+    info.linkname = rel_link
+    tar.addfile(info)
+
+
 def export_toolchain_cache_stream(guest_root, stream, home=None):
     """Stream strictly allowlisted guest toolchain caches as a gzip tar archive."""
     guest_path = Path(guest_root)
@@ -495,6 +516,7 @@ def export_toolchain_cache_stream(guest_root, stream, home=None):
         for root, prefix in roots:
             if not root.exists() or root.is_symlink() or not root.is_dir():
                 continue
+            root_resolved = root.resolve()
             tar.add(root, arcname="/".join(prefix), recursive=False)
             for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
                 dirnames.sort()
@@ -508,9 +530,7 @@ def export_toolchain_cache_stream(guest_root, stream, home=None):
                     if _is_forbidden_cache_parts(parts):
                         continue
                     if os.path.islink(full):
-                        target = _resolve_cache_link(parts, os.readlink(full), is_symlink=True)
-                        if target is not None and _match_cache_prefix(target) == prefix and not _is_forbidden_cache_parts(target):
-                            tar.add(full, arcname="/".join(parts), recursive=False)
+                        _add_cache_symlink(tar, full, parts, root_resolved, prefix)
                     elif os.path.isdir(full):
                         tar.add(full, arcname="/".join(parts), recursive=False)
                         kept_dirs.append(name)
@@ -521,9 +541,7 @@ def export_toolchain_cache_stream(guest_root, stream, home=None):
                     if _is_forbidden_cache_parts(parts):
                         continue
                     if os.path.islink(full):
-                        target = _resolve_cache_link(parts, os.readlink(full), is_symlink=True)
-                        if target is not None and _match_cache_prefix(target) == prefix and not _is_forbidden_cache_parts(target):
-                            tar.add(full, arcname="/".join(parts), recursive=False)
+                        _add_cache_symlink(tar, full, parts, root_resolved, prefix)
                     elif os.path.isfile(full):
                         tar.add(full, arcname="/".join(parts), recursive=False)
 
@@ -903,11 +921,15 @@ def verify(runner):
     return all(passed for passed, _ in evidence_results.values())
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "source", "standup", "verify", "cache-extract", "cache-export"))
-    parser.add_argument("--guest-root", default=dev.GUEST_ROOT)
-    args = parser.parse_args()
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    for host_cmd in ("status", "source", "standup", "verify"):
+        subparsers.add_parser(host_cmd)
+    for guest_cmd in ("cache-extract", "cache-export"):
+        sub = subparsers.add_parser(guest_cmd)
+        sub.add_argument("--guest-root", default=dev.GUEST_ROOT)
+    args = parser.parse_args(argv)
     os.umask(0o077)
     if args.command == "cache-extract":
         extract_toolchain_cache_stream(args.guest_root, sys.stdin.buffer)

@@ -511,7 +511,9 @@ class ReleaseTests(unittest.TestCase):
             allowlisted_files = {
                 guest_home / ".cache/hermit/pkg/cpython/bin/python3.12": "cpython",
                 guest_home / ".cache/uv/wheels/pkg.whl": "wheel",
+                guest_home / ".cache/uv/archive-v0/certifi/cacert.pem": "CERT-BUNDLE\n",
                 guest_root / "ansible/collections/ansible_collections/ansible/posix/META/runtime.yml": "meta: 1\n",
+                guest_root / "ansible/collections/ansible_collections/ansible/posix/changelogs/config.yaml": "changelog_filename_template: CHANGELOG.rst\n",
             }
             guest_scripts = guest_root / "scripts"
             guest_scripts.mkdir(parents=True, exist_ok=True)
@@ -519,6 +521,7 @@ class ReleaseTests(unittest.TestCase):
             shutil.copy2(release.ROOT / "scripts/dev-authorized.py", guest_scripts / "dev-authorized.py")
             forbidden_files = {
                 guest_root / ".env": "CF_DNS_API_TOKEN=secret\n",
+                guest_root / "config.yaml": "target_host: 192.168.1.10\n",
                 guest_root / "test/.env": "BOOTSTRAP_ADMIN_PASSWORD=secret\n",
                 guest_root / "test/keys/test_id_ed25519": "PRIVATE KEY\n",
                 guest_root / "vault-init.json": "{\"root_token\":\"s.secret\"}\n",
@@ -534,7 +537,12 @@ class ReleaseTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
             (guest_home / ".cache/hermit/pkg/cpython/bin/python3").symlink_to("python3.12")
+            hermit_bin_dir = guest_home / ".cache/hermit/binaries/cpython"
+            hermit_bin_dir.mkdir(parents=True, exist_ok=True)
+            (hermit_bin_dir / "python3").symlink_to(guest_home / ".cache/hermit/pkg/cpython/bin/python3.12")
             (guest_home / ".cache/hermit/escape-link").symlink_to("../../../.env")
+            (guest_home / ".cache/hermit/abs-escape-passwd").symlink_to("/etc/passwd")
+            (guest_home / ".cache/hermit/abs-escape-env").symlink_to(guest_root / ".env")
 
             class FakeRunner:
                 def __init__(self):
@@ -581,14 +589,45 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(sidecar.read_text(), f"{expected_digest}  {archive.name}\n")
 
             with tarfile.open(archive, "r:gz") as tar:
-                names = [m.name for m in tar.getmembers()]
+                members_by_name = {m.name: m for m in tar.getmembers()}
+                names = list(members_by_name.keys())
             self.assertIn(".cache/hermit/pkg/cpython/bin/python3.12", names)
             self.assertIn(".cache/hermit/pkg/cpython/bin/python3", names)
+            self.assertIn(".cache/hermit/binaries/cpython/python3", names)
+            relativized = members_by_name[".cache/hermit/binaries/cpython/python3"]
+            self.assertTrue(relativized.issym())
+            self.assertEqual(relativized.linkname, "../../pkg/cpython/bin/python3.12")
             self.assertIn(".cache/uv/wheels/pkg.whl", names)
+            self.assertIn(".cache/uv/archive-v0/certifi/cacert.pem", names)
             self.assertIn("ansible/collections/ansible_collections/ansible/posix/META/runtime.yml", names)
+            self.assertIn("ansible/collections/ansible_collections/ansible/posix/changelogs/config.yaml", names)
+            self.assertNotIn("config.yaml", names)
             self.assertNotIn(".cache/hermit/escape-link", names)
-            for forbidden in (".env", "test/keys", "vault-init.json", "tfstate", ".tfplan", ".tfvars", "logs", ".venv"):
+            self.assertNotIn(".cache/hermit/abs-escape-passwd", names)
+            self.assertNotIn(".cache/hermit/abs-escape-env", names)
+            self.assertNotIn("logs/release-check/run.log", names)
+            self.assertFalse(any(n == "logs" or n.startswith("logs/") for n in names), f"logs leaked into {names}")
+            for forbidden in (".env", "test/keys", "vault-init.json", "tfstate", ".tfplan", ".tfvars", ".venv"):
                 self.assertFalse(any(forbidden in n for n in names), f"forbidden path {forbidden} leaked into {names}")
+
+            # Verify exported archive (including relativized absolute symlink and real collection assets) round-trips through extract.
+            restore_home = tmp / "restore-home"
+            restore_root = restore_home / "bootstrap-gitops-test"
+            restore_home.mkdir()
+            restore_root.mkdir()
+            with archive.open("rb") as handle:
+                release.extract_toolchain_cache_stream(restore_root, handle, home=restore_home)
+            self.assertEqual((restore_home / ".cache/hermit/binaries/cpython/python3").read_text(), "cpython")
+            self.assertEqual((restore_home / ".cache/uv/archive-v0/certifi/cacert.pem").read_text(), "CERT-BUNDLE\n")
+            self.assertIn(
+                "CHANGELOG.rst",
+                (restore_root / "ansible/collections/ansible_collections/ansible/posix/changelogs/config.yaml").read_text(),
+            )
+
+    def test_host_commands_reject_guest_root_flag(self):
+        with patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            release.main(["status", "--guest-root", "/tmp/other"])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_export_toolchain_cache_rejects_untrusted_guest_archive_members(self):
         fp = "d" * 64
