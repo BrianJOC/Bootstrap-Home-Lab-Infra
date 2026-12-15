@@ -50,3 +50,14 @@ ansible/collections/
 
 # Git worktrees
 .worktrees/
+
+# Software Factory / Garden hygiene
+.env.*
+!.env.example
+.claude/settings.local.json
+.trellis/tmp/
+.trellis/runs/
+.trellis/readiness-report.json
+artifacts/
+__pycache__/
+*.py[cod]

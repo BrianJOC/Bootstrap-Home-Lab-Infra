@@ -12,7 +12,7 @@ jobs:
   go:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Reject merge-conflict markers
         run: |
           if rg -n '^(<{7}|={7}|>{7})( |$)' --glob '!reports/**' .; then
@@ -21,13 +21,20 @@ jobs:
       - name: Check formatting
         run: test -z "$(bin/gofmt -l cmd internal)"
       - run: bin/go test ./cmd/... ./internal/...
-      - run: bin/go build ./...
-      - run: bin/go vet ./...
+      - run: bin/go build ./cmd/... ./internal/...
+      - run: bin/go vet ./cmd/... ./internal/...
+
+  release-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run Python release, authorization, merge, and Authentik unit tests
+        run: bin/just test-release-check
 
   ansible:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install the Hermit-pinned Ansible test toolchain
         run: bin/just dev-setup
       - name: Syntax check complete stage chain
@@ -41,7 +48,7 @@ jobs:
   terraform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - run: bin/terraform fmt -check -recursive terraform
       - name: Validate roots and modules
         run: bin/just tf-validate

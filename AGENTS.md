@@ -1,75 +1,43 @@
-# Repository Working Agreement
+# AGENTS.md — Repository Working Agreement
 
-This file records the operator's standing instructions for implementation work
-in this repository. Read it together with
-`docs/implementation-working-agreement.md` and the accepted decision documents
-linked there.
+Standing instructions for `bootstrap-home-infra`. Read with [constraints.md](constraints.md), [feature-map.md](feature-map.md), and [docs/implementation-working-agreement.md](docs/implementation-working-agreement.md).
 
-## Default authority
+## Repo Map
 
-Agents may, without asking again:
+- `cmd/bootstrap/`, `cmd/gitops/`: CLI/TUI controller and GitOps reconciliation entrypoints.
+- `internal/`: Layered Go packages (`config`, `ssh`, `adoption` → `runcontext`, `gitops`, `recovery`, `stage` → `ansible`, `terraform`, `logging`, `tui` → `stages`).
+- `ansible/`: Host/runtime playbooks and roles (`production` ansible-lint clean).
+- `terraform/`: Stage-aligned bootstrap roots and reusable API-object modules.
+- `charts/`, `gitops/`: Seeded GitLab service Helm charts and manifests.
+- `scripts/`, `test/`: Release runner, authorized helper, unit fixtures, and disposable QEMU/mock assets.
+- `.trellis/`: Software Factory state (`garden.yaml`, `handoffs/`, `tickets/`, `verdicts/`, `postmortems/`, `observations/`).
 
-- inspect and edit files inside this repository;
-- implement accepted behavior and fix defects;
-- add or update unit, integration, QEMU, Molecule, and static-validation tests;
-- format code and run non-destructive source checks;
-- create, start, stop, and replace repository-owned disposable test VMs,
-  containers, mocks, temporary state, caches, and test configuration;
-- download declared development dependencies when the execution environment
-  requests the required network approval;
-- update documentation, decision status, evidence, and the repository review
-  after implementation changes;
-- make reasonable implementation choices that preserve the accepted
-  architecture and defaults.
+## Authority Boundaries
 
-Do not ask the operator to repeat a decision already recorded in the accepted
-documents. If implementation reveals a contradiction, cite both documents,
-choose the safer reversible interpretation when possible, and record the
-resolution.
+**Autonomous (no re-approval needed):**
+- Inspect/edit repo files, implement accepted behavior, fix defects, and add/update tests.
+- Run non-destructive checks and manage repo-owned disposable VMs, containers, mocks, and caches.
+- Update docs, `.trellis/` state, evidence, and `reports/repository-review-2026-07-26.html` (preserve its existing navy/cream/teal/serif theme; do not redesign).
 
-## Boundaries that still require explicit authority
+**Explicit human authority required:**
+- Mutating any real homelab host, UniFi, TrueNAS, Cloudflare, GitLab, Vault, or external system.
+- Pushing, opening/merging PRs, publishing, or changing remote repo settings.
+- Destructive recovery, credential rotation, data deletion, adoption, or changing accepted decisions.
+- Using real secrets when mocks or synthetic credentials can test the behavior.
 
-- Mutating a real homelab host, UniFi network, TrueNAS system, Cloudflare zone,
-  GitLab instance, Vault instance, or other non-disposable external system.
-- Sending messages, opening pull requests, pushing branches, merging, publishing,
-  or changing remote repository settings.
-- Destructive or irreversible recovery, credential rotation, data deletion, or
-  adoption of an existing server.
-- Changing an accepted product decision rather than implementing it.
-- Using real secrets when mocks or synthetic credentials can perform the test.
+## Toolchain & Verification Commands
 
-Read-only inspection of an explicitly in-scope external target is allowed when
-credentials and connectivity are already available, but report what was
-inspected and do not turn a read-only review into a mutation.
+Use Hermit (`bin/`) for all CLIs and `bin/uv` + `requirements-dev.lock` into `.venv` for Python tools. Never use global Python/uv or Homebrew for setup. Use `/tmp` for Go/Ansible/Terraform caches when home writes are restricted.
 
-## Validation order
+For scoped disposable guest/log execution, prefer `docs/development-permissions.md`'s entry point over ad-hoc shell wrappers.
 
-For recurring checks, logs, and disposable guest operations, use the scoped
-entry point documented in `docs/development-permissions.md`. Prefer its absolute
-invocation over shell wrappers, per-file SCP approvals, or new broad rules.
-This does not expand authority over real systems or publishing.
+```sh
+scripts/dev-doctor.sh source          # Verify local source prerequisites
+bin/just lint-all                     # Conflict, gofmt, Go tests/build/vet, Ansible syntax/lint, Terraform validate
+bin/just test-release-check           # Python release-runner, auth, merge & Authentik unit fixtures
+bin/just release-source               # Full source + generated-project + gateway component suite
+scripts/dev-doctor.sh integration     # Verify Docker/QEMU/Packer/image/key before VM tests
+garden-init audit --target .          # Verify Software Factory garden readiness
+```
 
-1. Run `scripts/dev-doctor.sh source`.
-2. Run conflict, formatting, Go test/build/vet, Ansible syntax/lint, and
-   Terraform format/validate checks.
-3. Add focused regression tests for the changed behavior.
-4. When appropriate, run `scripts/dev-doctor.sh integration`, then use the
-   repository's disposable QEMU and mock workflows.
-5. Run fresh-install, no-change rerun, and interrupted-resume cases before
-   describing a workflow as proven.
-6. Preserve logs/evidence without storing credentials or secret values.
-
-Use writable temporary paths under `/tmp` for Go, Ansible, and Terraform caches
-when the execution environment restricts home-directory writes.
-
-Use the repository's Hermit environment for managed command-line tools. Python
-test packages are the one exception only in packaging form: Hermit owns the
-Python and `uv` executables, and Hermit's `uv` installs the pinned packages into
-the ignored `.venv` from `requirements-dev.lock`. Do not use a global Python,
-global `uv`, Homebrew, or a second tool manager for repository setup.
-
-## Report presentation
-
-Keep `reports/repository-review-2026-07-26.html` in its established navy,
-cream, teal, and serif-heading theme. Update findings and evidence in place; do
-not redesign it unless the operator explicitly requests a redesign.
+Before claiming a workflow proven, run fresh-install, no-change rerun, and interrupted-resume cases and preserve redacted evidence without secrets.
