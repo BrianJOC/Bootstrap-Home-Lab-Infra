@@ -1,0 +1,101 @@
+schema_version: "1.0.0"
+handoff_id: "HND-2026-0001"
+created_at: "2026-12-14T21:15:00-05:00"
+origin_ref: "https://github.com/BrianJOC/Bootstrap-Home-Lab-Infra/pull/2"
+owner: "@BrianJOC"
+
+effort_sizing:
+  tier: "tier-2-standard"
+  door_type: "two-way"
+  risk_profile:
+    consequence: "medium"
+    uncertainty: "medium"
+    reversibility: "high"
+    evidence_strength: "high"
+  rationale: >-
+    Scoped strictly to the disposable ARM64 QEMU experimental release milestone
+    (no real homelab hosts, no production secrets, no live external applies).
+    Reversible via git revert and disposable VM overlays while preserving the
+    October 19 recovered disk until clean-install proof succeeds.
+
+specification:
+  spec_path: "docs/specs/HND-2026-0001-experimental-qemu-milestone.md"
+  spec_hash: "sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9"
+  glossary_refs:
+    - "constraints.md"
+    - "feature-map.md"
+    - "docs/experimental-release-check.md"
+    - "docs/resource-ownership.md"
+    - "docs/ssh-host-trust.md"
+  blast_radius_budget:
+    allowed_paths:
+      - "scripts/**"
+      - "Justfile"
+      - "internal/**"
+      - "ansible/**"
+      - "terraform/**"
+      - "charts/**"
+      - "gitops/**"
+      - "docs/**"
+      - "reports/**"
+      - ".trellis/**"
+    forbidden_paths:
+      - "test/images/preserved-recovered-20261019T185126Z.qcow2"
+      - "test/keys/test_id_ed25519"
+      - ".env"
+      - "vault-init.json"
+      - "config.yaml"
+    max_files_per_slice: 8
+
+decision_ledger:
+  - id: "DEC-001"
+    status: "active"
+    question: "What is the exact \"Done\" boundary for this first Software Factory handoff?"
+    raw_answer: "(Recommended) Milestone 1: Experimental QEMU release READY=YES (fresh-guest bootstrap + GitLab/Authentik/resume/removal; physical hardware & backups deferred)"
+    normalized_constraint: >-
+      Milestone 1 is complete only when scripts/release-check.py reports experimental
+      ready=true on a fresh ARM64 QEMU guest covering fresh-install bootstrap,
+      seed-source binding, GitLab MR plan/protected-main reconcile, installed Authentik
+      allow/deny (200/403), unchanged rerun, interrupted reconcile resume, and reviewed
+      removal; physical hardware and backup/recovery/observability remain explicitly
+      out of scope and unwaived.
+    verification_ref: "bin/just release-source && bin/just release-standup && bin/just release-verify && bin/just release-status"
+
+  - id: "DEC-002"
+    status: "active"
+    question: "What physical hardware do you actually intend to deploy this on once Milestone 1 passes?"
+    raw_answer: "(Recommended) Single ARM64 Raspberry Pi (keep Pi constraints and separate physical readiness gate)"
+    normalized_constraint: >-
+      Preserve ARM64 architecture compatibility and constrained-compute Raspberry Pi
+      defaults; keep the raspberry-pi physical_ready gate separate from experimental
+      QEMU readiness and never claim physical readiness from QEMU results.
+    verification_ref: "bin/just test-release-check"
+
+  - id: "DEC-003"
+    status: "active"
+    question: "How should we eliminate the Oct 19 fresh-guest dev-setup flake (Hermit GitHub TLS reset downloading CPython)?"
+    raw_answer: "(Recommended) Bounded retries + host-side tool/archive cache served to the guest (no full Packer rebuild needed per tool bump)"
+    normalized_constraint: >-
+      Guest dependency setup (dev-setup / Hermit / Python packages / Ansible collections)
+      must use bounded download retries and consume a host-side verified cache or local
+      mirror served/synced to the disposable guest without requiring a Packer base-image
+      rebuild on routine tool updates, while preserving checksum/hash verification.
+    verification_ref: "bin/just test-release-check && bin/just release-standup"
+
+  - id: "DEC-004"
+    status: "active"
+    question: "How should we handle the 75 GB of existing QEMU snapshots and the untracked Oct 19 evidence note?"
+    raw_answer: "(Recommended) Keep the Oct 19 recovered disk until fresh-install passes; commit 2026-10-19-fresh-release.md as baseline evidence"
+    normalized_constraint: >-
+      Preserve test/images/preserved-recovered-20261019T185126Z.qcow2 untouched until
+      fresh-install proof passes, and commit reports/evidence/2026-10-19-fresh-release.md
+      as the sanitized pre-fix baseline record in the Milestone 1 workstream.
+    verification_ref: "git log -n 1 -- reports/evidence/2026-10-19-fresh-release.md && test -f test/images/preserved-recovered-20261019T185126Z.qcow2"
+
+handoff_contract:
+  stop_before_implementation: true
+  required_approvals:
+    - role: "spec-reviewer"
+      approved_by: "@BrianJOC"
+      approved_at: "2026-12-14T21:39:37-05:00"
+  next_recipe: ".trellis/recipes/tier-2-standard.recipe.yaml"
