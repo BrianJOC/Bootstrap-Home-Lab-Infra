@@ -22,15 +22,23 @@ Imports inside `internal/` must stay strictly acyclic and forward-only:
 | **L3 Orchestration** | `internal/stages` | L0–L2 (`ansible`, `config`, `gitops`, `recovery`, `runcontext`, `ssh`, `stage`, `terraform`; never `tui` or `logging`) |
 | **L4 Entrypoints** | `cmd/bootstrap`, `cmd/gitops` | Any `internal/` package; no `internal/` package may import `cmd/` |
 
-## 3. Infrastructure, Security & Trust Invariants
+## 3. Infrastructure, Security & Trust Boundaries
 
+**Threat-model calibration (internal-only homelab):**
+- All services are internal-only with no public inbound exposure; TLS is issued via Cloudflare DNS-01 (`CF_DNS_API_TOKEN` is the sole externally sensitive bootstrap credential).
+- **Do not over-engineer or flag** public-internet controls that do not apply here (WAF rules, DDoS mitigation, public rate limiting, SOC2/PCI compliance theater).
+
+**Mandatory security & trust invariants:**
 - **Explicit human authority required** before mutating any real homelab host, UniFi network, TrueNAS, Cloudflare zone, GitLab, Vault, or publishing/pushing/merging (`docs/implementation-working-agreement.md`).
 - **Fail-closed SSH host trust** (`docs/ssh-host-trust.md`): never disable host-key verification or silently replace host keys on mismatch.
-- **Manual Vault unseal** is the v1 default; never commit `.env`, `vault-init.json`, private keys, controller recovery bundles, `*.tfstate*`, or `*.tfplan`.
+- **Secrets & Vault hygiene:** Manual Vault unseal is the v1 default. Never leave plaintext secrets in git, playbooks, logs, or Terraform outputs (`sensitive = true` required); never commit `.env`, `vault-init.json`, private keys, controller recovery bundles, `*.tfstate*`, or `*.tfplan`. Audit Vault policies/AppRole/OIDC scopes, TLS cert distribution permissions, and internal-interface service bindings.
+- **Authentik SSO wiring:** Verify OIDC client configs, exact redirect URIs, and group-to-access policy bindings (explicit allow/deny enforcement).
 - **Honest verification** (`docs/experimental-release-check.md`): never add manual pass flags, substitute mock OIDC for installed Authentik identity, or claim physical Raspberry Pi readiness from QEMU runs.
 
-## 4. Toolchain, CI & Code Hygiene
+## 4. IaC Craft, Toolchain & CI Hygiene
 
+- **Ansible idempotency:** Tasks and handlers must converge cleanly on repeated runs with zero unintended changes (`ansible-lint` `production` profile clean) and protected file modes/ownership for runtime secrets.
+- **Terraform hygiene:** Pin provider versions via committed `.terraform.lock.hcl`, validate inputs, mark sensitive outputs explicitly, and keep state isolated by root.
 - **Pinned toolchain:** Hermit (`bin/`) owns all CLI binaries; `bin/uv` syncs pinned Python dev tools from hashed `requirements-dev.lock` into `.venv`. Never use global Python, global `uv`, or Homebrew for repository setup.
 - **Root context discipline:** Keep `AGENTS.md` strictly `< 80` lines (repo map, authority boundaries, exact commands only).
 - **CI integrity:** Pin all GitHub Actions in `.github/workflows/` to 40-character commit SHAs.
