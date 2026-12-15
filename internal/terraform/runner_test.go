@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type runnerSink struct {
@@ -66,6 +67,33 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 	case "failure":
 		fmt.Fprintln(os.Stderr, "intentional terraform failure")
 		os.Exit(17)
+	case "init-flaky", "init-hang-then-succeed", "init-always-fail":
+		countFile := os.Getenv("TERRAFORM_HELPER_COUNT_FILE")
+		count := 0
+		if raw, err := os.ReadFile(countFile); err == nil {
+			count, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		}
+		count++
+		if err := os.WriteFile(countFile, []byte(strconv.Itoa(count)), 0600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		scenario := os.Getenv("TERRAFORM_HELPER_SCENARIO")
+		switch scenario {
+		case "init-flaky":
+			if count < 3 {
+				fmt.Fprintln(os.Stderr, "transient download reset")
+				os.Exit(1)
+			}
+		case "init-hang-then-succeed":
+			if count == 1 {
+				time.Sleep(10 * time.Second)
+				os.Exit(1)
+			}
+		case "init-always-fail":
+			fmt.Fprintln(os.Stderr, "persistent download failure")
+			os.Exit(1)
+		}
 	case "output-init":
 		separator := -1
 		for index, argument := range os.Args {
@@ -466,4 +494,127 @@ func TestCopyTreePreservesStageRootModuleLayout(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(destination, "modules", "dns-records", "main.tf")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func envValue(environment []string, key string) (string, bool) {
+	prefix := key + "="
+	for _, entry := range environment {
+		if strings.HasPrefix(entry, prefix) {
+			return strings.TrimPrefix(entry, prefix), true
+		}
+	}
+	return "", false
+}
+
+func TestTerraformEnvSetsDefaultPluginCacheDirAndPreservesOverride(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TF_PLUGIN_CACHE_DIR", "")
+
+	env := terraformEnv(filepath.Join(home, "data"), nil)
+	got, ok := envValue(env, "TF_PLUGIN_CACHE_DIR")
+	if !ok || got == "" {
+		t.Fatalf("expected default TF_PLUGIN_CACHE_DIR in terraformEnv, got ok=%v value=%q", ok, got)
+	}
+	wantDefault := filepath.Join(home, ".cache", "terraform", "plugin-cache")
+	if got != wantDefault {
+		t.Fatalf("default TF_PLUGIN_CACHE_DIR = %q, want %q", got, wantDefault)
+	}
+	info, err := os.Stat(got)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected TF_PLUGIN_CACHE_DIR %q to exist as directory, err=%v", got, err)
+	}
+	if info.Mode().Perm() != 0700 {
+		t.Fatalf("expected mode 0700 on %q, got %o", got, info.Mode().Perm())
+	}
+
+	custom := filepath.Join(t.TempDir(), "custom-plugin-cache")
+	t.Setenv("TF_PLUGIN_CACHE_DIR", custom)
+	envOverride := terraformEnv(filepath.Join(home, "data"), nil)
+	gotOverride, ok := envValue(envOverride, "TF_PLUGIN_CACHE_DIR")
+	if !ok || gotOverride != custom {
+		t.Fatalf("expected explicit TF_PLUGIN_CACHE_DIR %q to be preserved, got %q (ok=%v)", custom, gotOverride, ok)
+	}
+}
+
+func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
+	origTimeout := terraformInitTimeout
+	origAttempts := terraformInitMaxAttempts
+	origDelays := terraformInitRetryDelays
+	t.Cleanup(func() {
+		terraformInitTimeout = origTimeout
+		terraformInitMaxAttempts = origAttempts
+		terraformInitRetryDelays = origDelays
+	})
+	terraformInitTimeout = 250 * time.Millisecond
+	terraformInitMaxAttempts = 3
+	terraformInitRetryDelays = []time.Duration{0, 0}
+
+	t.Run("recovers after transient init failures", func(t *testing.T) {
+		installTerraformHelper(t, "init-flaky")
+		countFile := filepath.Join(t.TempDir(), "count")
+		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
+		t.Setenv("HOME", t.TempDir())
+		runner := &Runner{sink: &runnerSink{}}
+		env := terraformEnv(t.TempDir(), nil)
+		if err := runner.run(t.TempDir(), env, localInitArgs()...); err != nil {
+			t.Fatalf("expected init retry recovery, got %v", err)
+		}
+		raw, err := os.ReadFile(countFile)
+		if err != nil || strings.TrimSpace(string(raw)) != "3" {
+			t.Fatalf("expected 3 attempts, got %q (err=%v)", string(raw), err)
+		}
+	})
+
+	t.Run("kills hung init on timeout and succeeds on retry", func(t *testing.T) {
+		installTerraformHelper(t, "init-hang-then-succeed")
+		countFile := filepath.Join(t.TempDir(), "count")
+		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
+		t.Setenv("HOME", t.TempDir())
+		runner := &Runner{sink: &runnerSink{}}
+		env := terraformEnv(t.TempDir(), nil)
+		start := time.Now()
+		if err := runner.run(t.TempDir(), env, localInitArgs()...); err != nil {
+			t.Fatalf("expected hung init timeout retry recovery, got %v", err)
+		}
+		if time.Since(start) > 4*time.Second {
+			t.Fatalf("expected timeout kill well under 4s, elapsed=%v", time.Since(start))
+		}
+		raw, err := os.ReadFile(countFile)
+		if err != nil || strings.TrimSpace(string(raw)) != "2" {
+			t.Fatalf("expected 2 attempts, got %q (err=%v)", string(raw), err)
+		}
+	})
+
+	t.Run("fails closed after exhausting init attempts", func(t *testing.T) {
+		installTerraformHelper(t, "init-always-fail")
+		countFile := filepath.Join(t.TempDir(), "count")
+		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
+		t.Setenv("HOME", t.TempDir())
+		runner := &Runner{sink: &runnerSink{}}
+		env := terraformEnv(t.TempDir(), nil)
+		if err := runner.run(t.TempDir(), env, localInitArgs()...); err == nil {
+			t.Fatal("expected error after exhausting init attempts")
+		}
+		raw, err := os.ReadFile(countFile)
+		if err != nil || strings.TrimSpace(string(raw)) != "3" {
+			t.Fatalf("expected exactly 3 attempts, got %q (err=%v)", string(raw), err)
+		}
+	})
+
+	t.Run("never retries non-init commands like plan", func(t *testing.T) {
+		installTerraformHelper(t, "init-always-fail")
+		countFile := filepath.Join(t.TempDir(), "count")
+		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
+		t.Setenv("HOME", t.TempDir())
+		runner := &Runner{sink: &runnerSink{}}
+		env := terraformEnv(t.TempDir(), nil)
+		if err := runner.run(t.TempDir(), env, "plan", "-input=false"); err == nil {
+			t.Fatal("expected plan failure")
+		}
+		raw, err := os.ReadFile(countFile)
+		if err != nil || strings.TrimSpace(string(raw)) != "1" {
+			t.Fatalf("expected plan to run exactly once, got %q (err=%v)", string(raw), err)
+		}
+	})
 }
