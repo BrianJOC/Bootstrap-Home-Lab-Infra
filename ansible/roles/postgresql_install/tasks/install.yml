@@ -7,6 +7,7 @@
       - lsb-release
     state: present
     update_cache: true
+    lock_timeout: 300
 
 # Fetch and dearmor the PGDG signing key. SHA256 checksum of the armored .asc
 # file pins the key to the known PGDG release — detects CDN compromise or MITM.
@@ -46,6 +47,7 @@
       - python3-psycopg2
     state: present
     update_cache: true
+    lock_timeout: 300
 
 - name: Ensure PostgreSQL service is started and enabled
   ansible.builtin.systemd:
