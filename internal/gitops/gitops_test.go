@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
@@ -452,5 +453,108 @@ func TestServiceRootSuppliesAbsoluteGatewayChartAndPostrenderBinary(t *testing.T
 	text := string(raw)
 	if !strings.Contains(text, "var.gateway_chart") || !strings.Contains(text, "var.postrender_binary") {
 		t.Fatalf("terraform/modules/web-service/main.tf must consume var.gateway_chart and var.postrender_binary")
+	}
+}
+
+type initProbeExecutor struct {
+	initArgs   [][]string
+	initEnvs   []map[string]string
+	initFails  int
+	applyCalls int
+	failApply  bool
+}
+
+func (e *initProbeExecutor) Run(_ context.Context, _ string, args []string, env map[string]string, _ io.Reader) ([]byte, error) {
+	if len(args) < 2 {
+		return nil, nil
+	}
+	switch args[1] {
+	case "init":
+		e.initArgs = append(e.initArgs, append([]string(nil), args[1:]...))
+		copied := map[string]string{}
+		for k, v := range env {
+			copied[k] = v
+		}
+		e.initEnvs = append(e.initEnvs, copied)
+		if e.initFails > 0 {
+			e.initFails--
+			return nil, errors.New("transient provider download EOF")
+		}
+	case "plan":
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "-out=") {
+				return nil, os.WriteFile(strings.TrimPrefix(arg, "-out="), []byte("plan"), 0600)
+			}
+		}
+	case "show":
+		return []byte(`{"resource_changes":[]}`), nil
+	case "apply":
+		e.applyCalls++
+		if e.failApply {
+			return nil, errors.New("apply error")
+		}
+	}
+	return nil, nil
+}
+
+func TestGitOpsTerraformInitSetsPluginCacheLockfileAndRetries(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	oldBackoff := gitopsInitRetryDelay
+	gitopsInitRetryDelay = func(int) time.Duration { return 0 }
+	t.Cleanup(func() { gitopsInitRetryDelay = oldBackoff })
+
+	project := t.TempDir()
+	lockedDir := filepath.Join(project, "locked")
+	unlockedDir := filepath.Join(project, "unlocked")
+	if err := os.MkdirAll(lockedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(unlockedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockedDir, ".terraform.lock.hcl"), []byte("# lock\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &initProbeExecutor{initFails: 2, failApply: true}
+	r := &Runner{
+		Project:  project,
+		Executor: probe,
+		HTTP:     &http.Client{Transport: &fixtureTransport{}},
+		Output:   &bytes.Buffer{},
+		Env:      map[string]string{"CI_API_V4_URL": "https://gitlab.lab.test/api/v4", "CI_PROJECT_ID": "1", "CI_JOB_TOKEN": "synthetic-job-token"},
+		work:     t.TempDir(),
+	}
+
+	// Locked root: retries 2 transient init failures, passes -lockfile=readonly and TF_PLUGIN_CACHE_DIR, never retries apply.
+	err := r.terraform(context.Background(), "apply", Root{State: "bootstrap-gitlab", Directory: "locked"}, map[string]any{})
+	if err == nil {
+		t.Fatal("expected injected apply failure")
+	}
+	if len(probe.initArgs) != 3 {
+		t.Fatalf("locked init attempts = %d, want 3", len(probe.initArgs))
+	}
+	if probe.applyCalls != 1 {
+		t.Fatalf("apply calls = %d, want 1 (must never retry apply)", probe.applyCalls)
+	}
+	if !strings.Contains(strings.Join(probe.initArgs[0], " "), "-lockfile=readonly") {
+		t.Fatalf("locked root init args missing -lockfile=readonly: %v", probe.initArgs[0])
+	}
+	cacheDir := probe.initEnvs[0]["TF_PLUGIN_CACHE_DIR"]
+	if cacheDir == "" || !strings.HasSuffix(cacheDir, filepath.Join("terraform", "plugin-cache")) {
+		t.Fatalf("TF_PLUGIN_CACHE_DIR = %q, want .../terraform/plugin-cache", cacheDir)
+	}
+
+	// Unlocked dynamically generated root (services-*): must omit -lockfile=readonly.
+	probe2 := &initProbeExecutor{}
+	r.Executor = probe2
+	if err := r.terraform(context.Background(), "plan", Root{State: "services-bootstrap", Directory: "unlocked"}, map[string]any{}); err != nil {
+		t.Fatalf("unlocked plan failed: %v", err)
+	}
+	if len(probe2.initArgs) != 1 {
+		t.Fatalf("unlocked init attempts = %d, want 1", len(probe2.initArgs))
+	}
+	if strings.Contains(strings.Join(probe2.initArgs[0], " "), "-lockfile=readonly") {
+		t.Fatalf("unlocked root must not pass -lockfile=readonly: %v", probe2.initArgs[0])
 	}
 }

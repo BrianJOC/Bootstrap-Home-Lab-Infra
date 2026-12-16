@@ -274,8 +274,37 @@ func (r *Runner) variables(root Root) (map[string]any, error) {
 	return v, nil
 }
 
+const (
+	gitopsInitMaxAttempts = 3
+	gitopsInitTimeout     = 5 * time.Minute
+)
+
+var gitopsInitRetryDelay = func(attempt int) time.Duration {
+	return time.Duration(1<<uint(attempt)) * time.Second
+}
+
+func gitopsPluginCacheDir() string {
+	base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
+	if base == "" {
+		if dir, err := os.UserCacheDir(); err == nil && dir != "" {
+			base = dir
+		}
+	}
+	if base == "" {
+		return ""
+	}
+	dir := filepath.Join(base, "terraform", "plugin-cache")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return ""
+	}
+	return dir
+}
+
 func (r *Runner) command(ctx context.Context, root Root, args []string, extra map[string]string) ([]byte, error) {
 	env := map[string]string{"TF_IN_AUTOMATION": "true", "TF_INPUT": "false", "TF_DATA_DIR": filepath.Join(r.work, "data", root.State), "TF_VAR_vault_token": r.token, "VAULT_TOKEN": r.token, "TF_HTTP_USERNAME": "gitlab-ci-token", "TF_HTTP_PASSWORD": r.Env["CI_JOB_TOKEN"]}
+	if cacheDir := gitopsPluginCacheDir(); cacheDir != "" {
+		env["TF_PLUGIN_CACHE_DIR"] = cacheDir
+	}
 	base := strings.TrimSuffix(r.Env["CI_API_V4_URL"], "/") + "/projects/" + r.Env["CI_PROJECT_ID"] + "/terraform/state/" + root.State
 	env["TF_HTTP_ADDRESS"], env["TF_HTTP_LOCK_ADDRESS"], env["TF_HTTP_UNLOCK_ADDRESS"] = base, base+"/lock", base+"/lock"
 	env["TF_HTTP_LOCK_METHOD"], env["TF_HTTP_UNLOCK_METHOD"] = "POST", "DELETE"
@@ -328,7 +357,11 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 			return fmt.Errorf("existing remote state %s is unavailable (HTTP %d); refusing empty-state recreation", root.State, response.StatusCode)
 		}
 	}
-	if _, err := r.command(ctx, root, []string{"init", "-reconfigure", "-input=false", "-no-color"}, nil); err != nil {
+	initArgs := []string{"init", "-reconfigure", "-input=false", "-no-color"}
+	if _, err := os.Stat(filepath.Join(directory, ".terraform.lock.hcl")); err == nil {
+		initArgs = append(initArgs, "-lockfile=readonly")
+	}
+	if err := r.initWithRetry(ctx, root, initArgs); err != nil {
 		return err
 	}
 	varsPath := filepath.Join(r.work, root.State+".tfvars.json")
@@ -381,6 +414,35 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 }
 
 func osMkdir(path string) error { return os.MkdirAll(path, 0700) }
+
+func (r *Runner) initWithRetry(ctx context.Context, root Root, initArgs []string) error {
+	var lastErr error
+	for attempt := 0; attempt < gitopsInitMaxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := gitopsInitRetryDelay(attempt)
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, gitopsInitTimeout)
+		_, err := r.command(attemptCtx, root, initArgs, nil)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	return lastErr
+}
 
 func (r *Runner) checkServices(ctx context.Context) error {
 	client := *r.client()
