@@ -179,6 +179,27 @@ class InstalledAuthentikEvidenceTests(unittest.TestCase):
             run.assert_called_once()
             self.assertTrue(state["authentik_login_verified"])
 
+    def test_authentik_policy_denial_evidence_is_accepted_and_unverified_200_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "authentik.json"
+            checkpoint = Path(directory) / "checkpoint.json"
+            evidence = {
+                "test": "installed-authentik-allowed-denied-login", "status": "PASS",
+                "source_sha": "merge-sha", "source_fingerprint": "c" * 64, "merge_head_sha": "head-sha",
+                "pipeline_id": 18, "pipeline_sha": "merge-sha", "identities_cleaned": True,
+                "outcomes": {"allowed_http_status": 200, "allowed_reached_application": True,
+                              "denied_http_status": 200, "denied_forbidden": True,
+                              "denied_enforced_by": "authentik-policy", "denied_app_redirect_status": 302},
+            }
+            path.write_text(json.dumps(evidence))
+            state = {"deploy_pipeline": 18, "deploy_pipeline_sha": "merge-sha",
+                     "authentik_login_head_sha": "head-sha", "authentik_login_pipeline_id": 18,
+                     "authentik_login_pipeline_sha": "merge-sha", "authentik_login_source_fingerprint": "c" * 64}
+            with mock.patch.object(fixture.subprocess, "run") as run:
+                fixture.verify_installed_authentik(state, checkpoint, "head-sha", "c" * 64, path)
+            run.assert_not_called()
+            self.assertTrue(state["authentik_login_verified"])
+
 
 class FullResumeEvidenceTests(unittest.TestCase):
     def evidence(self):

@@ -179,14 +179,51 @@ def decode_challenge(body):
     return value
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_LAST_SESSION_JAR = None
+
+
+def verify_app_unauthenticated(jar=None):
+    session_jar = jar if jar is not None else _LAST_SESSION_JAR
+    handlers = [NoRedirect()]
+    if session_jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(session_jar))
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(APP)
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        location = error.headers.get("Location", "")
+        error.read()
+        parsed = urllib.parse.urlsplit(location)
+        if error.code == 302 and parsed.scheme == "https" and parsed.hostname == "authentik.lab.test":
+            return 302
+        return error.code
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure("could not verify that denied user remains unauthenticated at whoami") from None
+
+
 def login_as(username, password):
+    global _LAST_SESSION_JAR
     jar = http.cookiejar.CookieJar()
+    _LAST_SESSION_JAR = jar
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    status, login_url, _ = open_response(opener, APP)
-    if status != 200 or urllib.parse.urlsplit(login_url).hostname != "authentik.lab.test":
+    status, url, body = open_response(opener, APP)
+    if status != 200 or urllib.parse.urlsplit(url).hostname != "authentik.lab.test":
         raise CheckFailure("the deployed service did not start its Authentik login redirect")
-    continuation = authentik_flow(opener, login_url, username, password)
-    return open_response(opener, continuation)
+    for _ in range(4):
+        parsed = urllib.parse.urlsplit(url)
+        if status == 200 and parsed.hostname == "authentik.lab.test" and re.fullmatch(r"/if/flow/[A-Za-z0-9_-]+/?", parsed.path):
+            continuation = authentik_flow(opener, url, username, password)
+            status, url, body = open_response(opener, continuation)
+        else:
+            break
+    return status, url, body
 
 
 def run(args):
@@ -234,12 +271,30 @@ def run(args):
         if not evidence["outcomes"]["allowed_reached_application"]:
             raise CheckFailure("allowed Authentik user did not reach the deployed whoami application")
 
-        denied_status, denied_url, _ = login_as(denied_name, password)
+        denied_status, denied_url, denied_body = login_as(denied_name, password)
         evidence["outcomes"]["denied_http_status"] = denied_status
-        evidence["outcomes"]["denied_forbidden"] = (
-            denied_status == 403 and urllib.parse.urlsplit(denied_url).hostname == "whoami.lab.test"
-            and urllib.parse.urlsplit(denied_url).path == "/oauth2/callback"
+        denied_parsed = urllib.parse.urlsplit(denied_url)
+        gateway_denied = (
+            denied_status == 403 and denied_parsed.hostname == "whoami.lab.test"
+            and denied_parsed.path == "/oauth2/callback"
         )
+        policy_denied = (
+            denied_status in (200, 403)
+            and denied_parsed.hostname == "authentik.lab.test"
+            and denied_parsed.path == "/application/o/authorize/"
+            and b"Permission denied" in denied_body
+            and b"Hostname: whoami-" not in denied_body
+        )
+        if gateway_denied:
+            evidence["outcomes"]["denied_enforced_by"] = "gateway"
+            evidence["outcomes"]["denied_forbidden"] = True
+        elif policy_denied:
+            redirect_status = verify_app_unauthenticated()
+            evidence["outcomes"]["denied_enforced_by"] = "authentik-policy"
+            evidence["outcomes"]["denied_app_redirect_status"] = redirect_status
+            evidence["outcomes"]["denied_forbidden"] = (redirect_status == 302)
+        else:
+            evidence["outcomes"]["denied_forbidden"] = False
         if not evidence["outcomes"]["denied_forbidden"]:
             raise CheckFailure("denied Authentik user was not rejected by the deployed access gateway")
     except CheckFailure as error:
@@ -256,7 +311,12 @@ def run(args):
     write_evidence(Path(args.evidence), evidence)
     if failure:
         raise failure
-    print(f"installed Authentik E2E passed: allowed=200 denied=403 pipeline={args.pipeline_id} sha={args.pipeline_sha}", flush=True)
+    print(
+        f"installed Authentik E2E passed: allowed=200 denied={evidence['outcomes']['denied_http_status']} "
+        f"enforced_by={evidence['outcomes'].get('denied_enforced_by', 'gateway')} "
+        f"pipeline={args.pipeline_id} sha={args.pipeline_sha}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

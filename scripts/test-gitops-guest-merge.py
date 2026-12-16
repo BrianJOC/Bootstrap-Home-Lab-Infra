@@ -305,6 +305,21 @@ def verify_deploy():
     print("core DNS, host timer, trusted TLS/authentication redirect, and internal health verified", flush=True)
 
 
+def authentik_outcomes_passed(outcomes):
+    if not isinstance(outcomes, dict):
+        return False
+    allowed_ok = outcomes.get("allowed_http_status") == 200 and outcomes.get("allowed_reached_application") is True
+    denied_ok = outcomes.get("denied_forbidden") is True and (
+        outcomes.get("denied_http_status") == 403
+        or (
+            outcomes.get("denied_enforced_by") == "authentik-policy"
+            and outcomes.get("denied_http_status") in (200, 403)
+            and outcomes.get("denied_app_redirect_status") == 302
+        )
+    )
+    return allowed_ok and denied_ok
+
+
 def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, evidence_path):
     pipeline_id, pipeline_sha = state.get("deploy_pipeline"), state.get("deploy_pipeline_sha")
     if not pipeline_id or not pipeline_sha:
@@ -331,8 +346,7 @@ def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, 
             evidence = None
     outcomes = evidence.get("outcomes", {}) if isinstance(evidence, dict) else {}
     if (not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items())
-            or outcomes.get("allowed_http_status") != 200 or not outcomes.get("allowed_reached_application")
-            or outcomes.get("denied_http_status") != 403 or not outcomes.get("denied_forbidden")):
+            or not authentik_outcomes_passed(outcomes)):
         command = [
             sys.executable, str(Path(__file__).with_name("test-gitops-guest-authentik.py")),
             "--source-sha", pipeline_sha, "--head-sha", head_sha,
@@ -347,8 +361,7 @@ def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, 
             raise RuntimeError("installed Authentik E2E did not produce readable evidence") from None
         outcomes = evidence.get("outcomes", {}) if isinstance(evidence, dict) else {}
         if (not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items())
-                or outcomes.get("allowed_http_status") != 200 or not outcomes.get("allowed_reached_application")
-                or outcomes.get("denied_http_status") != 403 or not outcomes.get("denied_forbidden")):
+                or not authentik_outcomes_passed(outcomes)):
             raise RuntimeError("installed Authentik E2E evidence is incomplete or bound to another deploy")
     state["authentik_login_head_sha"] = head_sha
     state["authentik_login_pipeline_id"] = pipeline_id

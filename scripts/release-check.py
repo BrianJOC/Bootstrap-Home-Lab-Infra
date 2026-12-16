@@ -792,8 +792,15 @@ def verify_lifecycle_evidence(value, source, fixture):
                and auth_outcomes_valid
                and outcomes.get("allowed_http_status") == 200
                and outcomes.get("allowed_reached_application") is True
-               and outcomes.get("denied_http_status") == 403
-               and outcomes.get("denied_forbidden") is True)
+               and outcomes.get("denied_forbidden") is True
+               and (
+                   outcomes.get("denied_http_status") == 403
+                   or (
+                       outcomes.get("denied_enforced_by") == "authentik-policy"
+                       and outcomes.get("denied_http_status") in (200, 403)
+                       and outcomes.get("denied_app_redirect_status") == 302
+                   )
+               ))
     resume_ok = (current_fixture and checkpoint_bound and isinstance(resume, dict)
                  and resume.get("schema") == 1 and resume.get("status") == "PASS"
                  and resume.get("source_fingerprint") == source
