@@ -172,6 +172,18 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
         self.assertNotIn("-r ansible/requirements.yml -p ansible/collections --force", justfile_text)
         self.assertIn("-r ansible/requirements.yml -p ansible/collections", justfile_text)
 
+    def test_tmp_cache_paths_are_uid_scoped_to_prevent_multi_user_collisions(self) -> None:
+        for path in (JUSTFILE, BOOTSTRAP_SCRIPT):
+            text = path.read_text(encoding="utf-8")
+            for base in ("bootstrap-home-infra-ansible-local", "bootstrap-home-infra-go-cache"):
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if base in line:
+                        self.assertIn(
+                            f"{base}-$(id -u)",
+                            line,
+                            msg=f"{path.name}:{lineno} uses unscoped shared /tmp path: {line}",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

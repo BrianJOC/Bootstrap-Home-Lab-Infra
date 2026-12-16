@@ -120,7 +120,7 @@ EOF
   bin/just build
   export PATH="$PWD/.venv/bin:$PWD/bin:$PATH"
   export ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg"
-  export ANSIBLE_LOCAL_TEMP=/tmp/bootstrap-home-infra-ansible-local
+  export ANSIBLE_LOCAL_TEMP="/tmp/bootstrap-home-infra-ansible-local-$(id -u)"
   export ACME_SERVER_URL=https://pebble:14000/dir
   export ACME_CA_CERT_URL=http://10.0.2.2:8080/pebble.minica.pem
   export ACME_ISSUING_CA_CERT_URL=https://pebble:15000/roots/0
