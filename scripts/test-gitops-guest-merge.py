@@ -154,7 +154,16 @@ def ensure_mr_plan(gitlab, iid):
     if successful_mr_plan(gitlab, iid, sha):
         print(f"MR !{iid} has a successful plan for {sha[:12]}", flush=True)
         return sha
-    pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+    pipeline = None
+    for attempt in range(5):
+        try:
+            pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+            break
+        except APIError as error:
+            if error.status == 405 and attempt + 1 < 5:
+                time.sleep(3)
+                continue
+            raise
     wait_pipeline(gitlab, pipeline["id"])
     jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}/jobs")
     if not any(job.get("name") == "plan" and job.get("status") == "success" for job in jobs):

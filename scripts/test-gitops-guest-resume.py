@@ -26,13 +26,21 @@ class GitLab:
         request = urllib.request.Request(BASE + path, data=payload, method=method,
                                          headers={"PRIVATE-TOKEN": self.token,
                                                   "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=90) as response:
-                return response.read() if raw else (json.load(response) if response.status != 204 else None)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"GitLab API returned HTTP {error.code}") from None
-        except urllib.error.URLError:
-            raise RuntimeError("GitLab API could not be reached") from None
+        attempts = 4 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    return response.read() if raw else (json.load(response) if response.status != 204 else None)
+            except urllib.error.HTTPError as error:
+                if method == "GET" and error.code in (502, 503, 504) and attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(f"GitLab API returned HTTP {error.code}") from None
+            except (urllib.error.URLError, TimeoutError):
+                if attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError("GitLab API could not be reached") from None
 
     @property
     def root(self):

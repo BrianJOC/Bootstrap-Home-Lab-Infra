@@ -316,6 +316,58 @@ class RemovalProbeTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 1)
         self.assertEqual(sleeper.call_count, 0)
 
+    def test_ensure_mr_plan_retries_405_while_mr_diff_is_preparing(self):
+        class FlakyPlanGitLab(FakeGitLab):
+            def __init__(self):
+                super().__init__()
+                self.post_attempts = 0
+
+            def api(self, method, path, body=None, raw=False):
+                self.calls.append((method, path, body))
+                if path == "/merge_requests/12/pipelines" and method == "GET":
+                    return []
+                if path == "/merge_requests/12/pipelines" and method == "POST":
+                    self.post_attempts += 1
+                    if self.post_attempts < 3:
+                        raise fixture.APIError(method, path, 405)
+                    return {"id": 99}
+                if path == "/pipelines/99":
+                    return {"id": 99, "status": "success", "sha": "head-sha"}
+                if path == "/pipelines/99/jobs":
+                    return [{"id": 1, "name": "plan", "status": "success"}]
+                raise AssertionError((method, path))
+
+        gitlab = FlakyPlanGitLab()
+        with mock.patch.object(fixture.time, "sleep") as sleeper:
+            sha = fixture.ensure_mr_plan(gitlab, 12)
+        self.assertEqual(sha, "head-sha")
+        self.assertEqual(gitlab.post_attempts, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_resume_gitlab_api_retries_transient_get_but_not_post(self):
+        resume_spec = importlib.util.spec_from_file_location("gitops_guest_resume", SCRIPT.with_name("test-gitops-guest-resume.py"))
+        resume = importlib.util.module_from_spec(resume_spec)
+        resume_spec.loader.exec_module(resume)
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        err_504 = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 504, "Gateway Timeout", {}, None)
+        gitlab = resume.GitLab("synthetic-token")
+        with mock.patch.object(resume.urllib.request, "urlopen", side_effect=[err_504, response]) as opener, \
+                mock.patch.object(resume.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/400")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+        with mock.patch.object(resume.urllib.request, "urlopen", side_effect=err_504) as opener, \
+                mock.patch.object(resume.time, "sleep") as sleeper:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 504"):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
