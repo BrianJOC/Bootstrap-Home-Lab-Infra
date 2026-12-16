@@ -22,3 +22,7 @@ variable "postrender_binary" {
   type    = string
   default = ""
 }
+variable "provider_ca_bundle" {
+  type    = string
+  default = ""
+}

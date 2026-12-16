@@ -7,3 +7,4 @@ cookieSecret: ""
 allowedGroups: []
 upstream: ""
 nodePort: 31000
+caBundle: ""

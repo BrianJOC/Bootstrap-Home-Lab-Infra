@@ -558,3 +558,79 @@ func TestGitOpsTerraformInitSetsPluginCacheLockfileAndRetries(t *testing.T) {
 		t.Fatalf("unlocked root must not pass -lockfile=readonly: %v", probe2.initArgs[0])
 	}
 }
+
+func TestServiceRootPropagatesCustomACMECABundleAndGatewayTemplate(t *testing.T) {
+	oldPaths := customACMECAPaths
+	t.Cleanup(func() { customACMECAPaths = oldPaths })
+
+	enabled := true
+	svc := []Service{{
+		Name:          "whoami",
+		Hostname:      "whoami.lab.test",
+		Authentik:     &enabled,
+		AllowedGroups: []string{"adults"},
+		Target: Target{
+			Cluster:      "bootstrap",
+			Namespace:    "service-whoami",
+			HelmChart:    "charts/whoami",
+			ChartVersion: "1.0.0",
+			Service:      "whoami",
+			Port:         80,
+			NodePort:     31080,
+		},
+	}}
+
+	// Empty when no custom ACME CA files exist.
+	customACMECAPaths = []string{filepath.Join(t.TempDir(), "missing.crt")}
+	doc, err := ServiceRoot("/srv/iac", "/tmp/kc", "lab.test", "bootstrap", svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whoami := doc["module"].(map[string]any)["whoami"].(map[string]any)
+	if got := whoami["provider_ca_bundle"]; got != "" {
+		t.Fatalf("provider_ca_bundle without CA files = %q, want empty", got)
+	}
+
+	// Populated when custom ACME CA files exist.
+	caDir := t.TempDir()
+	ca1 := filepath.Join(caDir, "ca1.crt")
+	ca2 := filepath.Join(caDir, "ca2.crt")
+	if err := os.WriteFile(ca1, []byte("-----BEGIN CERTIFICATE-----\nAAA\n-----END CERTIFICATE-----\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ca2, []byte("-----BEGIN CERTIFICATE-----\nBBB\n-----END CERTIFICATE-----\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	customACMECAPaths = []string{ca1, ca2}
+	doc2, err := ServiceRoot("/srv/iac", "/tmp/kc", "lab.test", "bootstrap", svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whoami2 := doc2["module"].(map[string]any)["whoami"].(map[string]any)
+	bundle, _ := whoami2["provider_ca_bundle"].(string)
+	if !strings.Contains(bundle, "AAA") || !strings.Contains(bundle, "BBB") {
+		t.Fatalf("provider_ca_bundle = %q, want both CA PEM blocks", bundle)
+	}
+
+	// Verify Terraform module and Helm chart wire caBundle without disabling TLS verification.
+	tfRaw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "web-service", "main.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(tfRaw), "var.provider_ca_bundle") {
+		t.Fatal("terraform/modules/web-service/main.tf must pass var.provider_ca_bundle to service-gateway")
+	}
+	chartRaw, err := os.ReadFile(filepath.Join("..", "..", "charts", "service-gateway", "templates", "gateway.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	chartText := string(chartRaw)
+	for _, want := range []string{"--provider-ca-file=/etc/ssl/custom/ca.pem", "--use-system-trust-store=true", "kind: ConfigMap", ".Values.caBundle"} {
+		if !strings.Contains(chartText, want) {
+			t.Fatalf("charts/service-gateway/templates/gateway.yaml missing %q", want)
+		}
+	}
+	if strings.Contains(chartText, "ssl-insecure-skip-verify") {
+		t.Fatal("charts/service-gateway must never disable TLS verification")
+	}
+}

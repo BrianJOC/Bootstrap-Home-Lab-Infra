@@ -49,5 +49,6 @@ resource "helm_release" "gateway" {
     allowedGroups = var.allowed_groups
     upstream      = "http://${var.upstream_service}.${var.namespace}.svc.cluster.local:${var.upstream_port}"
     nodePort      = var.node_port
+    caBundle      = var.provider_ca_bundle
   })]
 }
