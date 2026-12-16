@@ -274,6 +274,27 @@ class RemovalProbeTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 1)
         self.assertEqual(sleeper.call_count, 0)
 
+    def test_gitlab_api_retries_transient_get_504_but_not_post_504(self):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        err_504 = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 504, "Gateway Timeout", {}, None)
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=[err_504, response]) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/386")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=err_504) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaises(fixture.APIError):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

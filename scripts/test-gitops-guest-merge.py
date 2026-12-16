@@ -45,6 +45,9 @@ class GitLab:
                 with urllib.request.urlopen(request, timeout=120) as response:
                     return response.read().decode() if raw else (json.load(response) if response.status != 204 else None)
             except urllib.error.HTTPError as error:
+                if method == "GET" and error.code in (502, 503, 504) and attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
                 raise APIError(method, path, error.code) from None
             except (urllib.error.URLError, TimeoutError) as error:
                 if attempt + 1 < attempts:
