@@ -50,6 +50,22 @@
     group: root
   notify: restart k3s
 
+- name: Create k3s auto-deploy manifests directory
+  ansible.builtin.file:
+    path: "{{ k3s_data_dir }}/server/manifests"
+    state: directory
+    mode: "0700"
+    owner: root
+    group: root
+
+- name: Configure k3s CoreDNS forwarding for internal domain
+  ansible.builtin.template:
+    src: coredns-custom.yaml.j2
+    dest: "{{ k3s_data_dir }}/server/manifests/bootstrap-coredns-custom.yaml"
+    mode: "0600"
+    owner: root
+    group: root
+
 - name: Install k3s systemd service
   ansible.builtin.template:
     src: k3s.service.j2
