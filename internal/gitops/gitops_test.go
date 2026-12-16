@@ -634,3 +634,17 @@ func TestServiceRootPropagatesCustomACMECABundleAndGatewayTemplate(t *testing.T)
 		t.Fatal("charts/service-gateway must never disable TLS verification")
 	}
 }
+
+func TestWebServiceCookieSecretUsesURLSafeBase64(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "web-service", "main.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "random_id.cookie.b64_url") {
+		t.Fatal("terraform/modules/web-service/main.tf must use random_id.cookie.b64_url for oauth2-proxy cookieSecret")
+	}
+	if strings.Contains(text, "random_id.cookie.b64_std") {
+		t.Fatal("terraform/modules/web-service/main.tf must not use random_id.cookie.b64_std (breaks oauth2-proxy URL-safe base64 decoding)")
+	}
+}

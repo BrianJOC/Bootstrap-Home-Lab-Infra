@@ -45,7 +45,7 @@ resource "helm_release" "gateway" {
     issuer        = var.issuer
     clientID      = var.name
     clientSecret  = var.client_secret
-    cookieSecret  = random_id.cookie.b64_std
+    cookieSecret  = random_id.cookie.b64_url
     allowedGroups = var.allowed_groups
     upstream      = "http://${var.upstream_service}.${var.namespace}.svc.cluster.local:${var.upstream_port}"
     nodePort      = var.node_port
