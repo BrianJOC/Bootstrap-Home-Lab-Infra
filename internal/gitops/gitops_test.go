@@ -387,3 +387,31 @@ func TestGeneratedProjectToolsAndCharts(t *testing.T) {
 		}
 	}
 }
+
+func TestGitOpsPlanPolicyAllowsReadOnlySysAudit(t *testing.T) {
+	policyPath := filepath.Join("..", "..", "terraform", "modules", "vault-gitlab-jwt", "gitops-plan.hcl")
+	raw, err := os.ReadFile(policyPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", policyPath, err)
+	}
+	var auditLine string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, `path "sys/audit"`) {
+			auditLine = line
+			break
+		}
+	}
+	if auditLine == "" {
+		t.Fatalf("gitops-plan.hcl missing path \"sys/audit\" rule")
+	}
+	for _, required := range []string{`"read"`, `"sudo"`} {
+		if !strings.Contains(auditLine, required) {
+			t.Fatalf("gitops-plan.hcl sys/audit rule must include %s (Vault requires sudo to read sys/audit): %s", required, auditLine)
+		}
+	}
+	for _, forbidden := range []string{`"create"`, `"update"`, `"delete"`} {
+		if strings.Contains(auditLine, forbidden) {
+			t.Fatalf("gitops-plan.hcl sys/audit rule must stay read-only, found %s: %s", forbidden, auditLine)
+		}
+	}
+}
