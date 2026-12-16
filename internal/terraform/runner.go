@@ -215,7 +215,7 @@ func importResourceArgs(statePath, address, id string, variables map[string]stri
 }
 
 func localInitArgs() []string {
-	return []string{"init", "-backend=false", "-reconfigure", "-input=false", "-no-color"}
+	return []string{"init", "-backend=false", "-reconfigure", "-input=false", "-lockfile=readonly", "-no-color"}
 }
 
 // adoptLegacyState recovers state produced by runner versions that supplied a
@@ -422,7 +422,7 @@ func (r *Runner) MigrateStateToGitLab(component, moduleDir, gitlabURL, projectID
 // operator set BOOTSTRAP_API_INSECURE -- the same knob the API client and the
 // Terraform providers honour. Otherwise the backend verifies certificates normally.
 func migrationInitArgs(gitlabURL string, insecure bool) []string {
-	args := []string{"init", "-input=false", "-no-color", "-migrate-state", "-force-copy"}
+	args := []string{"init", "-input=false", "-lockfile=readonly", "-no-color", "-migrate-state", "-force-copy"}
 	if insecure || strings.Contains(gitlabURL, "127.0.0.1") || strings.Contains(gitlabURL, "localhost") {
 		args = append(args, "-backend-config=skip_cert_verification=true")
 	}

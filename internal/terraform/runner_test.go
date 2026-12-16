@@ -320,7 +320,7 @@ func TestImportResourceArgsAreDeterministicAndUseProtectedState(t *testing.T) {
 
 func TestLocalInitDiscardsStaleRemoteBackendMetadata(t *testing.T) {
 	joined := strings.Join(localInitArgs(), " ")
-	for _, required := range []string{"init", "-backend=false", "-reconfigure", "-input=false"} {
+	for _, required := range []string{"init", "-backend=false", "-reconfigure", "-input=false", "-lockfile=readonly"} {
 		if !strings.Contains(joined, required) {
 			t.Fatalf("local init does not include %s: %s", required, joined)
 		}
@@ -331,6 +331,9 @@ func TestMigrationInitSkipsTLSOnlyForLoopbackOrOptIn(t *testing.T) {
 	local := strings.Join(migrationInitArgs("https://127.0.0.1:18443", false), " ")
 	if !strings.Contains(local, "-backend-config=skip_cert_verification=true") {
 		t.Fatalf("localhost migration did not enable the explicit test TLS override: %s", local)
+	}
+	if !strings.Contains(local, "-lockfile=readonly") {
+		t.Fatalf("migration init must pass -lockfile=readonly: %s", local)
 	}
 	production := strings.Join(migrationInitArgs("https://gitlab.home.example.com", false), " ")
 	if strings.Contains(production, "skip_cert_verification") {
