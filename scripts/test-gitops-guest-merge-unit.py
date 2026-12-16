@@ -7,6 +7,7 @@ import socket
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 
 SCRIPT = Path(__file__).with_name("test-gitops-guest-merge.py")
@@ -240,6 +241,38 @@ class RemovalProbeTests(unittest.TestCase):
     def test_grep_no_match_proves_route_absence(self):
         with mock.patch.object(fixture.subprocess, "run", return_value=mock.Mock(returncode=1)):
             fixture.route_absent()
+
+    def test_gitlab_api_retries_transient_get_urlerror(self):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=[transient, transient, response]) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/384")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_gitlab_api_never_retries_post_or_http_error(self):
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        http_err = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 500, "err", {}, None)
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=transient) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaisesRegex(RuntimeError, "could not be reached"):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=http_err) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaises(fixture.APIError):
+                gitlab.api("GET", "/projects/1/pipelines/384")
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
 
 
 if __name__ == "__main__":

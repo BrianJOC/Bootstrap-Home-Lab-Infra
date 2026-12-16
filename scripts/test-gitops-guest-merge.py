@@ -39,13 +39,18 @@ class GitLab:
         payload = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(BASE + path, data=payload, method=method,
                                          headers={"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                return response.read().decode() if raw else (json.load(response) if response.status != 204 else None)
-        except urllib.error.HTTPError as error:
-            raise APIError(method, path, error.code) from None
-        except urllib.error.URLError as error:
-            raise RuntimeError(f"GitLab {method} {path} could not be reached") from error
+        attempts = 4 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return response.read().decode() if raw else (json.load(response) if response.status != 204 else None)
+            except urllib.error.HTTPError as error:
+                raise APIError(method, path, error.code) from None
+            except (urllib.error.URLError, TimeoutError) as error:
+                if attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(f"GitLab {method} {path} could not be reached") from error
 
     @property
     def root(self):
