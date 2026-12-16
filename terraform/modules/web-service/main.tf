@@ -24,7 +24,7 @@ resource "helm_release" "workload" {
   atomic           = true
   timeout          = 300
   postrender {
-    binary_path = "${path.module}/../../../.gitops/gitops"
+    binary_path = var.postrender_binary != "" ? var.postrender_binary : "${path.module}/../../../.gitops/gitops"
     args        = ["validate-manifests", var.namespace]
   }
   depends_on = [helm_release.gateway]
@@ -36,7 +36,7 @@ resource "helm_release" "gateway" {
   name             = "${var.name}-access"
   namespace        = var.namespace
   create_namespace = true
-  chart            = "${path.module}/../../../charts/service-gateway"
+  chart            = var.gateway_chart != "" ? var.gateway_chart : "${path.module}/../../../charts/service-gateway"
   wait             = true
   atomic           = true
   timeout          = 300

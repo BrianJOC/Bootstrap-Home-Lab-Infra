@@ -30,7 +30,9 @@ func ServiceRoot(project, kubeconfig, domain, cluster string, services []Service
 			"chart": chart, "chart_version": s.Target.ChartVersion, "repository": s.Target.Repository, "values_file": values,
 			"upstream_service": s.Target.Service, "upstream_port": s.Target.Port, "node_port": s.Target.NodePort,
 			"issuer": "https://authentik." + domain + "/application/o/" + s.Name + "/", "allowed_groups": s.AllowedGroups,
-			"client_secret": "${var.client_secrets[\"" + s.Name + "\"]}",
+			"client_secret":     "${var.client_secrets[\"" + s.Name + "\"]}",
+			"gateway_chart":     filepath.Join(project, "charts/service-gateway"),
+			"postrender_binary": filepath.Join(project, ".gitops/gitops"),
 		}
 	}
 	return map[string]any{

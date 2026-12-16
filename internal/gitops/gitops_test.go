@@ -415,3 +415,42 @@ func TestGitOpsPlanPolicyAllowsReadOnlySysAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestServiceRootSuppliesAbsoluteGatewayChartAndPostrenderBinary(t *testing.T) {
+	project := "/srv/iac-checkout"
+	enabled := true
+	doc, err := ServiceRoot(project, "/tmp/kubeconfig", "lab.test", "bootstrap", []Service{{
+		Name:          "whoami",
+		Hostname:      "whoami.lab.test",
+		Authentik:     &enabled,
+		AllowedGroups: []string{"adults"},
+		Target: Target{
+			Cluster:      "bootstrap",
+			Namespace:    "service-whoami",
+			HelmChart:    "charts/whoami",
+			ChartVersion: "1.0.0",
+			Service:      "whoami",
+			Port:         80,
+			NodePort:     31080,
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modules := doc["module"].(map[string]any)
+	whoami := modules["whoami"].(map[string]any)
+	if got, want := whoami["gateway_chart"], filepath.Join(project, "charts/service-gateway"); got != want {
+		t.Fatalf("gateway_chart = %v, want %q", got, want)
+	}
+	if got, want := whoami["postrender_binary"], filepath.Join(project, ".gitops/gitops"); got != want {
+		t.Fatalf("postrender_binary = %v, want %q", got, want)
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "web-service", "main.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "var.gateway_chart") || !strings.Contains(text, "var.postrender_binary") {
+		t.Fatalf("terraform/modules/web-service/main.tf must consume var.gateway_chart and var.postrender_binary")
+	}
+}
