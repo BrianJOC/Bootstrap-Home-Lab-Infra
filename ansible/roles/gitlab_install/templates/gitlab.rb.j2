@@ -31,6 +31,13 @@ gitlab_rails['nginx']['redirect_http_to_https'] = false
 # the target (that container publishes 0.0.0.0:8080), which leaves workhorse's upstream
 # stale and every request 502s. The host nginx vhost proxies 8181, so keep Puma on 8081.
 puma['port'] = 8081
+# Single-node homelab memory budget (8 GiB hosts without swap): run Puma in
+# single-process mode, bound Sidekiq concurrency, and disable unused bundled
+# monitoring and KAS (observability is managed separately; GitOps uses Vault).
+puma['worker_processes'] = 0
+sidekiq['concurrency'] = 5
+prometheus_monitoring['enable'] = false
+gitlab_kas['enable'] = false
 # GitLab always trusts both localhost families. Keep only the explicit IPv4
 # proxy here because Omnibus 19.3 renders an explicit IPv6 entry as a YAML
 # symbol, which Rails cannot pass to IPAddr.
