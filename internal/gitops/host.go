@@ -97,7 +97,18 @@ func (r *Runner) HostRuntime(ctx context.Context, input io.Reader) error {
 	if err = os.WriteFile(varsPath, data, 0600); err != nil {
 		return err
 	}
-	env := map[string]string{"ANSIBLE_CONFIG": filepath.Join(project, "ansible/ansible.cfg"), "ANSIBLE_LOCAL_TEMP": work, "ANSIBLE_COLLECTIONS_PATH": filepath.Join(project, "ansible/collections")}
+	env := hostAnsibleEnv(project, work)
 	_, err = r.Executor.Run(ctx, project, []string{filepath.Join(project, ".venv/bin/ansible-playbook"), "ansible/playbooks/day2.yml", "-i", "localhost,", "-c", "local", "--extra-vars", "@" + varsPath}, env, nil)
 	return err
+}
+
+func hostAnsibleEnv(project, work string) map[string]string {
+	return map[string]string{
+		"ANSIBLE_CONFIG":           filepath.Join(project, "ansible/ansible.cfg"),
+		"ANSIBLE_LOCAL_TEMP":       work,
+		"ANSIBLE_COLLECTIONS_PATH": filepath.Join(project, "ansible/collections"),
+		// Root runs the runner's .venv Python; prevent root-owned __pycache__/*.pyc
+		// files from breaking subsequent gitlab-runner git clean steps.
+		"PYTHONDONTWRITEBYTECODE": "1",
+	}
 }

@@ -648,3 +648,19 @@ func TestWebServiceCookieSecretUsesURLSafeBase64(t *testing.T) {
 		t.Fatal("terraform/modules/web-service/main.tf must not use random_id.cookie.b64_std (breaks oauth2-proxy URL-safe base64 decoding)")
 	}
 }
+
+func TestHostAnsibleEnvDisablesPythonBytecode(t *testing.T) {
+	env := hostAnsibleEnv("/srv/iac", "/run/bootstrap-gitops-host-1")
+	if got := env["PYTHONDONTWRITEBYTECODE"]; got != "1" {
+		t.Fatalf("PYTHONDONTWRITEBYTECODE = %q, want 1", got)
+	}
+	if got := env["ANSIBLE_CONFIG"]; got != filepath.Join("/srv/iac", "ansible/ansible.cfg") {
+		t.Fatalf("ANSIBLE_CONFIG = %q", got)
+	}
+	if got := env["ANSIBLE_LOCAL_TEMP"]; got != "/run/bootstrap-gitops-host-1" {
+		t.Fatalf("ANSIBLE_LOCAL_TEMP = %q", got)
+	}
+	if got := env["ANSIBLE_COLLECTIONS_PATH"]; got != filepath.Join("/srv/iac", "ansible/collections") {
+		t.Fatalf("ANSIBLE_COLLECTIONS_PATH = %q", got)
+	}
+}
