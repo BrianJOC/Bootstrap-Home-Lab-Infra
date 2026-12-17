@@ -9,9 +9,35 @@ import (
 	"strings"
 )
 
+// customACMECAPaths holds public CA certificates installed on the bootstrap
+// host for non-public ACME issuers (such as disposable Pebble tests).
+var customACMECAPaths = []string{
+	"/usr/local/share/ca-certificates/acme-test-ca.crt",
+	"/usr/local/share/ca-certificates/acme-test-issuing-ca.crt",
+}
+
+func customACMECABundle() string {
+	var blocks []string
+	for _, path := range customACMECAPaths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed != "" {
+			blocks = append(blocks, trimmed)
+		}
+	}
+	if len(blocks) == 0 {
+		return ""
+	}
+	return strings.Join(blocks, "\n") + "\n"
+}
+
 // ServiceRoot renders one stable Terraform state per cluster, including empty
 // service sets so deleting the last definition actually removes its resources.
 func ServiceRoot(project, kubeconfig, domain, cluster string, services []Service) (map[string]any, error) {
+	caBundle := customACMECABundle()
 	modules := map[string]any{}
 	for _, s := range services {
 		if s.Target.Cluster != cluster {
@@ -30,15 +56,21 @@ func ServiceRoot(project, kubeconfig, domain, cluster string, services []Service
 			"chart": chart, "chart_version": s.Target.ChartVersion, "repository": s.Target.Repository, "values_file": values,
 			"upstream_service": s.Target.Service, "upstream_port": s.Target.Port, "node_port": s.Target.NodePort,
 			"issuer": "https://authentik." + domain + "/application/o/" + s.Name + "/", "allowed_groups": s.AllowedGroups,
-			"client_secret": "${var.client_secrets[\"" + s.Name + "\"]}",
+			"client_secret":      "${var.client_secrets[\"" + s.Name + "\"]}",
+			"gateway_chart":      filepath.Join(project, "charts/service-gateway"),
+			"postrender_binary":  filepath.Join(project, ".gitops/gitops"),
+			"provider_ca_bundle": caBundle,
 		}
 	}
-	return map[string]any{
+	doc := map[string]any{
 		"terraform": map[string]any{"required_version": ">= 1.9", "required_providers": map[string]any{"helm": map[string]string{"source": "hashicorp/helm", "version": "2.17.0"}, "random": map[string]string{"source": "hashicorp/random", "version": "3.6.3"}}},
 		"provider":  map[string]any{"helm": map[string]any{"kubernetes": map[string]string{"config_path": kubeconfig}}},
 		"variable":  map[string]any{"client_secrets": map[string]any{"type": "map(string)", "sensitive": true}},
-		"module":    modules,
-	}, nil
+	}
+	if len(modules) > 0 {
+		doc["module"] = modules
+	}
+	return doc, nil
 }
 
 func (r *Runner) deployCluster(ctx context.Context, mode, name string, cluster Cluster, clients map[string]string) error {

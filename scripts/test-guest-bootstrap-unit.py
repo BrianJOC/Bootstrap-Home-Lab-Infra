@@ -172,6 +172,29 @@ class GuestBootstrapDevSetupRetryTests(unittest.TestCase):
         self.assertNotIn("-r ansible/requirements.yml -p ansible/collections --force", justfile_text)
         self.assertIn("-r ansible/requirements.yml -p ansible/collections", justfile_text)
 
+    def test_tmp_cache_paths_are_uid_scoped_to_prevent_multi_user_collisions(self) -> None:
+        for path in (JUSTFILE, BOOTSTRAP_SCRIPT):
+            text = path.read_text(encoding="utf-8")
+            for base in ("bootstrap-home-infra-ansible-local", "bootstrap-home-infra-go-cache"):
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if base in line:
+                        self.assertIn(
+                            f"{base}-$(id -u)",
+                            line,
+                            msg=f"{path.name}:{lineno} uses unscoped shared /tmp path: {line}",
+                        )
+
+    def test_technitium_dns_bypasses_qpm_rate_limit_for_private_and_loopback_cidrs(self) -> None:
+        defaults_text = (REPO_ROOT / "ansible/roles/technitium_dns/defaults/main.yml").read_text(encoding="utf-8")
+        configure_text = (REPO_ROOT / "ansible/roles/technitium_dns/tasks/configure.yml").read_text(encoding="utf-8")
+
+        self.assertIn("technitium_qpm_bypass_list:", defaults_text)
+        for cidr in ("127.0.0.0/8", "::1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"):
+            self.assertIn(cidr, defaults_text)
+        self.assertIn("/api/settings/get", configure_text)
+        self.assertIn("/api/settings/set", configure_text)
+        self.assertIn("qpmLimitBypassList", configure_text)
+
 
 if __name__ == "__main__":
     unittest.main()

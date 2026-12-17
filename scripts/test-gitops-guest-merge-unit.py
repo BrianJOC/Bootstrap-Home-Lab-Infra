@@ -7,6 +7,7 @@ import socket
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 
 SCRIPT = Path(__file__).with_name("test-gitops-guest-merge.py")
@@ -178,6 +179,46 @@ class InstalledAuthentikEvidenceTests(unittest.TestCase):
             run.assert_called_once()
             self.assertTrue(state["authentik_login_verified"])
 
+    def test_authentik_policy_denial_evidence_is_accepted_and_unverified_200_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "authentik.json"
+            checkpoint = Path(directory) / "checkpoint.json"
+            evidence = {
+                "test": "installed-authentik-allowed-denied-login", "status": "PASS",
+                "source_sha": "merge-sha", "source_fingerprint": "c" * 64, "merge_head_sha": "head-sha",
+                "pipeline_id": 18, "pipeline_sha": "merge-sha", "identities_cleaned": True,
+                "outcomes": {"allowed_http_status": 200, "allowed_reached_application": True,
+                              "denied_http_status": 200, "denied_forbidden": True,
+                              "denied_enforced_by": "authentik-policy", "denied_app_redirect_status": 302},
+            }
+            path.write_text(json.dumps(evidence))
+            state = {"deploy_pipeline": 18, "deploy_pipeline_sha": "merge-sha",
+                     "authentik_login_head_sha": "head-sha", "authentik_login_pipeline_id": 18,
+                     "authentik_login_pipeline_sha": "merge-sha", "authentik_login_source_fingerprint": "c" * 64}
+            with mock.patch.object(fixture.subprocess, "run") as run:
+                fixture.verify_installed_authentik(state, checkpoint, "head-sha", "c" * 64, path)
+            run.assert_not_called()
+            self.assertTrue(state["authentik_login_verified"])
+
+            for bad_outcomes in (
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True},
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True,
+                 "denied_enforced_by": "authentik-policy", "denied_app_redirect_status": 200},
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True,
+                 "denied_enforced_by": "gateway", "denied_app_redirect_status": 302},
+            ):
+                self.assertFalse(fixture.authentik_outcomes_passed(bad_outcomes))
+                bad_evidence = dict(evidence, outcomes=bad_outcomes)
+                path.write_text(json.dumps(bad_evidence))
+                bad_state = {"deploy_pipeline": 18, "deploy_pipeline_sha": "merge-sha"}
+                with mock.patch.object(fixture.subprocess, "run") as run:
+                    with self.assertRaises(RuntimeError):
+                        fixture.verify_installed_authentik(bad_state, checkpoint, "head-sha", "c" * 64, path)
+                run.assert_called_once()
+
 
 class FullResumeEvidenceTests(unittest.TestCase):
     def evidence(self):
@@ -240,6 +281,179 @@ class RemovalProbeTests(unittest.TestCase):
     def test_grep_no_match_proves_route_absence(self):
         with mock.patch.object(fixture.subprocess, "run", return_value=mock.Mock(returncode=1)):
             fixture.route_absent()
+
+    def test_gitlab_api_retries_transient_get_urlerror(self):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=[transient, transient, response]) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/384")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_gitlab_api_never_retries_post_or_http_error(self):
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        http_err = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 500, "err", {}, None)
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=transient) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaisesRegex(RuntimeError, "could not be reached"):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=http_err) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaises(fixture.APIError):
+                gitlab.api("GET", "/projects/1/pipelines/384")
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+
+    def test_gitlab_api_retries_transient_get_504_but_not_post_504(self):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        err_504 = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 504, "Gateway Timeout", {}, None)
+        gitlab = fixture.GitLab("synthetic-token")
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=[err_504, response]) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/386")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+        with mock.patch.object(fixture.urllib.request, "urlopen", side_effect=err_504) as opener, \
+                mock.patch.object(fixture.time, "sleep") as sleeper:
+            with self.assertRaises(fixture.APIError):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+
+    def test_ensure_mr_plan_retries_405_while_mr_diff_is_preparing(self):
+        class FlakyPlanGitLab(FakeGitLab):
+            def __init__(self):
+                super().__init__()
+                self.post_attempts = 0
+
+            def api(self, method, path, body=None, raw=False):
+                self.calls.append((method, path, body))
+                if path == "/merge_requests/12/pipelines" and method == "GET":
+                    return []
+                if path == "/merge_requests/12/pipelines" and method == "POST":
+                    self.post_attempts += 1
+                    if self.post_attempts < 3:
+                        raise fixture.APIError(method, path, 405)
+                    return {"id": 99}
+                if path == "/pipelines/99":
+                    return {"id": 99, "status": "success", "sha": "head-sha"}
+                if path == "/pipelines/99/jobs":
+                    return [{"id": 1, "name": "plan", "status": "success"}]
+                raise AssertionError((method, path))
+
+        gitlab = FlakyPlanGitLab()
+        with mock.patch.object(fixture.time, "sleep") as sleeper:
+            sha = fixture.ensure_mr_plan(gitlab, 12)
+        self.assertEqual(sha, "head-sha")
+        self.assertEqual(gitlab.post_attempts, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_resume_gitlab_api_retries_transient_get_but_not_post(self):
+        resume_spec = importlib.util.spec_from_file_location("gitops_guest_resume", SCRIPT.with_name("test-gitops-guest-resume.py"))
+        resume = importlib.util.module_from_spec(resume_spec)
+        resume_spec.loader.exec_module(resume)
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"status": "running"}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        err_504 = urllib.error.HTTPError("https://gitlab.lab.test/api/v4/x", 504, "Gateway Timeout", {}, None)
+        gitlab = resume.GitLab("synthetic-token")
+        with mock.patch.object(resume.urllib.request, "urlopen", side_effect=[err_504, response]) as opener, \
+                mock.patch.object(resume.time, "sleep") as sleeper:
+            result = gitlab.api("GET", "/projects/1/pipelines/400")
+        self.assertEqual(result, {"status": "running"})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+        with mock.patch.object(resume.urllib.request, "urlopen", side_effect=err_504) as opener, \
+                mock.patch.object(resume.time, "sleep") as sleeper:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 504"):
+                gitlab.api("POST", "/projects/1/pipeline", {"ref": "main"})
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(sleeper.call_count, 0)
+
+    def test_merge_and_apply_retries_405_while_mergeability_updates(self):
+        class FlakyMergeGitLab(FakeGitLab):
+            def __init__(self):
+                super().__init__()
+                self.merge_attempts = 0
+
+            def api(self, method, path, body=None, raw=False):
+                self.calls.append((method, path, body))
+                if method == "PUT" and path == "/merge_requests/12/merge":
+                    self.merge_attempts += 1
+                    if self.merge_attempts < 3:
+                        raise fixture.APIError(method, path, 405)
+                    return {"merge_commit_sha": "merged-sha"}
+                if method == "GET" and path.startswith("/pipelines?ref=main"):
+                    return [{"id": 77, "ref": "main", "sha": "merged-sha", "status": "success"}]
+                if path == "/pipelines/77":
+                    return {"id": 77, "status": "success"}
+                if path == "/pipelines/77/jobs":
+                    return [{"id": 1, "name": "reconcile", "status": "success"}]
+                raise AssertionError((method, path))
+
+        gitlab = FlakyMergeGitLab()
+        with mock.patch.object(fixture.time, "sleep") as sleeper:
+            pid, sha = fixture.merge_and_apply(gitlab, 12, "head-sha")
+        self.assertEqual((pid, sha), (77, "merged-sha"))
+        self.assertEqual(gitlab.merge_attempts, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_seed_source_get_retries_transient_urlerror(self):
+        seed_spec = importlib.util.spec_from_file_location("gitops_seed_source", SCRIPT.with_name("test-gitops-seed-source.py"))
+        seed = importlib.util.module_from_spec(seed_spec)
+        seed_spec.loader.exec_module(seed)
+        response = mock.MagicMock()
+        response.read.return_value = b'{"id": 1}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        gitlab = seed.GitLab("synthetic-token")
+        with mock.patch.object(seed.urllib.request, "urlopen", side_effect=[transient, response]) as opener, \
+                mock.patch.object(seed.time, "sleep") as sleeper:
+            result = gitlab.get("/projects/infrastructure%2Fiac")
+        self.assertEqual(result, {"id": 1})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+
+    def test_mutation_summary_matches_gitlab_19_timestamped_trace_lines(self):
+        trace = (
+            "2026-12-17T03:03:39.038354Z 01O bootstrap-dns: delete module.dns.technitium_record.dns_record[\"whoami-A\"]\n"
+            "2026-12-17T03:04:17.430000Z 01O services-bootstrap: delete module.whoami.helm_release.gateway\n"
+        )
+        self.assertIsNotNone(fixture.MUTATION_SUMMARY.search(trace))
+
+    def test_verify_authentik_removal_matches_gitlab_19_timestamped_trace_lines(self):
+        gitlab = FakeGitLab(responses={
+            ("GET", "/pipelines/396/jobs"): [{"id": 26, "name": "reconcile", "status": "success"}],
+            ("GET", "/jobs/26/trace"): (
+                "2026-12-17T03:03:43.393393Z 01O bootstrap-authentik: delete "
+                "module.authentik.authentik_application.service[\"whoami\"]\n"
+            ),
+        })
+        fixture.verify_authentik_removal(gitlab, 396)
+
+    def test_no_change_runs_before_full_resume_in_lifecycle_order(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        no_change_pos = source.index('if not state.get("no_change_verified"):')
+        resume_pos = source.index("verify_full_resume(state, checkpoint, args.source_fingerprint)")
+        self.assertLess(no_change_pos, resume_pos)
 
 
 if __name__ == "__main__":

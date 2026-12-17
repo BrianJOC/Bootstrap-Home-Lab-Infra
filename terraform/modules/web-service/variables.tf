@@ -14,3 +14,15 @@ variable "client_secret" {
   type      = string
   sensitive = true
 }
+variable "gateway_chart" {
+  type    = string
+  default = ""
+}
+variable "postrender_binary" {
+  type    = string
+  default = ""
+}
+variable "provider_ca_bundle" {
+  type    = string
+  default = ""
+}

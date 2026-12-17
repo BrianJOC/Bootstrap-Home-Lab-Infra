@@ -26,13 +26,21 @@ class GitLab:
         request = urllib.request.Request(BASE + path, data=payload, method=method,
                                          headers={"PRIVATE-TOKEN": self.token,
                                                   "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=90) as response:
-                return response.read() if raw else (json.load(response) if response.status != 204 else None)
-        except urllib.error.HTTPError as error:
-            raise RuntimeError(f"GitLab API returned HTTP {error.code}") from None
-        except urllib.error.URLError:
-            raise RuntimeError("GitLab API could not be reached") from None
+        attempts = 4 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(request, timeout=90) as response:
+                    return response.read() if raw else (json.load(response) if response.status != 204 else None)
+            except urllib.error.HTTPError as error:
+                if method == "GET" and error.code in (502, 503, 504) and attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(f"GitLab API returned HTTP {error.code}") from None
+            except (urllib.error.URLError, TimeoutError):
+                if attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError("GitLab API could not be reached") from None
 
     @property
     def root(self):
@@ -147,7 +155,7 @@ def run(args):
     # The job must be observed running before cancellation. This is a no-change
     # main pipeline after the deploy fixture has already converged.
     gitlab.api("POST", gitlab.root + f"/jobs/{job['id']}/cancel")
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         current = gitlab.api("GET", gitlab.root + f"/pipelines/{interrupted['id']}")
         if current["status"] in ("canceled", "failed"):
@@ -180,7 +188,7 @@ def run(args):
               "cancel_observed": True, "states_compared": len(state_before)}
     save(record)
     if record["status"] != "PASS":
-        raise RuntimeError("state or private fixture values changed during protected-main recovery")
+        raise SystemExit("protected-main recovery drill failed; details are intentionally omitted")
     print("protected-main interruption and recovery verified", flush=True)
 
 

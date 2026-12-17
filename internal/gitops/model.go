@@ -144,7 +144,7 @@ func Load(project string) (Platform, []Service, error) {
 	files = append(files, other...)
 	sort.Strings(files)
 	names, hosts, ports := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	var services []Service
+	services := []Service{}
 	for _, file := range files {
 		relative, _ := filepath.Rel(project, file)
 		path, err := LocalPath(project, relative)

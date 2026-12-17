@@ -2,6 +2,7 @@ package terraform
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +12,19 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/homelab/bootstrap-home-infra/internal/runcontext"
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
+)
+
+var (
+	terraformInitTimeout     = 5 * time.Minute
+	terraformInitMaxAttempts = 3
+	terraformInitRetryDelays = []time.Duration{5 * time.Second, 15 * time.Second}
 )
 
 type stateMetadata struct {
@@ -205,7 +215,7 @@ func importResourceArgs(statePath, address, id string, variables map[string]stri
 }
 
 func localInitArgs() []string {
-	return []string{"init", "-backend=false", "-reconfigure", "-input=false", "-no-color"}
+	return []string{"init", "-backend=false", "-reconfigure", "-input=false", "-lockfile=readonly", "-no-color"}
 }
 
 // adoptLegacyState recovers state produced by runner versions that supplied a
@@ -412,7 +422,7 @@ func (r *Runner) MigrateStateToGitLab(component, moduleDir, gitlabURL, projectID
 // operator set BOOTSTRAP_API_INSECURE -- the same knob the API client and the
 // Terraform providers honour. Otherwise the backend verifies certificates normally.
 func migrationInitArgs(gitlabURL string, insecure bool) []string {
-	args := []string{"init", "-input=false", "-no-color", "-migrate-state", "-force-copy"}
+	args := []string{"init", "-input=false", "-lockfile=readonly", "-no-color", "-migrate-state", "-force-copy"}
 	if insecure || strings.Contains(gitlabURL, "127.0.0.1") || strings.Contains(gitlabURL, "localhost") {
 		args = append(args, "-backend-config=skip_cert_verification=true")
 	}
@@ -424,9 +434,64 @@ func statePushArgs(sourcePath string) []string {
 }
 
 func (r *Runner) run(moduleDir string, environment []string, args ...string) error {
+	if len(args) > 0 && args[0] == "init" {
+		return r.runInitWithRetry(moduleDir, environment, args...)
+	}
+	return r.runOnce(context.Background(), moduleDir, environment, args...)
+}
+
+func (r *Runner) runInitWithRetry(moduleDir string, environment []string, args ...string) error {
+	attempts := terraformInitMaxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), terraformInitTimeout)
+		err := r.runOnce(ctx, moduleDir, environment, args...)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if attempt == attempts {
+			break
+		}
+		delay := time.Duration(0)
+		if len(terraformInitRetryDelays) > 0 {
+			idx := attempt - 1
+			if idx >= len(terraformInitRetryDelays) {
+				idx = len(terraformInitRetryDelays) - 1
+			}
+			delay = terraformInitRetryDelays[idx]
+		}
+		if r.sink != nil {
+			r.sink.Log("warn", "terraform", "terraform init attempt failed; retrying", map[string]string{
+				"attempt": strconv.Itoa(attempt),
+				"max":     strconv.Itoa(attempts),
+				"delay":   delay.String(),
+				"error":   err.Error(),
+			})
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
+}
+
+func (r *Runner) runOnce(ctx context.Context, moduleDir string, environment []string, args ...string) error {
 	commandArgs := append([]string{"-chdir=" + moduleDir}, args...)
-	command := exec.Command("terraform", commandArgs...) //nolint:gosec
+	command := exec.CommandContext(ctx, "terraform", commandArgs...)
 	command.Env = environment
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	command.Cancel = func() error {
+		if command.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
+	}
+	command.WaitDelay = 2 * time.Second
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		return err
@@ -453,10 +518,13 @@ func (r *Runner) run(moduleDir string, environment []string, args ...string) err
 			// A broken pipe reader can no longer guarantee that the child is
 			// draining its output. Stop it so the other stream cannot wait on a
 			// process blocked by the failed stream.
-			_ = command.Process.Kill()
+			_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
 		}
 	}
 	waitErr := command.Wait()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("terraform %s timed out after %s: %w", args[0], terraformInitTimeout, ctx.Err())
+	}
 	for _, streamErr := range streamErrs {
 		if streamErr != nil {
 			if waitErr != nil {
@@ -544,12 +612,31 @@ func terraformEnv(dataDir string, sensitive map[string]string) []string {
 		blocked["TF_VAR_"+key] = struct{}{}
 	}
 	blocked["TF_DATA_DIR"] = struct{}{}
-	environment := make([]string, 0, len(os.Environ())+len(sensitive)+2)
+	environment := make([]string, 0, len(os.Environ())+len(sensitive)+3)
+	pluginCacheDir := ""
 	for _, entry := range os.Environ() {
-		key := strings.SplitN(entry, "=", 2)[0]
+		key, value, _ := strings.Cut(entry, "=")
+		if key == "TF_PLUGIN_CACHE_DIR" {
+			if strings.TrimSpace(value) != "" {
+				pluginCacheDir = value
+				environment = append(environment, entry)
+			}
+			continue
+		}
 		if _, skip := blocked[key]; !skip {
 			environment = append(environment, entry)
 		}
+	}
+	if pluginCacheDir == "" {
+		if homeDir, err := os.UserHomeDir(); err == nil && homeDir != "" {
+			pluginCacheDir = filepath.Join(homeDir, ".cache", "terraform", "plugin-cache")
+			if err := os.MkdirAll(pluginCacheDir, 0700); err == nil {
+				_ = os.Chmod(pluginCacheDir, 0700)
+				environment = append(environment, "TF_PLUGIN_CACHE_DIR="+pluginCacheDir)
+			}
+		}
+	} else {
+		_ = os.MkdirAll(pluginCacheDir, 0700)
 	}
 	environment = append(environment, "TF_DATA_DIR="+dataDir, "TF_IN_AUTOMATION=1")
 	for key, value := range sensitive {

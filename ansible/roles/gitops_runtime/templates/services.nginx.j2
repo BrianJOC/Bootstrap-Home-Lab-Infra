@@ -1,6 +1,6 @@
 # Reviewed GitLab service definitions. TLS uses the host's atomically renewed
 # wildcard certificate, so service deployment introduces no second ACME owner.
-{% for service in gitops_services %}
+{% for service in gitops_services | default([], true) %}
 server {
   listen 443 ssl;
   server_name {{ service.hostname }};

@@ -29,6 +29,7 @@
       - gnupg
     state: present
     update_cache: false
+    lock_timeout: 300
 
 - name: Create GitLab configuration directory before package post-install
   ansible.builtin.file:
@@ -54,6 +55,7 @@
     name: "{{ gitlab_version }}"
     state: present
     update_cache: false
+    lock_timeout: 300
   environment:
     EXTERNAL_URL: "https://gitlab.{{ internal_domain }}"
     GITLAB_ROOT_PASSWORD: "{{ gitlab_admin_password }}"

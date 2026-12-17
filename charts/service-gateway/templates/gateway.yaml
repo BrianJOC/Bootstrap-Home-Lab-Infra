@@ -1,3 +1,12 @@
+{{- if .Values.caBundle }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-ca
+data:
+  ca.pem: |{{- .Values.caBundle | trim | nindent 4 }}
+---
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -20,6 +29,9 @@ spec:
       labels: {bootstrap-access: {{ .Release.Name | quote }}}
       annotations:
         checksum/credentials: {{ printf "%s%s" .Values.clientSecret .Values.cookieSecret | sha256sum | quote }}
+        {{- if .Values.caBundle }}
+        checksum/ca: {{ .Values.caBundle | sha256sum | quote }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -48,6 +60,10 @@ spec:
             - --skip-provider-button=true
             - --http-address=0.0.0.0:4180
             - --upstream={{ .Values.upstream }}
+            {{- if .Values.caBundle }}
+            - --provider-ca-file=/etc/ssl/custom/ca.pem
+            - --use-system-trust-store=true
+            {{- end }}
           env:
             - name: OAUTH2_PROXY_CLIENT_SECRET
               valueFrom:
@@ -65,6 +81,18 @@ spec:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
+          {{- if .Values.caBundle }}
+          volumeMounts:
+            - name: provider-ca
+              mountPath: /etc/ssl/custom
+              readOnly: true
+          {{- end }}
+      {{- if .Values.caBundle }}
+      volumes:
+        - name: provider-ca
+          configMap:
+            name: {{ .Release.Name }}-ca
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

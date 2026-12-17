@@ -29,7 +29,7 @@ test-release-check:
 dev-setup:
     bin/uv venv --clear --python bin/python3 .venv
     bin/uv pip sync --python .venv/bin/python requirements-dev.lock
-    ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local" \
+    ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local-$(id -u)" \
       .venv/bin/ansible-galaxy collection install \
       -r ansible/requirements.yml -p ansible/collections
 
@@ -49,7 +49,7 @@ doctor-integration:
 # Build the controller binary.
 build:
     mkdir -p bin
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" go build -o bin/bootstrap ./cmd/bootstrap
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go build -o bin/bootstrap ./cmd/bootstrap
 
 # Start the interactive controller with the selected config.
 run: build
@@ -61,15 +61,15 @@ conflict-check:
 
 # Run Go unit tests.
 test-go:
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" go test ./cmd/... ./internal/...
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go test ./cmd/... ./internal/...
 
 # Render the actual seeded project and validate it with pinned Helm/Terraform.
 test-gitops-generated:
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" GITOPS_TOOL_TEST=1 go test -v ./internal/gitops -run 'TestGeneratedProjectToolsAndCharts|TestTerraformHTTPStateLifecycle'
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_TOOL_TEST=1 go test -v ./internal/gitops -run 'TestGeneratedProjectToolsAndCharts|TestTerraformHTTPStateLifecycle'
 
 # Exercise the shipped access proxy with synthetic allowed/denied OIDC users.
 test-gitops-access:
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" GITOPS_DOCKER_TEST=1 go test -v ./internal/gitops -run TestGatewayGroupEnforcement -timeout 5m
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_DOCKER_TEST=1 go test -v ./internal/gitops -run TestGatewayGroupEnforcement -timeout 5m
 
 # Requires the existing disposable ARM64 QEMU guest (just vm-up/vm-resume).
 test-gitops-handoff:
@@ -77,8 +77,8 @@ test-gitops-handoff:
     set -Eeuo pipefail
     work_dir="$(mktemp -d /tmp/bootstrap-gitops-handoff.XXXXXX)"
     trap 'rm -rf -- "$work_dir"' EXIT
-    GOCACHE=/tmp/bootstrap-home-infra-go-cache GOOS=linux GOARCH=arm64 CGO_ENABLED=0 bin/go build -o "$work_dir/gitops" ./cmd/gitops
-    ANSIBLE_CONFIG=ansible/ansible.cfg ANSIBLE_LOCAL_TEMP=/tmp/bootstrap-home-infra-ansible-local \
+    GOCACHE=/tmp/bootstrap-home-infra-go-cache-$(id -u) GOOS=linux GOARCH=arm64 CGO_ENABLED=0 bin/go build -o "$work_dir/gitops" ./cmd/gitops
+    ANSIBLE_CONFIG=ansible/ansible.cfg ANSIBLE_LOCAL_TEMP=/tmp/bootstrap-home-infra-ansible-local-$(id -u) \
       .venv/bin/ansible-playbook ansible/playbooks/test-gitops-handoff.yml \
       -i 'localhost,' -e ansible_host=127.0.0.1 -e ansible_port=2222 \
       -e ansible_user=ansible -e ansible_ssh_private_key_file="$PWD/test/keys/test_id_ed25519" \
@@ -103,7 +103,7 @@ tf-validate:
 # Syntax-check the complete Ansible stage chain.
 syntax-check-all:
     PLAYBOOK=.venv/bin/ansible-playbook; [ -x "$PLAYBOOK" ] || PLAYBOOK="$(command -v ansible-playbook)"; \
-    ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local" \
+    ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local-$(id -u)" \
       ANSIBLE_REMOTE_TEMP=/tmp/.ansible-bootstrap \
       "$PLAYBOOK" --syntax-check ansible/playbooks/site.yml \
       -i 'bootstrap_target,' \
@@ -112,10 +112,10 @@ syntax-check-all:
 
 # Run all inexpensive source gates.
 lint-all: conflict-check fmt-check test-go syntax-check-all
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" go build ./cmd/... ./internal/...
-    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache" go vet ./cmd/... ./internal/...
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go build ./cmd/... ./internal/...
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go vet ./cmd/... ./internal/...
     LINTER=.venv/bin/ansible-lint; [ -x "$LINTER" ] || LINTER="$(command -v ansible-lint)"; \
-      ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local" \
+      ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local-$(id -u)" \
       ANSIBLE_REMOTE_TEMP=/tmp/.ansible-bootstrap \
       "$LINTER" ansible/playbooks ansible/roles
     just tf-validate

@@ -26,7 +26,7 @@
 
 - name: Install service health-check intent
   ansible.builtin.copy:
-    content: "{{ gitops_services | to_nice_json }}\n"
+    content: "{{ (gitops_services | default([], true)) | to_nice_json }}\n"
     dest: /etc/bootstrap-home-infra/gitops-services.json
     mode: "0600"
 

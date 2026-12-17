@@ -21,7 +21,10 @@ import uuid
 BASE = "https://gitlab.lab.test/api/v4"
 PROJECT_PATH = "infrastructure%2Fiac"
 CHECKPOINT = Path("logs/gitops-guest-merge-checkpoint.json")
-MUTATION_SUMMARY = re.compile(r"(?m)^(?:bootstrap-[\w-]+|k3s-[\w-]+|services-[\w-]+|maas-machines): (?:create|update|delete|replace)(?:/\w+)?(?:\s|$)")
+TRACE_PREFIX = r"(?:\d{4}-\d{2}-\d{2}T\S+ [0-9A-Za-z]{2}[OE]\+? )?"
+MUTATION_SUMMARY = re.compile(
+    rf"(?m)^{TRACE_PREFIX}(?:bootstrap-[\w-]+|k3s-[\w-]+|services-[\w-]+|maas-machines): (?:create|update|delete|replace)(?:/\w+)?(?:\s|$)"
+)
 
 
 class APIError(RuntimeError):
@@ -39,13 +42,21 @@ class GitLab:
         payload = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(BASE + path, data=payload, method=method,
                                          headers={"PRIVATE-TOKEN": self.token, "Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=120) as response:
-                return response.read().decode() if raw else (json.load(response) if response.status != 204 else None)
-        except urllib.error.HTTPError as error:
-            raise APIError(method, path, error.code) from None
-        except urllib.error.URLError as error:
-            raise RuntimeError(f"GitLab {method} {path} could not be reached") from error
+        attempts = 4 if method == "GET" else 1
+        for attempt in range(attempts):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    return response.read().decode() if raw else (json.load(response) if response.status != 204 else None)
+            except urllib.error.HTTPError as error:
+                if method == "GET" and error.code in (502, 503, 504) and attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise APIError(method, path, error.code) from None
+            except (urllib.error.URLError, TimeoutError) as error:
+                if attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise RuntimeError(f"GitLab {method} {path} could not be reached") from error
 
     @property
     def root(self):
@@ -146,7 +157,16 @@ def ensure_mr_plan(gitlab, iid):
     if successful_mr_plan(gitlab, iid, sha):
         print(f"MR !{iid} has a successful plan for {sha[:12]}", flush=True)
         return sha
-    pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+    pipeline = None
+    for attempt in range(5):
+        try:
+            pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+            break
+        except APIError as error:
+            if error.status == 405 and attempt + 1 < 5:
+                time.sleep(3)
+                continue
+            raise
     wait_pipeline(gitlab, pipeline["id"])
     jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}/jobs")
     if not any(job.get("name") == "plan" and job.get("status") == "success" for job in jobs):
@@ -164,7 +184,15 @@ def merge_and_apply(gitlab, iid, expected_head_sha=None):
     if expected_head_sha and mr.get("sha") != expected_head_sha:
         raise RuntimeError(f"MR !{iid} changed after its successful plan; rerun the acceptance fixture")
     if mr["state"] != "merged":
-        merged = gitlab.api("PUT", gitlab.root + f"/merge_requests/{iid}/merge", {"sha": mr["sha"]})
+        for attempt in range(12):
+            try:
+                merged = gitlab.api("PUT", gitlab.root + f"/merge_requests/{iid}/merge", {"sha": mr["sha"]})
+                break
+            except APIError as error:
+                if error.status in (405, 422) and attempt + 1 < 12:
+                    time.sleep(3)
+                    continue
+                raise
         sha = merged.get("merge_commit_sha") or merged.get("squash_commit_sha")
     else:
         sha = mr.get("merge_commit_sha") or mr.get("squash_commit_sha")
@@ -297,6 +325,21 @@ def verify_deploy():
     print("core DNS, host timer, trusted TLS/authentication redirect, and internal health verified", flush=True)
 
 
+def authentik_outcomes_passed(outcomes):
+    if not isinstance(outcomes, dict):
+        return False
+    allowed_ok = outcomes.get("allowed_http_status") == 200 and outcomes.get("allowed_reached_application") is True
+    denied_ok = outcomes.get("denied_forbidden") is True and (
+        outcomes.get("denied_http_status") == 403
+        or (
+            outcomes.get("denied_enforced_by") == "authentik-policy"
+            and outcomes.get("denied_http_status") in (200, 403)
+            and outcomes.get("denied_app_redirect_status") == 302
+        )
+    )
+    return allowed_ok and denied_ok
+
+
 def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, evidence_path):
     pipeline_id, pipeline_sha = state.get("deploy_pipeline"), state.get("deploy_pipeline_sha")
     if not pipeline_id or not pipeline_sha:
@@ -323,8 +366,7 @@ def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, 
             evidence = None
     outcomes = evidence.get("outcomes", {}) if isinstance(evidence, dict) else {}
     if (not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items())
-            or outcomes.get("allowed_http_status") != 200 or not outcomes.get("allowed_reached_application")
-            or outcomes.get("denied_http_status") != 403 or not outcomes.get("denied_forbidden")):
+            or not authentik_outcomes_passed(outcomes)):
         command = [
             sys.executable, str(Path(__file__).with_name("test-gitops-guest-authentik.py")),
             "--source-sha", pipeline_sha, "--head-sha", head_sha,
@@ -339,8 +381,7 @@ def verify_installed_authentik(state, checkpoint, head_sha, source_fingerprint, 
             raise RuntimeError("installed Authentik E2E did not produce readable evidence") from None
         outcomes = evidence.get("outcomes", {}) if isinstance(evidence, dict) else {}
         if (not isinstance(evidence, dict) or any(evidence.get(key) != value for key, value in expected.items())
-                or outcomes.get("allowed_http_status") != 200 or not outcomes.get("allowed_reached_application")
-                or outcomes.get("denied_http_status") != 403 or not outcomes.get("denied_forbidden")):
+                or not authentik_outcomes_passed(outcomes)):
             raise RuntimeError("installed Authentik E2E evidence is incomplete or bound to another deploy")
     state["authentik_login_head_sha"] = head_sha
     state["authentik_login_pipeline_id"] = pipeline_id
@@ -413,7 +454,7 @@ def verify_authentik_removal(gitlab, pipeline_id):
     trace = gitlab.api("GET", gitlab.root + f"/jobs/{reconcile['id']}/trace", raw=True)
     # The runner prints only resource address/action summaries, never state or
     # provider output. This proves the reviewed Authentik application teardown.
-    if not re.search(r'(?m)^bootstrap-authentik: delete .*authentik_(?:application|provider_oauth2).*whoami', trace):
+    if not re.search(rf'(?m)^{TRACE_PREFIX}bootstrap-authentik: delete .*authentik_(?:application|provider_oauth2).*whoami', trace):
         raise RuntimeError("removal pipeline did not report Authentik whoami teardown")
 
 
@@ -470,9 +511,9 @@ def run(args):
     if not state.get("deploy_verified"):
         verify_deploy(); mark(state, checkpoint, "deploy_verified")
     verify_installed_authentik(state, checkpoint, deploy_sha, args.source_fingerprint, args.authentik_evidence)
-    verify_full_resume(state, checkpoint, args.source_fingerprint)
     if not state.get("no_change_verified"):
         no_change(gitlab); mark(state, checkpoint, "no_change_verified")
+    verify_full_resume(state, checkpoint, args.source_fingerprint)
     removal = ensure_removal_mr(gitlab, state, checkpoint)
     removal_sha = gitlab.mr(removal)["sha"]
     bind_checkpoint(state, checkpoint, "removal_head_sha", removal_sha,

@@ -179,7 +179,7 @@ vault kv put secret/bootstrap/gitops/` + path + ` - >/dev/null
 			build.Env = append(build.Env, value)
 		}
 	}
-	build.Env = append(build.Env, "GOOS=linux", "GOARCH="+goarch, "CGO_ENABLED=0", "GOCACHE="+filepath.Join(os.TempDir(), "bootstrap-home-infra-go-cache"))
+	build.Env = append(build.Env, "GOOS=linux", "GOARCH="+goarch, "CGO_ENABLED=0", "GOCACHE="+filepath.Join(os.TempDir(), fmt.Sprintf("bootstrap-home-infra-go-cache-%d", os.Getuid())))
 	if output, err := build.CombinedOutput(); err != nil {
 		return fmt.Errorf("building GitOps host helper: %w: %s", err, output)
 	}

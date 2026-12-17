@@ -3,8 +3,10 @@
 
 provider "registry.terraform.io/goauthentik/authentik" {
   version     = "2024.2.0"
-  constraints = "~> 2024.2.0"
+  constraints = "2024.2.0"
   hashes = [
+    "h1:AeyEcplt1WTQijM1d2E1pBPemcL57WC5bZr7y1XNui4=",
+    "h1:NEmGTsRBQhJIGUT/Ffcn0/6xetkr83roV/OTRq6AjFw=",
     "h1:kxxwtM45+KNPbMfNieNTTPyce8t67wXNEswMInkNU+w=",
     "zh:03b13879c66d1536f250c91f61ba078cc34af2fec271ea19c838a719dd4f1baa",
     "zh:1c4d93aa3de72e4b00ac33fc0d4134fc5a641b863e9cd9afdc1105a4024fc8f0",

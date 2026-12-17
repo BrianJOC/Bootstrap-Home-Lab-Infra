@@ -4,6 +4,7 @@
     name: nginx
     state: present
     update_cache: true
+    lock_timeout: 300
 
 - name: Install shared homelab ingress configuration
   ansible.builtin.template:

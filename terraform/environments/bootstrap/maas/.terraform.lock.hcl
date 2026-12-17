@@ -3,9 +3,11 @@
 
 provider "registry.terraform.io/canonical/maas" {
   version     = "2.8.0"
-  constraints = "2.8.0, ~> 2.8.0"
+  constraints = "2.8.0"
   hashes = [
     "h1:+maHqPGs8ovhptfbTBTzPOReByFM6WZjnwHbA5Eu4j0=",
+    "h1:ondd+iuUc/IcHz0UC3E6wCc+T0NJCoeaXaFoxbzSlQ8=",
+    "h1:rjbJa77YGFE2jEwya3DZZUsuif9sJgfVL7QbKJaRddU=",
     "zh:0d09eb9bb9349812b486021cb6606adc67c43b59fd510835cd72b032966038ef",
     "zh:30477d7e7353f1cdc7256f72c2b1600d7185528ccbcdfcd491d670219f3399a2",
     "zh:4ddfed0cbab33b9428058a2a09aef808c6ce09161c5421d42ad7365c5777c6b6",

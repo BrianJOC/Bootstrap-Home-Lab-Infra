@@ -154,6 +154,23 @@ class ReleaseTests(unittest.TestCase):
         wrong_fixture["fixture"] = "other:boot"
         self.assertFalse(release.verify_lifecycle_evidence(wrong_fixture, source, fixture_id)["authentik-login"][0])
 
+    def test_lifecycle_evidence_accepts_authentik_policy_denial_and_rejects_unverified_200(self):
+        source, fixture_id = "c" * 64, "vm:boot"
+        value = self.valid_lifecycle_evidence(source)
+        value["authentik"]["outcomes"].update({
+            "denied_http_status": 200,
+            "denied_forbidden": True,
+            "denied_enforced_by": "authentik-policy",
+            "denied_app_redirect_status": 302,
+        })
+        self.assertTrue(release.verify_lifecycle_evidence(value, source, fixture_id)["authentik-login"][0])
+        bad = json.loads(json.dumps(value))
+        bad["authentik"]["outcomes"]["denied_app_redirect_status"] = 200
+        self.assertFalse(release.verify_lifecycle_evidence(bad, source, fixture_id)["authentik-login"][0])
+        bad_enforcer = json.loads(json.dumps(value))
+        bad_enforcer["authentik"]["outcomes"]["denied_enforced_by"] = "unknown"
+        self.assertFalse(release.verify_lifecycle_evidence(bad_enforcer, source, fixture_id)["authentik-login"][0])
+
     def test_verify_invalidates_old_passes_before_probe_or_sync_failure(self):
         source = "c" * 64
 
