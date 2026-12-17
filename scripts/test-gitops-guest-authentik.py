@@ -184,15 +184,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_LAST_SESSION_JAR = None
-
-
-def verify_app_unauthenticated(jar=None):
-    session_jar = jar if jar is not None else _LAST_SESSION_JAR
-    handlers = [NoRedirect()]
-    if session_jar is not None:
-        handlers.append(urllib.request.HTTPCookieProcessor(session_jar))
-    opener = urllib.request.build_opener(*handlers)
+def verify_app_unauthenticated(jar):
+    if not isinstance(jar, http.cookiejar.CookieJar):
+        raise CheckFailure("verify_app_unauthenticated requires an explicit CookieJar")
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
     request = urllib.request.Request(APP)
     try:
         with opener.open(request, timeout=30) as response:
@@ -200,19 +195,23 @@ def verify_app_unauthenticated(jar=None):
     except urllib.error.HTTPError as error:
         location = error.headers.get("Location", "")
         error.read()
-        parsed = urllib.parse.urlsplit(location)
-        if error.code == 302 and parsed.scheme == "https" and parsed.hostname == "authentik.lab.test":
-            return 302
+        if error.code == 302:
+            parsed = urllib.parse.urlsplit(location)
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname == "authentik.lab.test"
+                and parsed.path.startswith("/application/o/")
+            ):
+                return 302
+            return 0
         return error.code
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckFailure("could not verify that denied user remains unauthenticated at whoami") from None
 
 
-def login_as(username, password):
-    global _LAST_SESSION_JAR
-    jar = http.cookiejar.CookieJar()
-    _LAST_SESSION_JAR = jar
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+def login_as(username, password, jar=None):
+    session_jar = jar if jar is not None else http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(session_jar))
     status, url, body = open_response(opener, APP)
     if status != 200 or urllib.parse.urlsplit(url).hostname != "authentik.lab.test":
         raise CheckFailure("the deployed service did not start its Authentik login redirect")
@@ -271,7 +270,8 @@ def run(args):
         if not evidence["outcomes"]["allowed_reached_application"]:
             raise CheckFailure("allowed Authentik user did not reach the deployed whoami application")
 
-        denied_status, denied_url, denied_body = login_as(denied_name, password)
+        denied_jar = http.cookiejar.CookieJar()
+        denied_status, denied_url, denied_body = login_as(denied_name, password, jar=denied_jar)
         evidence["outcomes"]["denied_http_status"] = denied_status
         denied_parsed = urllib.parse.urlsplit(denied_url)
         gateway_denied = (
@@ -289,7 +289,7 @@ def run(args):
             evidence["outcomes"]["denied_enforced_by"] = "gateway"
             evidence["outcomes"]["denied_forbidden"] = True
         elif policy_denied:
-            redirect_status = verify_app_unauthenticated()
+            redirect_status = verify_app_unauthenticated(denied_jar)
             evidence["outcomes"]["denied_enforced_by"] = "authentik-policy"
             evidence["outcomes"]["denied_app_redirect_status"] = redirect_status
             evidence["outcomes"]["denied_forbidden"] = (redirect_status == 302)

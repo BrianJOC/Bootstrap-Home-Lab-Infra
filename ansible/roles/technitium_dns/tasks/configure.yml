@@ -91,12 +91,15 @@
     status_code: [200]
     return_content: true
   register: technitium_settings_current
+  failed_when: >-
+    technitium_settings_current.status != 200 or
+    (technitium_settings_current.content | from_json).get('status', 'error') != 'ok'
   no_log: true
 
 - name: Compute effective Technitium QPM bypass list
   ansible.builtin.set_fact:
     technitium_current_qpm_bypass: >-
-      {{ (technitium_settings_current.content | from_json).get('response', {}).get('qpmLimitBypassList', []) }}
+      {{ (technitium_settings_current.content | from_json).get('response', {}).get('qpmLimitBypassList') | default([], true) }}
 
 - name: Bypass Technitium QPM rate limit for loopback and private networks
   ansible.builtin.uri:

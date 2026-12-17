@@ -184,12 +184,12 @@ def merge_and_apply(gitlab, iid, expected_head_sha=None):
     if expected_head_sha and mr.get("sha") != expected_head_sha:
         raise RuntimeError(f"MR !{iid} changed after its successful plan; rerun the acceptance fixture")
     if mr["state"] != "merged":
-        for attempt in range(5):
+        for attempt in range(12):
             try:
                 merged = gitlab.api("PUT", gitlab.root + f"/merge_requests/{iid}/merge", {"sha": mr["sha"]})
                 break
             except APIError as error:
-                if error.status in (405, 422) and attempt + 1 < 5:
+                if error.status in (405, 422) and attempt + 1 < 12:
                     time.sleep(3)
                     continue
                 raise

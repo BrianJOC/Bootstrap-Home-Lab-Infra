@@ -200,6 +200,25 @@ class InstalledAuthentikEvidenceTests(unittest.TestCase):
             run.assert_not_called()
             self.assertTrue(state["authentik_login_verified"])
 
+            for bad_outcomes in (
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True},
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True,
+                 "denied_enforced_by": "authentik-policy", "denied_app_redirect_status": 200},
+                {"allowed_http_status": 200, "allowed_reached_application": True,
+                 "denied_http_status": 200, "denied_forbidden": True,
+                 "denied_enforced_by": "gateway", "denied_app_redirect_status": 302},
+            ):
+                self.assertFalse(fixture.authentik_outcomes_passed(bad_outcomes))
+                bad_evidence = dict(evidence, outcomes=bad_outcomes)
+                path.write_text(json.dumps(bad_evidence))
+                bad_state = {"deploy_pipeline": 18, "deploy_pipeline_sha": "merge-sha"}
+                with mock.patch.object(fixture.subprocess, "run") as run:
+                    with self.assertRaises(RuntimeError):
+                        fixture.verify_installed_authentik(bad_state, checkpoint, "head-sha", "c" * 64, path)
+                run.assert_called_once()
+
 
 class FullResumeEvidenceTests(unittest.TestCase):
     def evidence(self):

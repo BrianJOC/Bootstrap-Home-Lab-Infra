@@ -144,6 +144,42 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(record["status"], "FAIL")
             self.assertFalse(record["outcomes"]["denied_forbidden"])
 
+    def test_verify_app_unauthenticated_requires_cookie_jar_and_validates_authentik_redirect(self):
+        import http.cookiejar
+        import io
+        import urllib.error
+
+        with self.assertRaisesRegex(fixture.CheckFailure, "CookieJar"):
+            fixture.verify_app_unauthenticated(None)
+
+        jar = http.cookiejar.CookieJar()
+        cases = [
+            ("https://authentik.lab.test/application/o/authorize/?client_id=whoami", 302),
+            ("https://evil.example/application/o/authorize/", 0),
+            ("http://authentik.lab.test/application/o/authorize/", 0),
+            ("https://authentik.lab.test/wrong/path/", 0),
+            ("", 0),
+        ]
+        for location, expected in cases:
+            err = urllib.error.HTTPError(
+                fixture.APP, 302, "Found", {"Location": location}, io.BytesIO(b"")
+            )
+            opener = mock.MagicMock()
+            opener.open.side_effect = err
+            with mock.patch.object(fixture.urllib.request, "build_opener", return_value=opener):
+                self.assertEqual(fixture.verify_app_unauthenticated(jar), expected, msg=location)
+
+        ok_response = mock.MagicMock()
+        ok_response.status = 200
+        ok_response.__enter__.return_value = ok_response
+        ok_response.__exit__.return_value = False
+        opener = mock.MagicMock()
+        opener.open.return_value = ok_response
+        with mock.patch.object(fixture.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(fixture.verify_app_unauthenticated(jar), 200)
+
+        self.assertFalse(hasattr(fixture, "_LAST_SESSION_JAR"))
+
 
 class EvidenceTests(unittest.TestCase):
     def test_pass_requires_allowed_application_and_denied_403(self):

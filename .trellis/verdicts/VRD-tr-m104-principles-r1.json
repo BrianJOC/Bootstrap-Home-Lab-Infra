@@ -1,0 +1,119 @@
+{
+  "schema_version": "1.0.0",
+  "verdict_id": "VRD-tr-m104-principles-r1",
+  "ticket_id": "tr-m104",
+  "spec_hash": "sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9",
+  "evaluated_commit_sha": "869edf88557684a29c909e5aede21f4c8de4968f",
+  "evidence_packet_sha256": "sha256:b8e4810a9000fe13772e0f1db345c7e0bc692b94be7ac07403c925e45ed724aa",
+  "reviewer": {
+    "skill": "review-principles",
+    "kind": "cross_model_agent",
+    "model": "isolated-principles-auditor",
+    "isolation_mode": "read_only_ephemeral_fresh_context",
+    "builder_reasoning_stripped": true,
+    "review_axis": [
+      "constraints_compliance",
+      "layering_and_craft",
+      "security_invariants",
+      "api_ergonomics",
+      "duplication_and_churn",
+      "test_integrity",
+      "weed_to_rule"
+    ]
+  },
+  "verdict": "CHALLENGE",
+  "cycle_index": 1,
+  "max_cycles": 3,
+  "certance_gates": {
+    "G1_provenance": {
+      "status": "PASS",
+      "waivable": false,
+      "detail": "Verified raw git diff main (aff19f4f8281c6a5102d2aaf7bcdb638b3339857)..869edf88557684a29c909e5aede21f4c8de4968f (72 files), committed evidence reports/evidence/2026-12-17-experimental-qemu-release.md (sha256:b8e4810a9000fe13772e0f1db345c7e0bc692b94be7ac07403c925e45ed724aa), and logs/release-check/result.json (ready=true, physical_ready=false)."
+    },
+    "G2_test_integrity": {
+      "status": "CHALLENGE",
+      "detail": "Zero deleted/weakened existing assertions, zero test skips, and zero new linter suppressions. However, verify_app_unauthenticated() in scripts/test-gitops-guest-authentik.py has a tautological 302 Location check with zero direct unit tests, and test_authentik_policy_denial_evidence_is_accepted_and_unverified_200_rejected in scripts/test-gitops-guest-merge-unit.py omits the negative rejection case."
+    },
+    "G3_behavioral_evidence": {
+      "status": "PASS",
+      "detail": "reports/evidence/2026-12-17-experimental-qemu-release.md and logs/release-check/result.json record all 12 experimental ARM64 QEMU gates passing at code commit 2809ace (ready=true, physical_ready=false, raspberry-pi=MISSING_TEST), with test/images/preserved-recovered-20261019T185126Z.qcow2 untouched on disk."
+    },
+    "G4_contract_check": {
+      "status": "CHALLENGE",
+      "detail": "Conforms to constraints.md sections 1-4, except Poka-Yoke API and fail-closed probe hygiene in scripts/test-gitops-guest-authentik.py (_LAST_SESSION_JAR global fallback and dead 302 host check)."
+    },
+    "G5_blast_radius": {
+      "status": "PASS",
+      "detail": "All 72 changed files across tr-m104 through tr-m129 lie strictly within HND-2026-0001.yaml allowed_paths with zero forbidden_paths touched."
+    }
+  },
+  "decision_coverage": {
+    "DEC-001": "VERIFIED",
+    "DEC-002": "VERIFIED",
+    "DEC-003": "VERIFIED",
+    "DEC-004": "VERIFIED"
+  },
+  "findings": [
+    {
+      "id": "FND-01",
+      "severity": "challenge",
+      "category": "test_integrity",
+      "location": "scripts/test-gitops-guest-authentik.py:190-208",
+      "grounded_by": "verify_app_unauthenticated() lines 204-206 fall through to return error.code on non-Authentik 302 and are mocked away in scripts/test-gitops-guest-authentik-unit.py.",
+      "claim": "The HTTPS and authentik.lab.test host check on 302 redirect in verify_app_unauthenticated() is dead/tautological code.",
+      "remediation": "Fail closed on non-Authentik 302 redirects and add direct unit tests without mocking verify_app_unauthenticated.",
+      "candidate_rule": "unit_test: require direct unit tests for verify_app_unauthenticated covering valid Authentik HTTPS 302, wrong-host 302, non-HTTPS 302, and HTTP 200"
+    },
+    {
+      "id": "FND-02",
+      "severity": "challenge",
+      "category": "api_ergonomics",
+      "location": "scripts/test-gitops-guest-authentik.py:187-226",
+      "grounded_by": "login_as() mutates global _LAST_SESSION_JAR and verify_app_unauthenticated() falls back to an empty jar when None.",
+      "claim": "Hidden mutable global _LAST_SESSION_JAR violates Poka-Yoke API design and fails open with an anonymous browser.",
+      "remediation": "Remove _LAST_SESSION_JAR; pass explicit CookieJar into login_as and require non-None CookieJar in verify_app_unauthenticated.",
+      "candidate_rule": "semgrep_rule: forbid module-level mutable global state ('global _') in scripts/test-*.py verification fixtures"
+    },
+    {
+      "id": "FND-03",
+      "severity": "challenge",
+      "category": "test_integrity",
+      "location": "scripts/test-gitops-guest-merge-unit.py:182-201",
+      "grounded_by": "test_authentik_policy_denial_evidence_is_accepted_and_unverified_200_rejected only tests the positive acceptance case.",
+      "claim": "The negative rejection branch for unverified HTTP 200 is not exercised in this unit test.",
+      "remediation": "Add negative assertions proving authentik_outcomes_passed() returns False and verify_installed_authentik() rejects/re-runs unverified 200 evidence.",
+      "candidate_rule": "unit_test: require paired positive and negative assertions for every fail-closed evidence predicate in scripts/test-gitops-guest-*-unit.py"
+    },
+    {
+      "id": "FND-04",
+      "severity": "advisory",
+      "category": "duplication_and_churn",
+      "location": "scripts/release-check.py:793-803",
+      "grounded_by": "authentik_outcomes_passed and GitLab GET retry loop are duplicated across scripts/.",
+      "claim": "Copy-paste drift risk across release-check and guest fixture scripts.",
+      "remediation": "Extract shared stdlib helper module under scripts/ in a follow-up cleanup.",
+      "candidate_rule": "lint_rule: centralize shared GitLab API retry client and Authentik evidence outcome validator in a single scripts/ module"
+    },
+    {
+      "id": "FND-05",
+      "severity": "advisory",
+      "category": "craft_consistency",
+      "location": "internal/gitops/runner.go:27-55,286-307",
+      "grounded_by": "internal/terraform and internal/gitops diverge slightly in TF_PLUGIN_CACHE_DIR precedence and process-group SIGKILL cleanup.",
+      "claim": "Subtle divergence in plugin-cache override precedence and child process-group kill on timeout.",
+      "remediation": "Align TF_PLUGIN_CACHE_DIR precedence and Setpgid process-group SIGKILL in a follow-up cleanup.",
+      "candidate_rule": "unit_test: verify internal/gitops CommandExecutor.Run kills hung child process groups on context deadline and honors TF_PLUGIN_CACHE_DIR override"
+    },
+    {
+      "id": "FND-06",
+      "severity": "advisory",
+      "category": "iac_craft",
+      "location": "ansible/roles/technitium_dns/tasks/configure.yml:85-100",
+      "grounded_by": "Technitium /api/settings/get task checks status_code [200] without JSON status=='ok' failed_when or default([], true) null guard.",
+      "claim": "An application-level HTTP 200 error or null qpmLimitBypassList could overwrite bypass entries or raise a Jinja error.",
+      "remediation": "Add failed_when on JSON status != 'ok' and default([], true) on qpmLimitBypassList.",
+      "candidate_rule": "ansible_test: assert every Technitium /api/* ansible.builtin.uri task validates JSON response status == 'ok'"
+    }
+  ],
+  "expires_on_commit_change": true
+}
