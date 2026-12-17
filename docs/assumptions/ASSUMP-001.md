@@ -26,3 +26,10 @@ This assumption is falsified if any of the following occur during Milestone 1 ex
 Validate during Milestone 1 via:
 - Unit tests in `scripts/test-release-check.py` (cache hit, corrupt hash rejection, cache miss + export).
 - Two consecutive fresh-guest `bin/just release-standup` toolchain setup checks (cold cache population followed by warm cache hit) and full `bin/just release-standup && bin/just release-verify && bin/just release-status`.
+
+## Validation Evidence
+
+- **Toolchain cache unit tests (`tr-m103`):** `scripts/test-release-check.py` verifies cache hit restoration, corrupt SHA-256 rejection, cache miss export, and exclusion of forbidden secret/state filenames.
+- **Live ARM64 QEMU cold + warm cache hits:** Fresh-guest standups populated the host-side `aarch64` toolchain cache (`~/.cache/hermit`, `~/.cache/uv`, `ansible/collections`) and subsequently restored it with SHA-256 verification in ~8s with zero GitHub TLS/EOF failures during `bin/just dev-setup`.
+- **8 GiB RAM budget refinement (`tr-m124`):** Default GitLab Omnibus workers exhausted free memory on the 8 GiB no-swap guest; tuning `ansible/roles/gitlab_install/templates/gitlab.rb.j2` (`puma['worker_processes'] = 0`, `sidekiq['concurrency'] = 5`, disabling bundled Prometheus and KAS) freed ~1.6 GiB RAM (~1.8 GiB available, 0 OOM kills) and brought full fresh-guest standup to ~17–21 minutes and reconcile pipelines to ~2 minutes within the 60 GiB disk and 3h/4h budgets.
+- **Milestone 1 release receipt:** Final fresh-guest `READY: YES` verification telemetry is recorded in `reports/evidence/2026-12-17-experimental-qemu-release.md`.
