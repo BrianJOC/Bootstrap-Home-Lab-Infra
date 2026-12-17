@@ -68,6 +68,9 @@ func (r *Runner) HostRuntime(ctx context.Context, input io.Reader) error {
 	for key, value := range runtime {
 		vars[key] = value
 	}
+	if services == nil {
+		services = []Service{}
+	}
 	vars["internal_domain"], vars["bootstrap_server_ip"] = trusted.Domain, trusted.Address
 	vars["gitops_services"], vars["gitops_clusters"] = services, p.Clusters
 	kubeconfigs := map[string]string{}

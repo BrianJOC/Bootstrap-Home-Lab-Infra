@@ -712,3 +712,21 @@ func TestCheckServicesRetriesThroughNginxReloadWindow(t *testing.T) {
 		t.Fatalf("checkServices attempts = %d, want 3", tr.calls)
 	}
 }
+
+func TestLoadEmptyServicesMarshalsAsJSONArray(t *testing.T) {
+	project := seededProject(t)
+	_, services, err := Load(project)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if services == nil {
+		t.Fatal("Load returned nil services slice; must be empty non-nil slice so Ansible extra-vars receives [] not null")
+	}
+	raw, err := json.Marshal(map[string]any{"gitops_services": services})
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if string(raw) != `{"gitops_services":[]}` {
+		t.Fatalf("marshaled gitops_services = %s, want {\"gitops_services\":[]}", string(raw))
+	}
+}
