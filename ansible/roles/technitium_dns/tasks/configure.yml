@@ -82,6 +82,41 @@
   become: false
   no_log: true
 
+- name: Read current Technitium DNS server settings
+  ansible.builtin.uri:
+    url: "http://localhost:{{ technitium_port_http }}/api/settings/get"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ technitium_api_token }}"
+    status_code: [200]
+    return_content: true
+  register: technitium_settings_current
+  no_log: true
+
+- name: Compute effective Technitium QPM bypass list
+  ansible.builtin.set_fact:
+    technitium_current_qpm_bypass: >-
+      {{ (technitium_settings_current.content | from_json).get('response', {}).get('qpmLimitBypassList', []) }}
+
+- name: Bypass Technitium QPM rate limit for loopback and private networks
+  ansible.builtin.uri:
+    url: "http://localhost:{{ technitium_port_http }}/api/settings/set"
+    method: POST
+    headers:
+      Authorization: "Bearer {{ technitium_api_token }}"
+    body_format: form-urlencoded
+    body:
+      qpmLimitBypassList: "{{ (technitium_current_qpm_bypass + technitium_qpm_bypass_list) | unique | join(',') }}"
+    status_code: [200]
+    return_content: true
+  register: technitium_settings_updated
+  failed_when: >-
+    technitium_settings_updated.status != 200 or
+    (technitium_settings_updated.content | from_json).get('status', 'error') != 'ok'
+  changed_when: true
+  when: technitium_qpm_bypass_list | difference(technitium_current_qpm_bypass) | length > 0
+  no_log: true
+
 - name: Ensure systemd-resolved drop-in directory exists
   ansible.builtin.file:
     path: /etc/systemd/resolved.conf.d

@@ -3,3 +3,10 @@ technitium_port_http: 5380
 technitium_port_dns: 53
 technitium_data_dir: /opt/technitium/data
 service_data_root: ""
+technitium_qpm_bypass_list:
+  - "127.0.0.0/8"
+  - "::1"
+  - "10.0.0.0/8"
+  - "172.16.0.0/12"
+  - "192.168.0.0/16"
+  - "fc00::/7"
