@@ -1,4 +1,33 @@
 ---
+- name: Ensure GitLab trusted certificates directory exists
+  ansible.builtin.file:
+    path: "{{ gitlab_config_dir }}/trusted-certs"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Discover custom ACME CA certificates installed on host
+  ansible.builtin.find:
+    paths: /usr/local/share/ca-certificates
+    patterns:
+      - "acme-test*.crt"
+    file_type: file
+  register: gitlab_custom_acme_cas
+
+- name: Sync custom ACME CA certificates into GitLab Omnibus trust store
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ gitlab_config_dir }}/trusted-certs/{{ item.path | basename }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ gitlab_custom_acme_cas.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: gitlab_trusted_certs
+
 - name: Template GitLab configuration file
   ansible.builtin.template:
     src: gitlab.rb.j2
@@ -13,5 +42,5 @@
   ansible.builtin.command: gitlab-ctl reconfigure
   no_log: true
   register: gitlab_reconfigure_result
-  changed_when: gitlab_configuration is changed
+  changed_when: gitlab_configuration is changed or gitlab_trusted_certs is changed
   failed_when: gitlab_reconfigure_result.rc != 0

@@ -108,7 +108,7 @@ func SeedProject(source, destination string, cfg *config.Config) error {
 		return err
 	}
 	if err = add("authentik", map[string]any{"internal_domain": cfg.InternalDomain, "authentik_url": "https://authentik." + cfg.InternalDomain, "services": []map[string]any{
-		{"name": "vault", "redirect_uri": "https://vault." + cfg.InternalDomain + ":8200/ui/vault/auth/oidc/oidc/callback", "groups": []string{"adults"}},
+		{"name": "vault", "redirect_uri": "https://vault." + cfg.InternalDomain + "/ui/vault/auth/oidc/oidc/callback", "groups": []string{"adults"}},
 		{"name": "gitlab", "redirect_uri": "https://gitlab." + cfg.InternalDomain + "/users/auth/openid_connect/callback", "groups": []string{"adults"}},
 	}}, map[string]string{"authentik_token": "authentik_token"}); err != nil {
 		return err
