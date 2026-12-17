@@ -54,6 +54,9 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestAuthenticationHealthRejectsGenericErrors(t *testing.T) {
+	oldDelay := checkServiceRetryDelay
+	checkServiceRetryDelay = 0
+	t.Cleanup(func() { checkServiceRetryDelay = oldDelay })
 	for _, tc := range []struct {
 		status   int
 		location string

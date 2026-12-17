@@ -171,7 +171,7 @@ func TestDeletingLastServiceKeepsClusterState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(empty["module"].(map[string]any)) != 0 || empty["provider"] == nil {
+	if _, hasModule := empty["module"]; hasModule || empty["provider"] == nil || empty["terraform"] == nil {
 		t.Fatal("empty service set lost its state/provider root")
 	}
 }
