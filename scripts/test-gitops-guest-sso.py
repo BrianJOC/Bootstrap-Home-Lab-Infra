@@ -1,0 +1,645 @@
+#!/usr/bin/env python3
+"""Exercise live GitLab OmniAuth OIDC (with repo/file CRUD) and Vault OIDC SSO on the disposable guest.
+
+Runs only on the disposable guest, uses explicit per-flow CookieJars (no global
+session state), verifies both allowed (adults) and denied (non-adults) users,
+cleans up all ephemeral Authentik/GitLab/Vault objects in finally, and records
+only sanitized boolean/status evidence (never tokens, passwords, or cookies).
+"""
+import argparse
+from datetime import datetime, timezone
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+AUTHENTIK = "https://authentik.lab.test"
+GITLAB = "https://gitlab.lab.test"
+VAULT = "https://vault.lab.test"
+VAULT_CALLBACK = f"{VAULT}/ui/vault/auth/oidc/oidc/callback"
+AUTHENTIK_TOKEN_FILE = Path.home() / ".bootstrap/authentik-bootstrap-token"
+GITLAB_TOKEN_FILE = Path.home() / ".bootstrap/gitlab-api-token"
+
+
+class CheckFailure(RuntimeError):
+    """Sanitized failure whose message never includes credentials or bodies."""
+
+
+def require_guest():
+    if socket.gethostname() != "bootstrap-test":
+        raise CheckFailure("refusing to run outside the disposable bootstrap-test guest")
+
+
+def write_evidence(path, evidence):
+    out = Path(path)
+    out.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(out)
+
+
+def _ssl_context():
+    return ssl.create_default_context()
+
+
+def authentik_api(token, method, path, body=None):
+    payload = None if body is None else json.dumps(body).encode()
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(f"{AUTHENTIK}/api/v3{path}", data=payload, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as err:
+        err.read()
+        raise CheckFailure(f"Authentik admin API {method} {path} failed with HTTP {err.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure(f"Authentik admin API {method} {path} could not be reached") from None
+
+
+def gitlab_admin_api(token, method, path):
+    req = urllib.request.Request(
+        f"{GITLAB}/api/v4{path}",
+        headers={"PRIVATE-TOKEN": token, "Accept": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+            raw = resp.read()
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as err:
+        err.read()
+        if err.code == 404:
+            return None
+        raise CheckFailure(f"GitLab admin API {method} {path} failed with HTTP {err.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure(f"GitLab admin API {method} {path} could not be reached") from None
+
+
+def create_identities(token, nonce, password, records):
+    groups = authentik_api(token, "GET", "/core/groups/?name=adults")
+    results = groups.get("results") if isinstance(groups, dict) else None
+    adults = [g for g in (results or []) if g.get("name") == "adults"]
+    if len(adults) != 1 or not adults[0].get("pk"):
+        raise CheckFailure("Authentik adults group is missing")
+    adults_pk = adults[0]["pk"]
+    created = {}
+    for kind, group_pks in (("allowed", [adults_pk]), ("denied", [])):
+        username = f"sso-gate-{kind}-{nonce}"
+        user = authentik_api(token, "POST", "/core/users/", {
+            "username": username,
+            "name": f"SSO Gate {kind.title()} {nonce}",
+            "email": f"{username}@lab.test",
+            "is_active": True,
+            "groups": group_pks,
+        })
+        pk = user.get("pk") if isinstance(user, dict) else None
+        if not pk:
+            raise CheckFailure(f"Authentik did not return a user ID for {kind} SSO user")
+        records.append(pk)
+        authentik_api(token, "POST", f"/core/users/{pk}/set_password/", {"password": password})
+        created[kind] = username
+    return created["allowed"], created["denied"]
+
+
+def cleanup_authentik_identities(token, pks):
+    cleaned = True
+    for pk in list(pks):
+        try:
+            authentik_api(token, "DELETE", f"/core/users/{pk}/")
+        except CheckFailure:
+            cleaned = False
+    return cleaned
+
+
+def cleanup_gitlab_artifacts(admin_token, project_id, username):
+    cleaned = True
+    if project_id:
+        try:
+            gitlab_admin_api(admin_token, "DELETE", f"/projects/{project_id}")
+        except CheckFailure:
+            cleaned = False
+    if username:
+        try:
+            users = gitlab_admin_api(admin_token, "GET", f"/users?username={urllib.parse.quote(username)}")
+            if isinstance(users, list):
+                for user in users:
+                    uid = user.get("id")
+                    if uid and user.get("username") == username:
+                        gitlab_admin_api(admin_token, "DELETE", f"/users/{uid}?hard_delete=true")
+        except CheckFailure:
+            cleaned = False
+    return cleaned
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_response(opener, url, data=None, headers=None, method=None):
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        resp = opener.open(req, timeout=45)
+        return resp.status, resp.geturl(), resp.read()
+    except urllib.error.HTTPError as err:
+        body = err.read()
+        return err.code, err.geturl(), body
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure("SSO HTTP request could not be completed") from None
+
+
+def open_no_redirect(jar, url, data=None, headers=None, method=None):
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with opener.open(req, timeout=45) as resp:
+            return resp.status, resp.geturl(), "", resp.read()
+    except urllib.error.HTTPError as err:
+        loc = err.headers.get("Location", "")
+        body = err.read()
+        return err.code, err.geturl(), loc, body
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure("SSO no-redirect HTTP request could not be completed") from None
+
+
+def decode_challenge(body):
+    try:
+        val = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise CheckFailure("Authentik returned an invalid flow challenge") from None
+    if not isinstance(val, dict) or not isinstance(val.get("component"), str):
+        raise CheckFailure("Authentik returned an invalid flow challenge")
+    return val
+
+
+def extract_csrf_token(html_text):
+    match = re.search(r'<meta\s+name=["\']csrf-token["\']\s+content=["\']([^"\']+)["\']', html_text)
+    if not match:
+        match = re.search(r'<meta\s+content=["\']([^"\']+)["\']\s+name=["\']csrf-token["\']', html_text)
+    if not match or not match.group(1):
+        raise CheckFailure("GitLab sign-in page did not contain a CSRF token")
+    return match.group(1)
+
+
+def has_omniauth_form(html_text):
+    return "/users/auth/openid_connect" in html_text
+
+
+def extract_vault_callback_params(url):
+    if not isinstance(url, str) or not url:
+        return None
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "vault.lab.test"
+        or parsed.port is not None
+        or parsed.path != "/ui/vault/auth/oidc/oidc/callback"
+    ):
+        return None
+    qs = urllib.parse.parse_qs(parsed.query)
+    state = (qs.get("state") or [""])[0]
+    code = (qs.get("code") or [""])[0]
+    if not state or not code:
+        return None
+    return state, code
+
+
+def vault_policies_least_privilege(policies):
+    return isinstance(policies, list) and policies == ["default"]
+
+
+def verify_gitlab_unauthenticated(jar):
+    if not isinstance(jar, http.cookiejar.CookieJar):
+        raise CheckFailure("verify_gitlab_unauthenticated requires an explicit CookieJar")
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    req = urllib.request.Request(f"{GITLAB}/")
+    try:
+        with opener.open(req, timeout=30) as resp:
+            resp.read()
+            return False
+    except urllib.error.HTTPError as err:
+        location = err.headers.get("Location", "")
+        err.read()
+        if err.code != 302:
+            return False
+        parsed = urllib.parse.urlsplit(urllib.parse.urljoin(f"{GITLAB}/", location))
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "gitlab.lab.test"
+            and parsed.path == "/users/sign_in"
+        )
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure("could not verify that denied user remains unauthenticated at GitLab") from None
+
+
+def authentik_flow_step(opener, login_url, username, password):
+    parsed = urllib.parse.urlsplit(login_url)
+    flow_match = re.fullmatch(r"/if/flow/([A-Za-z0-9_-]+)/?", parsed.path)
+    if parsed.hostname != "authentik.lab.test" or not flow_match:
+        raise CheckFailure("OIDC redirect did not reach an Authentik authentication flow")
+    slug = flow_match.group(1)
+    query = urllib.parse.urlencode({"query": parsed.query})
+    endpoint = f"{AUTHENTIK}/api/v3/flows/executor/{slug}/?{query}"
+    status, _, body = open_response(opener, endpoint, headers={"Accept": "application/json"})
+    if status != 200:
+        raise CheckFailure("Authentik did not start the authentication flow")
+    challenge = decode_challenge(body)
+    for _ in range(8):
+        component = challenge.get("component")
+        if component == "ak-stage-identification":
+            payload = {"component": component, "uid_field": username}
+        elif component == "ak-stage-password":
+            payload = {"component": component, "password": password}
+        elif component == "ak-stage-access-denied":
+            return "denied", ""
+        elif component == "xak-flow-redirect":
+            target = challenge.get("to")
+            if not isinstance(target, str) or not target:
+                raise CheckFailure("Authentik completed flow without redirect target")
+            return "redirect", urllib.parse.urljoin(f"{AUTHENTIK}/", target)
+        else:
+            raise CheckFailure(f"Authentik presented unsupported step: {component}")
+        status, _, body = open_response(
+            opener, endpoint, json.dumps(payload).encode(),
+            {"Accept": "application/json", "Content-Type": "application/json"},
+        )
+        if status not in (200, 302) or not body:
+            raise CheckFailure("Authentik rejected or aborted the flow step")
+        challenge = decode_challenge(body)
+    raise CheckFailure("Authentik authentication exceeded stage limit")
+
+
+def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=None):
+    """Drive redirects + Authentik flow API.
+
+    If stop_on_host is set, stop before following a redirect onto that host and
+    return ("stopped", target_url, b""). If Authentik denies access via policy
+    (ak-stage-access-denied or Authentik policy-error page), return ("denied", url, b"").
+    """
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    current_url = start_url
+    for _ in range(12):
+        parsed = urllib.parse.urlsplit(current_url)
+        if stop_on_host and parsed.hostname == stop_on_host:
+            return "stopped", current_url, b""
+        if parsed.hostname == "authentik.lab.test" and re.fullmatch(r"/if/flow/[A-Za-z0-9_-]+/?", parsed.path):
+            outcome, target = authentik_flow_step(opener, current_url, username, password)
+            if outcome == "denied":
+                return "denied", current_url, b""
+            current_url = target
+            continue
+        code, _, loc, body = open_no_redirect(jar, current_url)
+        if code in (301, 302, 303, 307, 308) and loc:
+            current_url = urllib.parse.urljoin(current_url, loc)
+            continue
+        if code == 200 and parsed.hostname == "authentik.lab.test" and "/application/o/authorize" in parsed.path:
+            # Authentik 2026 returns HTTP 200 policy-denied SPA shell when policy rejects the user.
+            return "denied", current_url, body
+        return "landed", current_url, body
+    raise CheckFailure("OIDC redirect loop exceeded limit")
+
+
+def run_gitlab_sso_allowed(username, password, nonce):
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
+    html_text = body.decode("utf-8", errors="replace")
+    if status != 200 or not has_omniauth_form(html_text):
+        raise CheckFailure("GitLab sign-in page did not expose the Authentik OpenID Connect form")
+    csrf = extract_csrf_token(html_text)
+    form_data = urllib.parse.urlencode({"authenticity_token": csrf}).encode()
+    code, _, loc, _ = open_no_redirect(
+        jar, f"{GITLAB}/users/auth/openid_connect",
+        data=form_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": f"{GITLAB}/users/sign_in"},
+        method="POST",
+    )
+    if code not in (302, 303) or not loc or urllib.parse.urlsplit(loc).hostname != "authentik.lab.test":
+        raise CheckFailure("GitLab OmniAuth did not redirect to authentik.lab.test")
+
+    outcome, final_url, final_body = complete_authentik_oidc(jar, loc, username, password)
+    final_text = final_body.decode("utf-8", errors="replace")
+    final_parsed = urllib.parse.urlsplit(final_url)
+    if (
+        outcome != "landed"
+        or final_parsed.hostname != "gitlab.lab.test"
+        or final_parsed.path == "/users/sign_in"
+        or "Could not authenticate you from OpenIDConnect" in final_text
+    ):
+        raise CheckFailure("GitLab OmniAuth login for allowed Authentik user did not complete")
+
+    session_csrf = extract_csrf_token(final_text)
+    u_status, _, u_body = open_response(opener, f"{GITLAB}/api/v4/user", headers={"Accept": "application/json"})
+    if u_status != 200:
+        raise CheckFailure("GitLab authenticated browser session could not read /api/v4/user")
+    user_doc = json.loads(u_body.decode("utf-8"))
+    if user_doc.get("username") != username:
+        raise CheckFailure("GitLab authenticated session user did not match ephemeral Authentik user")
+
+    # Create a disposable project and commit a file using ONLY the SSO browser session (zero PATs).
+    proj_name = f"sso-proof-{nonce}"
+    p_status, _, p_body = open_response(
+        opener,
+        f"{GITLAB}/api/v4/projects",
+        data=json.dumps({"name": proj_name, "visibility": "private", "initialize_with_readme": True}).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json", "X-CSRF-Token": session_csrf},
+        method="POST",
+    )
+    if p_status != 201:
+        raise CheckFailure(f"GitLab SSO user could not create disposable project (HTTP {p_status})")
+    project_id = json.loads(p_body.decode("utf-8")).get("id")
+    if not project_id:
+        raise CheckFailure("GitLab project creation returned no project ID")
+
+    proof_content = f"gitlab-sso-verified:{nonce}\n"
+    f_status, _, _ = open_response(
+        opener,
+        f"{GITLAB}/api/v4/projects/{project_id}/repository/files/sso-proof.txt",
+        data=json.dumps({
+            "branch": "main",
+            "content": proof_content,
+            "commit_message": "Verify Authentik SSO repository commit",
+        }).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json", "X-CSRF-Token": session_csrf},
+        method="POST",
+    )
+    if f_status != 201:
+        raise CheckFailure(f"GitLab SSO user could not commit file (HTTP {f_status})")
+
+    r_status, _, r_body = open_response(
+        opener,
+        f"{GITLAB}/api/v4/projects/{project_id}/repository/files/sso-proof.txt/raw?ref=main",
+    )
+    if r_status != 200 or r_body.decode("utf-8", errors="replace") != proof_content:
+        raise CheckFailure("GitLab SSO committed file could not be verified")
+
+    return project_id
+
+
+def run_gitlab_sso_denied(username, password):
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
+    html_text = body.decode("utf-8", errors="replace")
+    if status != 200 or not has_omniauth_form(html_text):
+        raise CheckFailure("GitLab sign-in page did not expose Authentik form for denied-user test")
+    csrf = extract_csrf_token(html_text)
+    form_data = urllib.parse.urlencode({"authenticity_token": csrf}).encode()
+    code, _, loc, _ = open_no_redirect(
+        jar, f"{GITLAB}/users/auth/openid_connect",
+        data=form_data,
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": f"{GITLAB}/users/sign_in"},
+        method="POST",
+    )
+    if code not in (302, 303) or not loc or urllib.parse.urlsplit(loc).hostname != "authentik.lab.test":
+        raise CheckFailure("GitLab OmniAuth did not redirect denied user to authentik.lab.test")
+
+    outcome, final_url, _ = complete_authentik_oidc(jar, loc, username, password)
+    final_host = urllib.parse.urlsplit(final_url).hostname
+    denied_blocked = outcome == "denied" or (final_host == "authentik.lab.test")
+    unauth_redirect = verify_gitlab_unauthenticated(jar)
+    api_status, _, _ = open_response(opener, f"{GITLAB}/api/v4/user", headers={"Accept": "application/json"})
+    return denied_blocked and unauth_redirect and api_status == 401
+
+
+def _vault_start_oidc(role=""):
+    payload = json.dumps({"role": role, "redirect_uri": VAULT_CALLBACK}).encode()
+    req = urllib.request.Request(
+        f"{VAULT}/v1/auth/oidc/oidc/auth_url",
+        data=payload,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        err.read()
+        raise CheckFailure(f"Vault OIDC auth_url failed with HTTP {err.code} (check default_role and port-443 allowed_redirect_uris)") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise CheckFailure("Vault OIDC auth_url endpoint could not be reached") from None
+    auth_url = (doc.get("data") or {}).get("auth_url", "")
+    if not auth_url or urllib.parse.urlsplit(auth_url).hostname != "authentik.lab.test":
+        raise CheckFailure("Vault OIDC auth_url did not point to authentik.lab.test")
+    return auth_url
+
+
+def run_vault_oidc_allowed(username, password):
+    jar = http.cookiejar.CookieJar()
+    auth_url = _vault_start_oidc(role="")
+    outcome, target_url, _ = complete_authentik_oidc(jar, auth_url, username, password, stop_on_host="vault.lab.test")
+    if outcome != "stopped":
+        raise CheckFailure("Vault OIDC flow did not redirect back to vault.lab.test callback")
+    params = extract_vault_callback_params(target_url)
+    if params is None:
+        raise CheckFailure("Vault OIDC callback URL did not match port-443 callback contract")
+    state, code = params
+    qs = urllib.parse.urlencode({"state": state, "code": code})
+    cb_req = urllib.request.Request(f"{VAULT}/v1/auth/oidc/oidc/callback?{qs}", headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(cb_req, timeout=30, context=_ssl_context()) as resp:
+            cb_doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        err.read()
+        raise CheckFailure(f"Vault OIDC callback token exchange failed with HTTP {err.code}") from None
+
+    auth = cb_doc.get("auth") or {}
+    client_token = auth.get("client_token", "")
+    policies = auth.get("policies")
+    if not client_token or not vault_policies_least_privilege(policies):
+        raise CheckFailure("Vault OIDC token missing or violated least-privilege default policy")
+
+    lookup_status = 0
+    revoked = False
+    try:
+        l_req = urllib.request.Request(
+            f"{VAULT}/v1/auth/token/lookup-self",
+            headers={"X-Vault-Token": client_token, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(l_req, timeout=30, context=_ssl_context()) as resp:
+            lookup_status = resp.status
+            lookup_doc = json.loads(resp.read().decode("utf-8"))
+            if not vault_policies_least_privilege((lookup_doc.get("data") or {}).get("policies")):
+                raise CheckFailure("Vault lookup-self reported unexpected policies")
+    finally:
+        try:
+            r_req = urllib.request.Request(
+                f"{VAULT}/v1/auth/token/revoke-self",
+                headers={"X-Vault-Token": client_token},
+                method="POST",
+            )
+            with urllib.request.urlopen(r_req, timeout=30, context=_ssl_context()) as resp:
+                revoked = resp.status in (200, 204)
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+            revoked = False
+
+    return {
+        "default_role_used": True,
+        "port_443_callback_used": True,
+        "token_issued": True,
+        "policies": policies,
+        "lookup_self_status": lookup_status,
+        "token_revoked": revoked,
+    }
+
+
+def run_vault_oidc_denied(username, password):
+    jar = http.cookiejar.CookieJar()
+    auth_url = _vault_start_oidc(role="")
+    outcome, target_url, _ = complete_authentik_oidc(jar, auth_url, username, password, stop_on_host="vault.lab.test")
+    if outcome == "stopped" and extract_vault_callback_params(target_url) is not None:
+        return False
+    return outcome == "denied" or urllib.parse.urlsplit(target_url).hostname == "authentik.lab.test"
+
+
+def gitlab_sso_passed(evidence):
+    if not isinstance(evidence, dict) or evidence.get("schema") != 1 or evidence.get("identities_cleaned") is not True:
+        return False
+    g = evidence.get("gitlab_sso")
+    if not isinstance(g, dict):
+        return False
+    return all(g.get(k) is True for k in (
+        "allowed_logged_in",
+        "repo_created",
+        "file_committed",
+        "file_verified",
+        "denied_blocked",
+        "denied_unauthenticated",
+        "project_cleaned",
+    ))
+
+
+def vault_oidc_passed(evidence):
+    if not isinstance(evidence, dict) or evidence.get("schema") != 1 or evidence.get("identities_cleaned") is not True:
+        return False
+    v = evidence.get("vault_oidc")
+    if not isinstance(v, dict):
+        return False
+    return (
+        all(v.get(k) is True for k in (
+            "default_role_used",
+            "port_443_callback_used",
+            "token_issued",
+            "token_revoked",
+            "denied_blocked",
+        ))
+        and v.get("lookup_self_status") == 200
+        and vault_policies_least_privilege(v.get("policies"))
+    )
+
+
+def run(args):
+    require_guest()
+    if not re.fullmatch(r"[0-9a-f]{64}", args.source_fingerprint):
+        raise CheckFailure("source-content fingerprint is missing or malformed")
+    auth_token = AUTHENTIK_TOKEN_FILE.read_text().strip()
+    gitlab_token = GITLAB_TOKEN_FILE.read_text().strip()
+    if not auth_token or not gitlab_token:
+        raise CheckFailure("bootstrap Authentik or GitLab admin token is missing")
+
+    nonce = secrets.token_hex(6)
+    password = secrets.token_urlsafe(24)
+    authentik_pks = []
+    gitlab_project_id = None
+    allowed_name = ""
+    evidence = {
+        "schema": 1,
+        "test": "installed-gitlab-and-vault-oidc-sso",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "source_fingerprint": args.source_fingerprint,
+        "status": "FAIL",
+        "identities_cleaned": False,
+        "gitlab_sso": {
+            "allowed_logged_in": False,
+            "repo_created": False,
+            "file_committed": False,
+            "file_verified": False,
+            "denied_blocked": False,
+            "denied_unauthenticated": False,
+            "project_cleaned": False,
+        },
+        "vault_oidc": {
+            "default_role_used": False,
+            "port_443_callback_used": False,
+            "token_issued": False,
+            "policies": [],
+            "lookup_self_status": 0,
+            "token_revoked": False,
+            "denied_blocked": False,
+        },
+    }
+
+    failure = None
+    try:
+        allowed_name, denied_name = create_identities(auth_token, nonce, password, authentik_pks)
+
+        try:
+            gitlab_project_id = run_gitlab_sso_allowed(allowed_name, password, nonce)
+            evidence["gitlab_sso"].update({
+                "allowed_logged_in": True,
+                "repo_created": True,
+                "file_committed": True,
+                "file_verified": True,
+            })
+            if run_gitlab_sso_denied(denied_name, password):
+                evidence["gitlab_sso"].update({
+                    "denied_blocked": True,
+                    "denied_unauthenticated": True,
+                })
+            else:
+                failure = failure or CheckFailure("denied non-adults user was not cleanly blocked from GitLab SSO")
+        except CheckFailure as err:
+            failure = failure or err
+
+        try:
+            vault_res = run_vault_oidc_allowed(allowed_name, password)
+            evidence["vault_oidc"].update(vault_res)
+            if run_vault_oidc_denied(denied_name, password):
+                evidence["vault_oidc"]["denied_blocked"] = True
+            else:
+                failure = failure or CheckFailure("denied non-adults user was not cleanly blocked from Vault OIDC")
+        except CheckFailure as err:
+            failure = failure or err
+    except CheckFailure as err:
+        failure = failure or err
+    finally:
+        ak_clean = cleanup_authentik_identities(auth_token, authentik_pks)
+        gl_clean = cleanup_gitlab_artifacts(gitlab_token, gitlab_project_id, allowed_name)
+        evidence["gitlab_sso"]["project_cleaned"] = gl_clean
+        evidence["identities_cleaned"] = ak_clean and gl_clean
+        if failure is None and gitlab_sso_passed(evidence) and vault_oidc_passed(evidence):
+            evidence["status"] = "PASS"
+        write_evidence(args.evidence, evidence)
+
+    if evidence["status"] != "PASS":
+        raise failure or CheckFailure("GitLab SSO or Vault OIDC gate did not satisfy all fail-closed checks")
+    print("installed GitLab SSO (login + repo/file CRUD + deny) and Vault OIDC (default role + port-443 + default policy + deny) passed")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-fingerprint", required=True, help="SHA-256 fingerprint of synchronized release sources")
+    parser.add_argument("--evidence", default="logs/release-check/sso-evidence.json")
+    run(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except CheckFailure as err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        raise SystemExit(1) from None
