@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0.0",
+  "verdict_id": "VRD-tr-m104-principles-r2",
+  "ticket_id": "tr-m104",
+  "spec_hash": "sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9",
+  "evaluated_commit_sha": "4ddc7b81d5fb9c2a1605829a31effef06b79a94c",
+  "evidence_packet_sha256": "sha256:7ea2439b2473afd9f44443edf290156f939219d49ee419304860504503970147",
+  "reviewer": {
+    "skill": "review-principles",
+    "kind": "cross_model_agent",
+    "model": "isolated-principles-auditor",
+    "isolation_mode": "read_only_ephemeral_fresh_context",
+    "builder_reasoning_stripped": true,
+    "review_axis": [
+      "constraints_compliance",
+      "layering_and_craft",
+      "security_invariants",
+      "api_ergonomics",
+      "duplication_and_churn",
+      "test_integrity",
+      "weed_to_rule"
+    ]
+  },
+  "verdict": "PASS",
+  "cycle_index": 2,
+  "max_cycles": 3,
+  "certance_gates": {
+    "G1_provenance": {
+      "status": "PASS",
+      "waivable": false,
+      "detail": "Verified Round-2 delta git diff 869edf88557684a29c909e5aede21f4c8de4968f..4ddc7b81d5fb9c2a1605829a31effef06b79a94c (2 commits, 10 files), refreshed evidence reports/evidence/2026-12-17-experimental-qemu-release.md (sha256:7ea2439b2473afd9f44443edf290156f939219d49ee419304860504503970147), and logs/release-check/result.json (source fingerprint e1576fbdeb63022f44f6896bcffdd69338b87d40be2ef70a287e8893874b2712, ready=true, physical_ready=false)."
+    },
+    "G2_test_integrity": {
+      "status": "PASS",
+      "detail": "Zero deleted or weakened assertions, zero new skips or linter suppressions. FND-01 resolved: verify_app_unauthenticated(jar) now fails closed (returns 0) on any HTTP 302 whose Location is not https://authentik.lab.test/application/o/... and is directly unit-tested without mocking in scripts/test-gitops-guest-authentik-unit.py across valid, wrong-host, non-HTTPS, wrong-path, empty-location, HTTP 200, and None CookieJar cases. FND-03 resolved: test_authentik_policy_denial_evidence_is_accepted_and_unverified_200_rejected in scripts/test-gitops-guest-merge-unit.py now tests three negative unverified-200 rejection branches proving authentik_outcomes_passed() returns False and verify_installed_authentik() re-runs and raises RuntimeError."
+    },
+    "G3_behavioral_evidence": {
+      "status": "PASS",
+      "detail": "reports/evidence/2026-12-17-experimental-qemu-release.md and logs/release-check/result.json record all 12 experimental ARM64 QEMU gates passing at code commit c687b2c (checked_at 2026-12-17T06:38:22Z, ready=true, physical_ready=false, raspberry-pi=MISSING_TEST), with refreshed source fingerprint matching logs/release-check/result.json."
+    },
+    "G4_contract_check": {
+      "status": "PASS",
+      "detail": "Conforms to constraints.md sections 1-4. FND-02 resolved: _LAST_SESSION_JAR module global removed (asserted absent in unit test), login_as() accepts an explicit CookieJar, and verify_app_unauthenticated(jar) requires an explicit CookieJar instance (raising CheckFailure otherwise). FND-06 resolved: ansible/roles/technitium_dns/tasks/configure.yml enforces failed_when on HTTP status != 200 or JSON status != 'ok' and guards null qpmLimitBypassList with default([], true). MR merge retry window widening in scripts/test-gitops-guest-merge.py (5 -> 12 attempts, 3s backoff) remains bounded and fail-closed."
+    },
+    "G5_blast_radius": {
+      "status": "PASS",
+      "detail": "All 10 delta files across c687b2c and 4ddc7b8 lie strictly within tr-m130/HND-2026-0001 allowed paths (scripts/, ansible/, reports/, .trellis/) with zero forbidden paths touched and existing report theme preserved."
+    }
+  },
+  "decision_coverage": {
+    "DEC-001": "VERIFIED",
+    "DEC-002": "VERIFIED",
+    "DEC-003": "VERIFIED",
+    "DEC-004": "VERIFIED"
+  },
+  "findings": [
+    {
+      "id": "FND-04",
+      "severity": "advisory",
+      "category": "duplication_and_churn",
+      "location": "scripts/release-check.py:793-803",
+      "grounded_by": "authentik_outcomes_passed and GitLab GET retry loop remain duplicated across scripts/ (unchanged in Round-2 delta; deferred follow-up).",
+      "claim": "Copy-paste drift risk across release-check and guest fixture scripts.",
+      "remediation": "Extract shared stdlib helper module under scripts/ in a follow-up cleanup.",
+      "candidate_rule": "lint_rule: centralize shared GitLab API retry client and Authentik evidence outcome validator in a single scripts/ module"
+    },
+    {
+      "id": "FND-05",
+      "severity": "advisory",
+      "category": "craft_consistency",
+      "location": "internal/gitops/runner.go:27-55,286-307",
+      "grounded_by": "internal/terraform and internal/gitops still diverge slightly in TF_PLUGIN_CACHE_DIR precedence and process-group SIGKILL cleanup (unchanged in Round-2 delta; deferred follow-up).",
+      "claim": "Subtle divergence in plugin-cache override precedence and child process-group kill on timeout.",
+      "remediation": "Align TF_PLUGIN_CACHE_DIR precedence and Setpgid process-group SIGKILL in a follow-up cleanup.",
+      "candidate_rule": "unit_test: verify internal/gitops CommandExecutor.Run kills hung child process groups on context deadline and honors TF_PLUGIN_CACHE_DIR override"
+    }
+  ],
+  "expires_on_commit_change": true
+}

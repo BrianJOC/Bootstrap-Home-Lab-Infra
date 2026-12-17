@@ -1,0 +1,54 @@
+{
+  "schema_version": "1.0.0",
+  "verdict_id": "VRD-tr-m104-north-star-r2",
+  "ticket_id": "tr-m104",
+  "spec_hash": "sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9",
+  "evaluated_commit_sha": "4ddc7b81d5fb9c2a1605829a31effef06b79a94c",
+  "evidence_packet_sha256": "sha256:7ea2439b2473afd9f44443edf290156f939219d49ee419304860504503970147",
+  "reviewer": {
+    "skill": "review-north-star",
+    "kind": "cross_model_agent",
+    "model": "distinct-frontier-model",
+    "isolation_mode": "read_only_ephemeral_fresh_context",
+    "builder_reasoning_stripped": true,
+    "review_axis": [
+      "goal_alignment",
+      "decision_traceability",
+      "anti_drift"
+    ]
+  },
+  "verdict": "PASS",
+  "cycle_index": 2,
+  "max_cycles": 3,
+  "certance_gates": {
+    "G1_provenance": {
+      "status": "PASS",
+      "waivable": false,
+      "detail": "Delta ticket tr-m130 carries exact HND-2026-0001 spec_hash sha256:d2cd6130912d805c66c2d64a6c26fae344d03f3f6df599aa75b20b4165c31ef9; logs/release-check/result.json (checked_at 2026-12-17T06:38:22.033786+00:00) and reports/evidence/2026-12-17-experimental-qemu-release.md (SHA-256 7ea2439b2473afd9f44443edf290156f939219d49ee419304860504503970147) match source fingerprint e1576fbdeb63022f44f6896bcffdd69338b87d40be2ef70a287e8893874b2712 and seed-source-binding 7ff1ac8b4543bbdfe6cfce1076f0bb5dc6759978."
+    },
+    "G2_test_integrity": {
+      "status": "PASS",
+      "detail": "Delta commit c687b2c strengthens fail-closed verification with zero deleted assertions or relaxations: verify_app_unauthenticated requires an explicit CookieJar (removing module global _LAST_SESSION_JAR) and accepts only HTTP 302 redirecting to https://authentik.lab.test/application/o/..., Technitium /api/settings/get enforces JSON status=='ok' and null-safe default([], true), merge retry handles transient 405/422 up to 12 attempts, and unit tests directly cover both positive acceptance and negative rejection paths."
+    },
+    "G3_behavioral_evidence": {
+      "status": "PASS",
+      "detail": "Refreshed logs/release-check/result.json for c687b2c records ready=true, physical_ready=false, command=status, command_passed=true, raspberry-pi=MISSING_TEST, and PASS across all 12 experimental gates (authentik-login, bootstrap, doctor, fixture-tests, fresh-install, full-resume, gateway, generated, guest, merge-lifecycle, seed-source-binding, source), consistent with reports/evidence/2026-12-17-experimental-qemu-release.md (pipelines 386-394, 8.6s warm SHA-256 toolchain cache, 1816 MiB available RAM, 19,476 DNS queries / 0 dropped)."
+    },
+    "G4_contract_check": {
+      "status": "PASS",
+      "detail": "Delta satisfies HND-2026-0001 and all active decisions (DEC-001..DEC-004); reports/repository-review-2026-07-26.html updates only verification text for c687b2c with its navy/cream/teal/serif CSS theme completely untouched, and Milestone 2 (physical Raspberry Pi) and Milestone 3 (backups/recovery/observability) remain explicitly deferred and unwaived."
+    },
+    "G5_blast_radius": {
+      "status": "PASS",
+      "detail": "All 10 files changed in 869edf8..4ddc7b8 fall strictly within HND-2026-0001.yaml allowed_paths (.trellis/**, ansible/**, reports/**, scripts/**); both commits respect max_files_per_slice=8 (c687b2c: 8 files, 4ddc7b8: 2 files); zero forbidden paths touched; test/images/preserved-recovered-20261019T185126Z.qcow2 remains untouched on disk (40,252,538,880 bytes, mtime Oct 19 14:38); zero goal drift or yak-shaving."
+    }
+  },
+  "decision_coverage": {
+    "DEC-001": "VERIFIED",
+    "DEC-002": "VERIFIED",
+    "DEC-003": "VERIFIED",
+    "DEC-004": "VERIFIED"
+  },
+  "findings": [],
+  "expires_on_commit_change": true
+}
