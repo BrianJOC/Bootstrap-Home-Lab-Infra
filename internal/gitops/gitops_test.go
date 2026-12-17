@@ -664,3 +664,13 @@ func TestHostAnsibleEnvDisablesPythonBytecode(t *testing.T) {
 		t.Fatalf("ANSIBLE_COLLECTIONS_PATH = %q", got)
 	}
 }
+
+func TestServiceRootOmitsEmptyModuleBlock(t *testing.T) {
+	doc, err := ServiceRoot("/srv/iac", "/tmp/kc", "lab.test", "bootstrap", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := doc["module"]; exists {
+		t.Fatalf("empty ServiceRoot must omit top-level 'module' key (Terraform rejects '\"module\": {}'), got %#v", doc["module"])
+	}
+}

@@ -62,12 +62,15 @@ func ServiceRoot(project, kubeconfig, domain, cluster string, services []Service
 			"provider_ca_bundle": caBundle,
 		}
 	}
-	return map[string]any{
+	doc := map[string]any{
 		"terraform": map[string]any{"required_version": ">= 1.9", "required_providers": map[string]any{"helm": map[string]string{"source": "hashicorp/helm", "version": "2.17.0"}, "random": map[string]string{"source": "hashicorp/random", "version": "3.6.3"}}},
 		"provider":  map[string]any{"helm": map[string]any{"kubernetes": map[string]string{"config_path": kubeconfig}}},
 		"variable":  map[string]any{"client_secrets": map[string]any{"type": "map(string)", "sensitive": true}},
-		"module":    modules,
-	}, nil
+	}
+	if len(modules) > 0 {
+		doc["module"] = modules
+	}
+	return doc, nil
 }
 
 func (r *Runner) deployCluster(ctx context.Context, mode, name string, cluster Cluster, clients map[string]string) error {
