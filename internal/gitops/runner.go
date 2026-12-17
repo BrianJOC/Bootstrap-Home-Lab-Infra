@@ -444,20 +444,42 @@ func (r *Runner) initWithRetry(ctx context.Context, root Root, initArgs []string
 	return lastErr
 }
 
+const checkServiceMaxAttempts = 5
+
+var checkServiceRetryDelay = 2 * time.Second
+
 func (r *Runner) checkServices(ctx context.Context) error {
 	client := *r.client()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for _, s := range r.services {
-		request, _ := http.NewRequestWithContext(ctx, "GET", "https://"+s.Hostname+"/", nil)
-		response, err := client.Do(request)
-		if err != nil {
-			return fmt.Errorf("service %s failed trusted HTTPS check", s.Name)
+		var lastErr error
+		for attempt := 0; attempt < checkServiceMaxAttempts; attempt++ {
+			if attempt > 0 && checkServiceRetryDelay > 0 {
+				timer := time.NewTimer(checkServiceRetryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
+			request, _ := http.NewRequestWithContext(ctx, "GET", "https://"+s.Hostname+"/", nil)
+			response, err := client.Do(request)
+			if err != nil {
+				lastErr = fmt.Errorf("service %s failed trusted HTTPS check", s.Name)
+				continue
+			}
+			io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
+			response.Body.Close()
+			location, locationErr := response.Location()
+			if response.StatusCode == 302 && locationErr == nil && location.Scheme == "https" && location.Host == "authentik."+r.platform.Domain && strings.HasPrefix(location.Path, "/application/o/") {
+				lastErr = nil
+				break
+			}
+			lastErr = fmt.Errorf("service %s did not redirect to the platform login (HTTP %d)", s.Name, response.StatusCode)
 		}
-		io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
-		response.Body.Close()
-		location, locationErr := response.Location()
-		if response.StatusCode != 302 || locationErr != nil || location.Scheme != "https" || location.Host != "authentik."+r.platform.Domain || !strings.HasPrefix(location.Path, "/application/o/") {
-			return fmt.Errorf("service %s did not redirect to the platform login (HTTP %d)", s.Name, response.StatusCode)
+		if lastErr != nil {
+			return lastErr
 		}
 		fmt.Fprintf(r.Output, "%s: trusted HTTPS and authentication boundary verified\n", s.Name)
 	}

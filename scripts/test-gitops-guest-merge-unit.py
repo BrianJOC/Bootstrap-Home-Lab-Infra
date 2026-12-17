@@ -368,6 +368,51 @@ class RemovalProbeTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 1)
         self.assertEqual(sleeper.call_count, 0)
 
+    def test_merge_and_apply_retries_405_while_mergeability_updates(self):
+        class FlakyMergeGitLab(FakeGitLab):
+            def __init__(self):
+                super().__init__()
+                self.merge_attempts = 0
+
+            def api(self, method, path, body=None, raw=False):
+                self.calls.append((method, path, body))
+                if method == "PUT" and path == "/merge_requests/12/merge":
+                    self.merge_attempts += 1
+                    if self.merge_attempts < 3:
+                        raise fixture.APIError(method, path, 405)
+                    return {"merge_commit_sha": "merged-sha"}
+                if method == "GET" and path.startswith("/pipelines?ref=main"):
+                    return [{"id": 77, "ref": "main", "sha": "merged-sha", "status": "success"}]
+                if path == "/pipelines/77":
+                    return {"id": 77, "status": "success"}
+                if path == "/pipelines/77/jobs":
+                    return [{"id": 1, "name": "reconcile", "status": "success"}]
+                raise AssertionError((method, path))
+
+        gitlab = FlakyMergeGitLab()
+        with mock.patch.object(fixture.time, "sleep") as sleeper:
+            pid, sha = fixture.merge_and_apply(gitlab, 12, "head-sha")
+        self.assertEqual((pid, sha), (77, "merged-sha"))
+        self.assertEqual(gitlab.merge_attempts, 3)
+        self.assertEqual(sleeper.call_count, 2)
+
+    def test_seed_source_get_retries_transient_urlerror(self):
+        seed_spec = importlib.util.spec_from_file_location("gitops_seed_source", SCRIPT.with_name("test-gitops-seed-source.py"))
+        seed = importlib.util.module_from_spec(seed_spec)
+        seed_spec.loader.exec_module(seed)
+        response = mock.MagicMock()
+        response.read.return_value = b'{"id": 1}'
+        response.__enter__.return_value = response
+        response.__exit__.return_value = False
+        transient = urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
+        gitlab = seed.GitLab("synthetic-token")
+        with mock.patch.object(seed.urllib.request, "urlopen", side_effect=[transient, response]) as opener, \
+                mock.patch.object(seed.time, "sleep") as sleeper:
+            result = gitlab.get("/projects/infrastructure%2Fiac")
+        self.assertEqual(result, {"id": 1})
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeper.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

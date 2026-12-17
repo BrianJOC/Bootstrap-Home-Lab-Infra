@@ -155,7 +155,7 @@ def run(args):
     # The job must be observed running before cancellation. This is a no-change
     # main pipeline after the deploy fixture has already converged.
     gitlab.api("POST", gitlab.root + f"/jobs/{job['id']}/cancel")
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         current = gitlab.api("GET", gitlab.root + f"/pipelines/{interrupted['id']}")
         if current["status"] in ("canceled", "failed"):

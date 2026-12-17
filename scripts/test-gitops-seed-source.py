@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -29,8 +30,20 @@ class GitLab:
 
     def get(self, path):
         request = urllib.request.Request(BASE + path, headers={"PRIVATE-TOKEN": self.token})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.load(response)
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                if error.code in (502, 503, 504) and attempt + 1 < 4:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError):
+                if attempt + 1 < 4:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
 
     @property
     def root(self):

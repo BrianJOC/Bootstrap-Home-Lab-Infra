@@ -674,3 +674,41 @@ func TestServiceRootOmitsEmptyModuleBlock(t *testing.T) {
 		t.Fatalf("empty ServiceRoot must omit top-level 'module' key (Terraform rejects '\"module\": {}'), got %#v", doc["module"])
 	}
 }
+
+type flakyRedirectTransport struct {
+	calls int
+}
+
+func (f *flakyRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.calls++
+	loc := "https://gitlab.lab.test/users/sign_in"
+	if f.calls >= 3 {
+		loc = "https://authentik.lab.test/application/o/authorize/?client_id=whoami"
+	}
+	return &http.Response{
+		StatusCode: 302,
+		Header:     http.Header{"Location": []string{loc}},
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
+}
+
+func TestCheckServicesRetriesThroughNginxReloadWindow(t *testing.T) {
+	oldDelay := checkServiceRetryDelay
+	checkServiceRetryDelay = 0
+	t.Cleanup(func() { checkServiceRetryDelay = oldDelay })
+
+	tr := &flakyRedirectTransport{}
+	r := &Runner{
+		HTTP:     &http.Client{Transport: tr},
+		Output:   &bytes.Buffer{},
+		platform: Platform{Domain: "lab.test"},
+		services: []Service{{Name: "whoami", Hostname: "whoami.lab.test"}},
+	}
+	if err := r.checkServices(context.Background()); err != nil {
+		t.Fatalf("checkServices failed despite transient reload redirect: %v", err)
+	}
+	if tr.calls != 3 {
+		t.Fatalf("checkServices attempts = %d, want 3", tr.calls)
+	}
+}
