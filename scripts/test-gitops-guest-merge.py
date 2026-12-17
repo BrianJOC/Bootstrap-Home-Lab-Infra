@@ -21,7 +21,10 @@ import uuid
 BASE = "https://gitlab.lab.test/api/v4"
 PROJECT_PATH = "infrastructure%2Fiac"
 CHECKPOINT = Path("logs/gitops-guest-merge-checkpoint.json")
-MUTATION_SUMMARY = re.compile(r"(?m)^(?:bootstrap-[\w-]+|k3s-[\w-]+|services-[\w-]+|maas-machines): (?:create|update|delete|replace)(?:/\w+)?(?:\s|$)")
+TRACE_PREFIX = r"(?:\d{4}-\d{2}-\d{2}T\S+ [0-9A-Za-z]{2}[OE]\+? )?"
+MUTATION_SUMMARY = re.compile(
+    rf"(?m)^{TRACE_PREFIX}(?:bootstrap-[\w-]+|k3s-[\w-]+|services-[\w-]+|maas-machines): (?:create|update|delete|replace)(?:/\w+)?(?:\s|$)"
+)
 
 
 class APIError(RuntimeError):
@@ -451,7 +454,7 @@ def verify_authentik_removal(gitlab, pipeline_id):
     trace = gitlab.api("GET", gitlab.root + f"/jobs/{reconcile['id']}/trace", raw=True)
     # The runner prints only resource address/action summaries, never state or
     # provider output. This proves the reviewed Authentik application teardown.
-    if not re.search(r'(?m)^bootstrap-authentik: delete .*authentik_(?:application|provider_oauth2).*whoami', trace):
+    if not re.search(rf'(?m)^{TRACE_PREFIX}bootstrap-authentik: delete .*authentik_(?:application|provider_oauth2).*whoami', trace):
         raise RuntimeError("removal pipeline did not report Authentik whoami teardown")
 
 
@@ -508,9 +511,9 @@ def run(args):
     if not state.get("deploy_verified"):
         verify_deploy(); mark(state, checkpoint, "deploy_verified")
     verify_installed_authentik(state, checkpoint, deploy_sha, args.source_fingerprint, args.authentik_evidence)
-    verify_full_resume(state, checkpoint, args.source_fingerprint)
     if not state.get("no_change_verified"):
         no_change(gitlab); mark(state, checkpoint, "no_change_verified")
+    verify_full_resume(state, checkpoint, args.source_fingerprint)
     removal = ensure_removal_mr(gitlab, state, checkpoint)
     removal_sha = gitlab.mr(removal)["sha"]
     bind_checkpoint(state, checkpoint, "removal_head_sha", removal_sha,

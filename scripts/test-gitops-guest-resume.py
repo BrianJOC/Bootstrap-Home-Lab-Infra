@@ -188,7 +188,7 @@ def run(args):
               "cancel_observed": True, "states_compared": len(state_before)}
     save(record)
     if record["status"] != "PASS":
-        raise RuntimeError("state or private fixture values changed during protected-main recovery")
+        raise SystemExit("protected-main recovery drill failed; details are intentionally omitted")
     print("protected-main interruption and recovery verified", flush=True)
 
 

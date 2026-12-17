@@ -413,6 +413,29 @@ class RemovalProbeTests(unittest.TestCase):
         self.assertEqual(opener.call_count, 2)
         self.assertEqual(sleeper.call_count, 1)
 
+    def test_mutation_summary_matches_gitlab_19_timestamped_trace_lines(self):
+        trace = (
+            "2026-12-17T03:03:39.038354Z 01O bootstrap-dns: delete module.dns.technitium_record.dns_record[\"whoami-A\"]\n"
+            "2026-12-17T03:04:17.430000Z 01O services-bootstrap: delete module.whoami.helm_release.gateway\n"
+        )
+        self.assertIsNotNone(fixture.MUTATION_SUMMARY.search(trace))
+
+    def test_verify_authentik_removal_matches_gitlab_19_timestamped_trace_lines(self):
+        gitlab = FakeGitLab(responses={
+            ("GET", "/pipelines/396/jobs"): [{"id": 26, "name": "reconcile", "status": "success"}],
+            ("GET", "/jobs/26/trace"): (
+                "2026-12-17T03:03:43.393393Z 01O bootstrap-authentik: delete "
+                "module.authentik.authentik_application.service[\"whoami\"]\n"
+            ),
+        })
+        fixture.verify_authentik_removal(gitlab, 396)
+
+    def test_no_change_runs_before_full_resume_in_lifecycle_order(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        no_change_pos = source.index('if not state.get("no_change_verified"):')
+        resume_pos = source.index("verify_full_resume(state, checkpoint, args.source_fingerprint)")
+        self.assertLess(no_change_pos, resume_pos)
+
 
 if __name__ == "__main__":
     unittest.main()
