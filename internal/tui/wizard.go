@@ -1,441 +1,621 @@
-// internal/tui/wizard.go
 package tui
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
 
+// SetupOptions describes the exact invocation being reviewed.
+type SetupOptions struct {
+	ConfigPath, EnvPath, TargetStage string
+	StageNames                       []string
+	FindZone                         func(context.Context, string, string) (string, error)
+}
+
+type setupSection string
+
+const (
+	connection setupSection = "fields"
+	network    setupSection = "network"
+	access     setupSection = "access"
+	review     setupSection = "preamble"
+	advanced   setupSection = "advanced"
+)
+
+var setupOrder = []setupSection{connection, network, access, review, advanced}
+
+const (
+	tokenKey    = "CF_DNS_API_TOKEN"
+	recoveryKey = "CONTROLLER_RECOVERY_PASSWORD"
+	adminKey    = "BOOTSTRAP_ADMIN_PASSWORD"
+)
+
 type fieldDef struct {
-	key         string
-	label       string
-	description string
-	example     string
-	isSecret    bool
-	validate    func(string) error
+	section          setupSection
+	key, label, hint string
 }
 
-// wizardModel collects configuration interactively, one field at a time.
+func (f fieldDef) secret() bool {
+	return f.key == tokenKey || f.key == recoveryKey || f.key == adminKey
+}
+
+var setupFields = []fieldDef{
+	{connection, "target_host", "Server", "Hostname or IPv4 address, optionally with :port"},
+	{connection, "ssh_user", "SSH user", "Use an account with passwordless sudo."},
+	{connection, "ssh_key_path", "SSH key", "Path to your private key, e.g. ~/.ssh/id_ed25519"},
+	{connection, "bootstrap_server_ip", "Server IP", "Confirm or correct the address used by Ansible."},
+	{network, "lab_vlan_subnet", "Lab subnet", "Enter an IPv4 network, e.g. 10.0.0.0/24."},
+	{network, "lab_gateway", "Gateway", "Defaults to the first address in your subnet."},
+	{network, "internal_domain", "Domain", "Private domain for DNS and TLS, e.g. home.example.com"},
+	{network, "admin_email", "Admin email", "For certificate notifications and admin access."},
+	{network, "cloudflare_zone_id", "Zone ID", "Cloudflare dashboard → Overview. You can return after Access."},
+	{access, "vault_init_output_path", "Recovery file", "Absolute path outside this checkout for Vault init JSON."},
+	{access, tokenKey, "DNS token", "Cloudflare API token with Zone DNS Edit permission."},
+	{access, recoveryKey, "Recovery password", "Protects the controller SSH key. Keep this password separately."},
+	{access, adminKey, "Admin password", "Set the bootstrap administrator password."},
+	{advanced, "ssh_host_fingerprint", "SSH fingerprint", "Optional SHA256: digest. Leave blank for first-use verification."},
+	{advanced, "lab_vlan_id", "VLAN ID", "Use 0 for the default or choose 1–4094."},
+	{advanced, "vault_shares", "Vault shares", "Number of unseal key shares (at least 3)."},
+	{advanced, "vault_threshold", "Vault threshold", "Number of shares required to unseal Vault."},
+}
+
 type wizardModel struct {
-	state   string // "preamble" | "fields"
-	cursor  int
-	fields  []fieldDef
-	values  map[string]string
-	secrets map[string]string
-	input   textinput.Model
-	errMsg  string
-	width   int
-	height  int
-
-	confirmMode  bool
-	confirmFirst string
-
-	skipBootstrapIP bool
-
-	resultCh chan config.WizardResult
-	preload  *config.RunConfig
+	options                             SetupOptions
+	preload                             *config.RunConfig
+	resultCh                            chan config.WizardResult
+	fields                              []fieldDef
+	values, secrets, original           map[string]string
+	state                               setupSection
+	cursor, width, height, scroll       int
+	input                               textinput.Model
+	editing, submitted, gatewayOverride bool
+	confirmFirst, errMsg                string
+	lookupHost                          func(context.Context, string) ([]string, error)
+	cancelDNS                           context.CancelFunc
+	dnsVersion                          int
+	zoneEditor                          bool
+	zoneName, zoneID                    string
+	cancelZone                          context.CancelFunc
+	zoneVersion                         int
 }
 
-// bootstrapIPFieldIdx is the index of the bootstrap_server_ip field in the fields slice.
-// It is placed after admin_email so that the first 7 user-facing fields (0-6) can be
-// collected without triggering skip logic, and field 7 is auto-accepted when the IP
-// was derived from a bare target_host.
-const bootstrapIPFieldIdx = 7
-
-func newWizardModel(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardResult) *wizardModel {
-	ti := textinput.New()
-	ti.CharLimit = 512
-	ti.Focus()
-
-	homeDir, _ := os.UserHomeDir()
-	detectedKey := detectSSHKey(filepath.Join(homeDir, ".ssh"))
-
-	fields := []fieldDef{
-		{key: "target_host", label: "Target host",
-			description: "IP address or hostname of the server to bootstrap.",
-			example:     "192.168.1.100", validate: validateNonEmpty},
-		{key: "ssh_user", label: "SSH user",
-			description: "Username for SSH access (must have passwordless sudo).",
-			example:     "ubuntu", validate: validateNonEmpty},
-		{key: "ssh_key_path", label: "SSH private key path",
-			description: "Path to the private key used to reach your server.",
-			example:     detectedKey, validate: validateNonEmpty},
-		{key: "internal_domain", label: "Internal domain",
-			description: "Private domain for internal services (DNS, TLS).",
-			example:     "home.lab", validate: validateNonEmpty},
-		{key: "cloudflare_zone_id", label: "Cloudflare Zone ID",
-			description: "Found at cloudflare.com → your domain → Overview → Zone ID.",
-			example:     "a1b2c3d4...", validate: validateNonEmpty},
-		{key: "lab_vlan_subnet", label: "Lab VLAN subnet",
-			description: "CIDR subnet for your lab network. Advanced options (VLAN ID, Vault shares) can be edited by re-running with --wizard after setup.",
-			example:     "10.0.0.0/24", validate: validateCIDR},
-		{key: "admin_email", label: "Admin email",
-			description: "Used for TLS certificate notifications and admin account creation.",
-			example:     "admin@example.com", validate: validateNonEmpty},
-		{key: "bootstrap_server_ip", label: "Bootstrap server IP",
-			description: "IP address of this machine (used in Ansible inventory).",
-			example:     "192.168.1.100", validate: validateIP},
-		{key: "ssh_host_fingerprint", label: "Expected SSH host fingerprint",
-			description: "Optional SHA-256 fingerprint for out-of-band identity verification. Leave empty for interactive first-use confirmation.",
-			example:     "SHA256:base64-fingerprint", validate: validateOptionalSSHFingerprint},
-		{key: "lab_gateway", label: "Lab gateway",
-			description: "Gateway IP inside the lab subnet. The first usable address is pre-filled.",
-			example:     "10.0.0.1", validate: validateIP},
-		{key: "vault_init_output_path", label: "Vault recovery output path",
-			description: "Absolute controller path outside this repository for Vault init JSON.",
-			example:     "~/.local/share/bootstrap-home-infra/recovery/vault-init.json", validate: validateAbsolutePath},
-		{key: "CF_DNS_API_TOKEN", label: "Cloudflare API token",
-			description: "DNS-01 challenge token (needs Zone:DNS:Edit permission).",
-			isSecret:    true, validate: validateNonEmpty},
-		{key: "CONTROLLER_RECOVERY_PASSWORD", label: "Controller recovery password",
-			description: "Separate password-manager secret used to encrypt the portable SSH-key envelope.",
-			isSecret:    true, validate: validateNonEmpty},
-		{key: "BOOTSTRAP_ADMIN_PASSWORD", label: "Admin password",
-			description: "Password for the bootstrapped admin account.",
-			isSecret:    true, validate: validateNonEmpty},
+func newWizardModel(_ InitialMode, rc *config.RunConfig, ch chan config.WizardResult) *wizardModel {
+	base := config.RunConfig{Config: config.DefaultConfig(), Secrets: &config.Secrets{}}
+	if rc != nil {
+		if rc.Config != nil && *rc.Config != (config.Config{}) {
+			base.Config = rc.Config
+		}
+		if rc.Secrets != nil {
+			base.Secrets = rc.Secrets
+		}
 	}
-
 	m := &wizardModel{
-		state:    "fields",
-		fields:   fields,
-		values:   make(map[string]string),
-		secrets:  make(map[string]string),
-		input:    ti,
-		resultCh: resultCh,
-		preload:  rc,
+		preload: &base, resultCh: ch, fields: setupFields, lookupHost: net.DefaultResolver.LookupHost,
+		values: map[string]string{
+			"target_host": base.TargetHost, "ssh_user": base.SSHUser, "ssh_key_path": base.SSHKeyPath,
+			"bootstrap_server_ip": base.BootstrapServerIP, "lab_vlan_subnet": base.LabVLANSubnet,
+			"lab_gateway": base.LabGateway, "internal_domain": base.InternalDomain, "admin_email": base.AdminEmail,
+			"cloudflare_zone_id": base.CloudflareZoneID, "vault_init_output_path": base.VaultInitOutputPath,
+			"ssh_host_fingerprint": base.SSHHostFingerprint, "lab_vlan_id": strconv.Itoa(base.LabVLANID),
+			"vault_shares": strconv.Itoa(base.VaultShares), "vault_threshold": strconv.Itoa(base.VaultThreshold),
+		},
+		secrets: map[string]string{tokenKey: base.CloudflareAPIToken, recoveryKey: base.ControllerRecoveryPassword, adminKey: base.AdminPassword},
 	}
-
-	if mode == InitialModePreamble {
-		m.state = "preamble"
+	m.configure(SetupOptions{})
+	m.setSize(80, 24)
+	m.original = maps.Clone(m.values)
+	if base.SSHUser == "" {
+		m.values["ssh_user"] = "ubuntu"
 	}
-
-	if rc != nil && rc.Config != nil {
-		prefillWizard(m, rc)
+	if base.SSHKeyPath == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			if key := detectSSHKey(filepath.Join(home, ".ssh")); key != "" {
+				m.values["ssh_key_path"] = key
+			}
+		}
 	}
-	if detectedKey != "" && m.values["ssh_key_path"] == "" {
-		m.values["ssh_key_path"] = detectedKey
-	}
-	if m.values["vault_init_output_path"] == "" {
+	if base.VaultInitOutputPath == "" {
 		m.values["vault_init_output_path"] = config.DefaultConfig().VaultInitOutputPath
 	}
-
-	m.applyFieldToInput()
+	for _, k := range []string{"vault_init_output_path", "ssh_key_path"} {
+		m.values[k] = config.ExpandWizardPath(m.values[k])
+	}
+	gateway, _ := config.DefaultLabGateway(base.LabVLANSubnet)
+	m.gatewayOverride = base.LabGateway != "" && base.LabGateway != gateway
+	if !m.gatewayOverride {
+		m.values["lab_gateway"] = gateway
+	}
+	if ip := m.numericIP(); ip != "" && base.BootstrapServerIP == "" {
+		m.values["bootstrap_server_ip"] = ip
+	}
+	m.guide()
 	return m
 }
 
-func prefillWizard(m *wizardModel, rc *config.RunConfig) {
-	set := func(k, v string) {
-		if v != "" {
-			m.values[k] = v
-		}
+func (m *wizardModel) configure(opts SetupOptions) {
+	if opts.ConfigPath == "" {
+		opts.ConfigPath = "config.yaml"
 	}
-	set("target_host", rc.TargetHost)
-	set("ssh_user", rc.SSHUser)
-	set("ssh_key_path", rc.SSHKeyPath)
-	set("ssh_host_fingerprint", rc.SSHHostFingerprint)
-	set("internal_domain", rc.InternalDomain)
-	set("cloudflare_zone_id", rc.CloudflareZoneID)
-	set("bootstrap_server_ip", rc.BootstrapServerIP)
-	set("lab_vlan_subnet", rc.LabVLANSubnet)
-	set("lab_gateway", rc.LabGateway)
-	set("admin_email", rc.AdminEmail)
-	set("vault_init_output_path", rc.VaultInitOutputPath)
-	if rc.Secrets != nil {
-		if rc.Secrets.CloudflareAPIToken != "" {
-			m.secrets["CF_DNS_API_TOKEN"] = rc.Secrets.CloudflareAPIToken
-		}
-		if rc.Secrets.AdminPassword != "" {
-			m.secrets["BOOTSTRAP_ADMIN_PASSWORD"] = rc.Secrets.AdminPassword
-		}
-		if rc.Secrets.ControllerRecoveryPassword != "" {
-			m.secrets["CONTROLLER_RECOVERY_PASSWORD"] = rc.Secrets.ControllerRecoveryPassword
-		}
+	if opts.EnvPath == "" {
+		opts.EnvPath = ".env"
 	}
+	m.options = opts
 }
 
-func (m *wizardModel) applyFieldToInput() {
-	if m.cursor >= len(m.fields) {
-		return
+func (m *wizardModel) numericIP() string {
+	host, _ := config.WizardHost(m.values["target_host"])
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
-	f := m.fields[m.cursor]
-	m.input.Reset()
-	m.errMsg = ""
-	m.input.EchoMode = textinput.EchoNormal
-	if f.isSecret {
-		m.input.EchoMode = textinput.EchoPassword
-		if v := m.secrets[f.key]; v != "" {
-			m.input.SetValue(v)
-		}
-	} else {
-		if v := m.values[f.key]; v != "" {
-			m.input.SetValue(v)
-		}
-	}
+	return ""
 }
 
-func (m *wizardModel) totalFields() int {
-	if m.skipBootstrapIP {
-		return len(m.fields) - 1
+func (m *wizardModel) visible(i int) bool {
+	if m.fields[i].key != "bootstrap_server_ip" {
+		return true
 	}
-	return len(m.fields)
+	return m.showServerIP()
 }
 
-func (m *wizardModel) visibleCursor() int {
-	if m.skipBootstrapIP && m.cursor > bootstrapIPFieldIdx {
-		return m.cursor // bootstrapIPFieldIdx was skipped; display matches cursor
-	}
-	return m.cursor + 1
+func (m *wizardModel) showServerIP() bool {
+	ip := m.numericIP()
+	return m.values["target_host"] != "" && (ip == "" || ip != m.values["bootstrap_server_ip"])
 }
 
-func (m *wizardModel) init() tea.Cmd { return textinput.Blink }
-
-func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		if m.state == "preamble" {
-			return m.handlePreamble(msg)
-		}
-		return m.handleFields(msg)
+func (m *wizardModel) validate(f fieldDef, v string) error {
+	if f.key == "ssh_host_fingerprint" {
+		return validateOptionalSSHFingerprint(v)
 	}
-	var cmd tea.Cmd
-	m.input, cmd = m.input.Update(msg)
-	return m, cmd
-}
-
-func (m *wizardModel) handlePreamble(msg tea.KeyMsg) (screen, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyEnter:
-		return m.sendNoop()
-	case tea.KeyCtrlC:
-		return m, tea.Quit
-	}
-	switch msg.String() {
-	case "y", "Y":
-		return m.sendNoop()
-	case "n", "N":
-		m.state = "fields"
-		m.cursor = 0
-		m.applyFieldToInput()
-	}
-	return m, nil
-}
-
-func (m *wizardModel) sendNoop() (screen, tea.Cmd) {
-	ch := m.resultCh
-	return m, func() tea.Msg {
-		ch <- config.WizardResult{Noop: true}
+	if f.key == recoveryKey && (!m.preload.ControllerRecoveryEnabled || !m.preload.ControllerRecoveryIncludeSSHKey) && v == "" {
 		return nil
 	}
+	if strings.TrimSpace(v) == "" {
+		return fmt.Errorf("this field is required")
+	}
+	switch f.key {
+	case "target_host":
+		_, err := config.WizardHost(v)
+		return err
+	case "ssh_key_path":
+		if !usableSSHKey(v) {
+			return fmt.Errorf("choose a readable SSH key file")
+		}
+	case "bootstrap_server_ip":
+		if net.ParseIP(v) == nil {
+			return fmt.Errorf("enter a valid IP address")
+		}
+	case "lab_vlan_subnet":
+		if _, err := config.DefaultLabGateway(v); err != nil {
+			return fmt.Errorf("enter an IPv4 subnet in CIDR notation")
+		}
+	case "lab_gateway":
+		_, subnet, err := net.ParseCIDR(m.values["lab_vlan_subnet"])
+		if err != nil || !subnet.Contains(net.ParseIP(v)) {
+			return fmt.Errorf("choose a gateway inside the lab subnet")
+		}
+	case "internal_domain":
+		if !config.ValidWizardDomain(v) {
+			return fmt.Errorf("enter a valid lowercase domain")
+		}
+	case "vault_init_output_path":
+		return config.ValidateRecoveryPath(v)
+	case "lab_vlan_id":
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 4094 {
+			return fmt.Errorf("enter a VLAN ID between 0 and 4094")
+		}
+	case "vault_shares":
+		if n, _ := strconv.Atoi(v); n < 3 {
+			return fmt.Errorf("use at least 3 shares")
+		}
+	case "vault_threshold":
+		shares, _ := strconv.Atoi(m.values["vault_shares"])
+		if n, _ := strconv.Atoi(v); n < 1 || n > shares {
+			return fmt.Errorf("use 1 to %d shares", shares)
+		}
+	}
+	return nil
 }
 
-func (m *wizardModel) handleFields(msg tea.KeyMsg) (screen, tea.Cmd) {
-	switch msg.Type {
-	case tea.KeyCtrlC:
-		return m, tea.Quit
-	case tea.KeyEsc:
-		if m.cursor > 0 {
-			m.cursor--
-			if m.skipBootstrapIP && m.cursor == bootstrapIPFieldIdx {
-				m.cursor--
-			}
-			m.applyFieldToInput()
+func (m *wizardModel) problem(i int) error {
+	f := m.fields[i]
+	if f.secret() {
+		return m.validate(f, m.secrets[f.key])
+	}
+	return m.validate(f, m.values[f.key])
+}
+
+func (m *wizardModel) firstMissing(section setupSection) int {
+	for i, f := range m.fields {
+		if f.section == section && m.visible(i) && m.problem(i) != nil {
+			return i
 		}
-		return m, nil
-	case tea.KeyEnter:
-		return m.handleEnter()
+	}
+	return -1
+}
+
+func (m *wizardModel) jump(section setupSection) {
+	m.state = section
+	m.scroll = 0
+	m.errMsg = ""
+	if section == review {
+		return
+	}
+	if i := m.firstMissing(section); i >= 0 {
+		m.cursor = i
+		return
+	}
+	m.move(0)
+}
+
+func (m *wizardModel) guide() {
+	for _, section := range []setupSection{connection, network, access} {
+		if i := m.firstMissing(section); i >= 0 {
+			m.state = section
+			m.cursor = i
+			return
+		}
+	}
+	m.jump(review)
+}
+
+// Navigation never enters Advanced implicitly.
+func (m *wizardModel) move(step int) {
+	m.errMsg = ""
+	if step == 0 {
+		for i, f := range m.fields {
+			if f.section == m.state {
+				m.cursor = i
+				return
+			}
+		}
+	}
+	for i := m.cursor + step; i >= 0 && i < len(m.fields) && m.fields[i].section == m.state; i += step {
+		if m.visible(i) {
+			m.cursor = i
+			return
+		}
+	}
+	if step > 0 {
+		switch m.state {
+		case connection:
+			m.jump(network)
+		case network:
+			m.jump(access)
+		default:
+			m.jump(review)
+		}
+	}
+}
+
+func (m *wizardModel) init() tea.Cmd {
+	if m.values["target_host"] != "" && m.values["bootstrap_server_ip"] == "" {
+		return m.resolve()
+	}
+	return nil
+}
+
+type addressReply struct {
+	version int
+	ip      string
+}
+
+func (m *wizardModel) resolve() tea.Cmd {
+	if m.cancelDNS != nil {
+		m.cancelDNS()
+	}
+	m.dnsVersion++
+	m.values["bootstrap_server_ip"] = m.numericIP()
+	if m.values["bootstrap_server_ip"] != "" {
+		m.cancelDNS = nil
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	m.cancelDNS = cancel
+	version, target, lookup := m.dnsVersion, m.values["target_host"], m.lookupHost
+	return func() tea.Msg {
+		defer cancel()
+		ip, _ := config.ResolveBootstrapIP(ctx, target, lookup)
+		return addressReply{version, ip}
+	}
+}
+
+type zoneReply struct {
+	version int
+	id      string
+	err     error
+}
+
+func (m *wizardModel) clearZone() {
+	if m.cancelZone != nil {
+		m.cancelZone()
+		m.cancelZone = nil
+	}
+	m.zoneVersion++
+	m.zoneName, m.zoneID = "", ""
+}
+
+func (m *wizardModel) findZone(name string) tea.Cmd {
+	if !config.ValidWizardDomain(name) {
+		m.errMsg = "Enter a valid zone name"
+		return nil
+	}
+	m.endEdit()
+	m.zoneName = name
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	m.cancelZone = cancel
+	version, find, token := m.zoneVersion, m.options.FindZone, m.secrets[tokenKey]
+	return func() tea.Msg {
+		defer cancel()
+		id, err := find(ctx, name, token)
+		return zoneReply{version, id, err}
+	}
+}
+
+func (m *wizardModel) beginEdit(zone bool) tea.Cmd {
+	m.editing, m.zoneEditor = true, zone
+	m.errMsg = ""
+	m.input = textinput.New()
+	m.input.Prompt = ""
+	m.input.Width = max(1, m.width-7)
+	f := m.fields[m.cursor]
+	switch {
+	case zone:
+		m.input.SetValue(m.values["internal_domain"])
+	case f.secret():
+		m.input.EchoMode = textinput.EchoPassword
+	default:
+		m.input.SetValue(m.values[f.key])
+	}
+	return m.input.Focus()
+}
+
+func (m *wizardModel) endEdit() {
+	m.input = textinput.Model{}
+	m.confirmFirst, m.errMsg = "", ""
+	m.editing, m.zoneEditor = false, false
+}
+
+func (m *wizardModel) commit() tea.Cmd {
+	f := m.fields[m.cursor]
+	v := m.input.Value()
+	if m.zoneEditor {
+		return m.findZone(strings.TrimSpace(v))
+	}
+	if !f.secret() {
+		v = strings.TrimSpace(v)
+	}
+	if f.key == "ssh_key_path" || f.key == "vault_init_output_path" {
+		v = config.ExpandWizardPath(v)
+	}
+	if m.confirmFirst != "" && m.confirmFirst != v {
+		m.input.Reset()
+		m.confirmFirst = ""
+		m.errMsg = "Passwords do not match. Try again."
+		return nil
+	}
+	if err := m.validate(f, v); err != nil {
+		m.errMsg = err.Error()
+		return nil
 	}
 	var cmd tea.Cmd
-	m.input, cmd = m.input.Update(msg)
-	return m, cmd
-}
-
-func (m *wizardModel) handleEnter() (screen, tea.Cmd) {
-	f := m.fields[m.cursor]
-
-	// Auto-accept bootstrap_server_ip when it was derived from a bare IP.
-	// Ignore the user's input and use the already-stored derived value.
-	if m.skipBootstrapIP && m.cursor == bootstrapIPFieldIdx {
-		return m.advance()
-	}
-
-	val := strings.TrimSpace(m.input.Value())
-
-	// Password confirm sub-step.
-	if m.confirmMode {
-		if val != m.confirmFirst {
-			m.errMsg = "Passwords do not match — please try again."
-			m.input.Reset()
-			m.confirmFirst = ""
-			m.confirmMode = false
-			return m, nil
-		}
-		m.secrets[f.key] = m.confirmFirst
-		m.confirmFirst = ""
-		m.confirmMode = false
-		return m.advance()
-	}
-
-	if f.validate != nil {
-		if err := f.validate(val); err != nil {
-			m.errMsg = err.Error()
-			return m, nil
-		}
-	}
-
-	if f.isSecret {
-		if f.key == "BOOTSTRAP_ADMIN_PASSWORD" {
-			m.confirmFirst = val
-			m.confirmMode = true
+	if f.secret() {
+		if f.key == tokenKey || m.confirmFirst != "" {
+			m.secrets[f.key] = v
+		} else {
+			m.confirmFirst = v
 			m.input.Reset()
 			m.errMsg = ""
-			return m, nil
+			return nil
 		}
-		m.secrets[f.key] = val
 	} else {
-		m.values[f.key] = val
-		if m.cursor == 0 {
-			ip, skip := config.DeriveBootstrapServerIP(val)
-			m.skipBootstrapIP = skip
-			if ip != "" {
-				m.values["bootstrap_server_ip"] = ip
+		old := m.values[f.key]
+		m.values[f.key] = v
+		switch f.key {
+		case "target_host":
+			if old != v {
+				cmd = m.resolve()
 			}
-		}
-		if f.key == "lab_vlan_subnet" && m.values["lab_gateway"] == "" {
-			if gateway := firstUsableIPv4(val); gateway != "" {
-				m.values["lab_gateway"] = gateway
+		case "bootstrap_server_ip":
+			if m.cancelDNS != nil {
+				m.cancelDNS()
+				m.cancelDNS = nil
+				m.dnsVersion++
 			}
+		case "lab_vlan_subnet":
+			if !m.gatewayOverride {
+				m.values["lab_gateway"], _ = config.DefaultLabGateway(v)
+			}
+		case "lab_gateway":
+			m.gatewayOverride = true
 		}
 	}
-	return m.advance()
+	m.endEdit()
+	if m.state == access && f.key == tokenKey && m.values["cloudflare_zone_id"] == "" {
+		m.jump(network)
+	} else if m.state != advanced {
+		m.guide()
+	}
+	return cmd
 }
 
-func (m *wizardModel) advance() (screen, tea.Cmd) {
-	m.cursor++
+func (m *wizardModel) result() (config.WizardResult, error) {
+	r := config.WizardResult{Values: maps.Clone(m.values), Secrets: maps.Clone(m.secrets), BaseConfig: m.preload.Config, BaseSecrets: m.preload.Secrets}
+	rc, err := config.FromWizardResult(r)
+	if err == nil {
+		r.Noop = *rc.Config == *m.preload.Config && *rc.Secrets == *m.preload.Secrets
+	}
+	return r, err
+}
 
-	if m.cursor >= len(m.fields) {
-		var baseConfig *config.Config
-		var baseSecrets *config.Secrets
-		if m.preload != nil {
-			baseConfig = m.preload.Config
-			baseSecrets = m.preload.Secrets
-		}
-		result := config.WizardResult{
-			Values:      make(map[string]string),
-			Secrets:     make(map[string]string),
-			BaseConfig:  baseConfig,
-			BaseSecrets: baseSecrets,
-		}
-		for k, v := range m.values {
-			result.Values[k] = v
-		}
-		for k, v := range m.secrets {
-			result.Secrets[k] = v
-		}
-		ch := m.resultCh
-		return m, func() tea.Msg {
-			ch <- result
+func (m *wizardModel) submit(check bool) tea.Cmd {
+	for i, f := range m.fields {
+		if err := m.problem(i); err != nil {
+			if f.section == advanced {
+				m.errMsg = "A  Advanced · " + f.label + " · " + err.Error()
+			} else {
+				m.jump(f.section)
+				m.errMsg = err.Error()
+			}
 			return nil
 		}
 	}
-	m.applyFieldToInput()
+	result, err := m.result()
+	if err != nil {
+		m.errMsg = err.Error()
+		return nil
+	}
+	result.CheckOnly = check
+	m.submitted = true
+	ch := m.resultCh
+	return func() tea.Msg { ch <- result; return nil }
+}
+
+func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
+	if m.submitted {
+		return m, nil
+	}
+	switch key := msg.(type) {
+	case addressReply:
+		if key.version == m.dnsVersion && m.cancelDNS != nil {
+			m.cancelDNS = nil
+			m.values["bootstrap_server_ip"] = key.ip
+		}
+	case zoneReply:
+		if key.version == m.zoneVersion && m.cancelZone != nil {
+			m.cancelZone = nil
+			if key.err != nil || key.id == "" {
+				m.errMsg = "No verified match. Enter the Zone ID manually."
+			} else {
+				m.zoneID = key.id
+			}
+		}
+	case tea.KeyMsg:
+		if key.Type == tea.KeyCtrlC {
+			m.clearZone()
+			if m.cancelDNS != nil {
+				m.cancelDNS()
+			}
+			m.endEdit()
+			return m, tea.Quit
+		}
+		if !m.room() {
+			return m, nil
+		}
+		if m.editing {
+			switch key.Type {
+			case tea.KeyEsc:
+				m.endEdit()
+				return m, nil
+			case tea.KeyEnter:
+				return m, m.commit()
+			}
+			m.errMsg = ""
+			break
+		}
+		if key.Paste {
+			return m, nil
+		}
+		k := strings.ToLower(key.String())
+		if m.zoneID != "" && k == "y" && m.zoneFits() {
+			m.values["cloudflare_zone_id"] = m.zoneID
+			m.clearZone()
+			m.guide()
+			return m, nil
+		}
+		if m.cancelZone != nil || m.zoneID != "" {
+			m.clearZone()
+			if k == "esc" {
+				return m, nil
+			}
+		}
+		switch k {
+		case "q":
+			if m.cancelDNS != nil {
+				m.cancelDNS()
+			}
+			return m, tea.Quit
+		case "1", "e":
+			m.jump(connection)
+		case "2":
+			m.jump(network)
+		case "3":
+			m.jump(access)
+		case "4", "r":
+			m.jump(review)
+		case "a":
+			if m.state == advanced {
+				m.jump(review)
+			} else {
+				m.jump(advanced)
+			}
+		case "f":
+			if m.state == network && m.options.FindZone != nil && m.secrets[tokenKey] != "" {
+				return m, m.beginEdit(true)
+			}
+		default:
+			if m.state == review {
+				switch k {
+				case "s":
+					return m, m.submit(false)
+				case "c":
+					if m.options.TargetStage == "" {
+						return m, m.submit(true)
+					}
+				case "up", "shift+tab":
+					m.scroll = max(0, m.scroll-1)
+				case "down", "tab":
+					if m.scroll < m.reviewLimit() {
+						m.scroll++
+					}
+				case "home":
+					m.scroll = 0
+				}
+			} else {
+				switch k {
+				case "enter":
+					return m, m.beginEdit(false)
+				case "tab", "down":
+					m.move(1)
+				case "shift+tab", "up", "esc":
+					m.move(-1)
+				case "home":
+					m.move(0)
+				}
+			}
+		}
+	}
+	if m.editing {
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(msg)
+		return m, cmd
+	}
 	return m, nil
 }
 
-func (m *wizardModel) view() string {
-	if m.state == "preamble" {
-		return m.viewPreamble()
-	}
-	return m.viewFields()
-}
-
-func (m *wizardModel) viewPreamble() string {
-	header := styleHeader.Width(m.width).Render("bootstrap-home-infra")
-	var sb strings.Builder
-	sb.WriteString("\n  Found config.yaml\n\n")
-	if m.preload != nil && m.preload.Config != nil {
-		c := m.preload.Config
-		sb.WriteString(fmt.Sprintf("  target_host:     %s\n", c.TargetHost))
-		sb.WriteString(fmt.Sprintf("  ssh_user:        %s\n", c.SSHUser))
-		sb.WriteString(fmt.Sprintf("  internal_domain: %s\n", c.InternalDomain))
-		sb.WriteString(fmt.Sprintf("  admin_email:     %s\n", c.AdminEmail))
-		sb.WriteString("  ...\n")
-	}
-	sb.WriteString("\n  Use this config and proceed?  [Y/n]\n")
-	return header + sb.String()
-}
-
-func (m *wizardModel) viewFields() string {
-	if m.cursor >= len(m.fields) {
-		return styleHeader.Width(m.width).Render("bootstrap-home-infra") + "\n\n  Setup complete."
-	}
-	header := styleHeader.Width(m.width).Render("bootstrap-home-infra")
-	f := m.fields[m.cursor]
-	counter := fmt.Sprintf("[%d of %d]", m.visibleCursor(), m.totalFields())
-	labelLine := lipgloss.JoinHorizontal(lipgloss.Top,
-		stylePromptLabel.Render("  "+f.label),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("  "+counter),
-	)
-	desc := lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("  " + f.description)
-
-	lines := []string{header, "", labelLine, desc}
-	if !f.isSecret && f.example != "" && !strings.Contains(f.example, "...") {
-		lines = append(lines, lipgloss.NewStyle().Foreground(lipgloss.Color("240")).
-			Render(fmt.Sprintf("  Example: %s", f.example)))
-	}
-	lines = append(lines, "")
-	if m.confirmMode {
-		lines = append(lines, "  Confirm password:")
-	}
-	lines = append(lines, "  "+m.input.View())
-	if m.errMsg != "" {
-		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(lipgloss.Color("9")).Bold(true).Render(m.errMsg))
-	}
-	lines = append(lines, "", lipgloss.NewStyle().Foreground(lipgloss.Color("240")).
-		Render("  ↵ accept · esc go back"))
-	return strings.Join(lines, "\n")
-}
-
 func (m *wizardModel) setSize(w, h int) {
-	m.width = w
-	m.height = h
-}
-
-// ── Validators ───────────────────────────────────────────────────────────────
-
-func validateNonEmpty(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return fmt.Errorf("this field is required")
+	m.width, m.height = w, h
+	if m.editing {
+		// Recalculate both viewport edges, even with a mid-line cursor.
+		pos := m.input.Position()
+		m.input.Width = 0
+		m.input.SetCursor(pos)
+		m.input.Width = max(1, w-7)
+		m.input.CursorEnd()
+		m.input.SetCursor(pos)
 	}
-	return nil
-}
-
-func validateIP(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return fmt.Errorf("this field is required")
-	}
-	if net.ParseIP(strings.TrimSpace(s)) == nil {
-		return fmt.Errorf("%q is not a valid IP address", strings.TrimSpace(s))
-	}
-	return nil
-}
-
-func validateCIDR(s string) error {
-	if strings.TrimSpace(s) == "" {
-		return fmt.Errorf("this field is required")
-	}
-	if _, _, err := net.ParseCIDR(strings.TrimSpace(s)); err != nil {
-		return fmt.Errorf("%q is not a valid CIDR (e.g. 10.0.0.0/24)", strings.TrimSpace(s))
-	}
-	return nil
 }
 
 func validateOptionalSSHFingerprint(s string) error {
@@ -452,31 +632,4 @@ func validateOptionalSSHFingerprint(s string) error {
 		return fmt.Errorf("fingerprint must contain a valid SHA-256 digest")
 	}
 	return nil
-}
-
-func validateAbsolutePath(s string) error {
-	value := strings.TrimSpace(s)
-	if !filepath.IsAbs(value) {
-		return fmt.Errorf("path must be absolute")
-	}
-	return nil
-}
-
-func firstUsableIPv4(cidr string) string {
-	ip, network, err := net.ParseCIDR(strings.TrimSpace(cidr))
-	if err != nil {
-		return ""
-	}
-	base := ip.Mask(network.Mask).To4()
-	if base == nil {
-		return ""
-	}
-	gateway := append(net.IP(nil), base...)
-	for i := len(gateway) - 1; i >= 0; i-- {
-		gateway[i]++
-		if gateway[i] != 0 {
-			break
-		}
-	}
-	return gateway.String()
 }

@@ -1,8 +1,11 @@
 package config_test
 
 import (
-	"github.com/homelab/bootstrap-home-infra/internal/config"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
 
 func baseWizardResult() config.WizardResult {
@@ -91,4 +94,47 @@ func TestFromWizardResult_MissingField(t *testing.T) {
 			t.Error("expected error for whitespace-only target_host")
 		}
 	})
+}
+
+func TestWizardPreservesPartialConfig(t *testing.T) {
+	r := baseWizardResult()
+	r.BaseConfig = config.DefaultConfig()
+	r.BaseConfig.K3sEnabled = false
+	r.BaseConfig.GitLabAPIURL = "http://test.invalid"
+	rc, err := config.FromWizardResult(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc.K3sEnabled || rc.GitLabAPIURL != r.BaseConfig.GitLabAPIURL {
+		t.Fatal("lost unrelated settings when adding target")
+	}
+}
+
+func TestWizardRecoveryPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := config.ValidateRecoveryPath(filepath.Join(dir, ".local", "recovery.json")); err != nil {
+		t.Fatal(err)
+	}
+	repo := filepath.Join(dir, "checkout")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(repo, "sub")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(dir, "link")
+	if err := os.Symlink(repo, alias); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(nested)
+	for _, file := range []string{filepath.Join(alias, "new", "vault.json"), filepath.Join(repo, "vault.json"), "relative", dir} {
+		if err := config.ValidateRecoveryPath(file); err == nil {
+			t.Errorf("unsafe path accepted %s", file)
+		}
+	}
+	if err := config.ValidateRecoveryPath(filepath.Join(dir, "checkout-neighbor", "new.json")); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -17,18 +18,43 @@ type WizardResult struct {
 	BaseConfig  *Config
 	BaseSecrets *Secrets
 	Noop        bool
+	CheckOnly   bool
 }
 
-// DeriveBootstrapServerIP implements the bootstrap_server_ip decision tree.
-// Returns (ip, skip):
-//   - skip=true:  IP derived silently from a bare IP; field 6 should be skipped
-//   - skip=false: IP may be pre-filled (DNS) or empty (unresolvable); field 6 shown
-func DeriveBootstrapServerIP(targetHost string) (ip string, skip bool) {
-	host := strings.Split(targetHost, ":")[0]
-	if parsed := net.ParseIP(host); parsed != nil {
-		return parsed.String(), true
+// WizardHost accepts a hostname or IPv4 address and an optional SSH port.
+func WizardHost(target string) (string, error) {
+	host := target
+	if strings.Contains(target, ":") {
+		var port string
+		var err error
+		host, port, err = net.SplitHostPort(target)
+		n, parseErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || parseErr != nil || n == 0 {
+			return "", fmt.Errorf("use host or host:port (1–65535)")
+		}
 	}
-	addrs, err := net.LookupHost(host)
+	if host == "" || strings.ContainsAny(host, "\t\r\n :/@") {
+		return "", fmt.Errorf("enter a hostname or IPv4 address")
+	}
+	return host, nil
+}
+
+// DeriveBootstrapServerIP is the synchronous entry point for noninteractive callers.
+func DeriveBootstrapServerIP(target string) (string, bool) {
+	return ResolveBootstrapIP(context.Background(), target, net.DefaultResolver.LookupHost)
+}
+
+// ResolveBootstrapIP returns a fixed address for numeric targets and an
+// editable suggestion for hostnames. An empty suggestion needs manual input.
+func ResolveBootstrapIP(ctx context.Context, target string, lookup func(context.Context, string) ([]string, error)) (string, bool) {
+	host, err := WizardHost(target)
+	if err != nil {
+		return "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String(), true
+	}
+	addrs, err := lookup(ctx, host)
 	if err != nil || len(addrs) == 0 {
 		return "", false
 	}
@@ -89,7 +115,7 @@ func FromWizardResult(r WizardResult) (*RunConfig, error) {
 	}
 	labGateway := strings.TrimSpace(r.Values["lab_gateway"])
 	if labGateway == "" {
-		labGateway, err = defaultLabGateway(labVLANSubnet)
+		labGateway, err = DefaultLabGateway(labVLANSubnet)
 		if err != nil {
 			return nil, err
 		}
@@ -109,7 +135,7 @@ func FromWizardResult(r WizardResult) (*RunConfig, error) {
 	}
 
 	cfg := DefaultConfig()
-	if r.BaseConfig != nil && strings.TrimSpace(r.BaseConfig.TargetHost) != "" {
+	if r.BaseConfig != nil {
 		base := *r.BaseConfig
 		cfg = &base
 	}
@@ -126,12 +152,14 @@ func FromWizardResult(r WizardResult) (*RunConfig, error) {
 	if value := strings.TrimSpace(r.Values["vault_init_output_path"]); value != "" {
 		cfg.VaultInitOutputPath = value
 	}
-	if v := r.Values["lab_vlan_id"]; v != "" {
-		id, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
-			return nil, fmt.Errorf("lab_vlan_id %q is not a valid integer: %w", v, err)
+	for key, dest := range map[string]*int{"lab_vlan_id": &cfg.LabVLANID, "vault_shares": &cfg.VaultShares, "vault_threshold": &cfg.VaultThreshold} {
+		if v := r.Values[key]; v != "" {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return nil, fmt.Errorf("%s %q is not a valid integer: %w", key, v, err)
+			}
+			*dest = n
 		}
-		cfg.LabVLANID = id
 	}
 
 	sec := &Secrets{}
@@ -158,7 +186,7 @@ func FromWizardResult(r WizardResult) (*RunConfig, error) {
 	return rc, nil
 }
 
-func defaultLabGateway(subnet string) (string, error) {
+func DefaultLabGateway(subnet string) (string, error) {
 	ip, network, err := net.ParseCIDR(subnet)
 	if err != nil {
 		return "", fmt.Errorf("cannot derive lab_gateway from %q: %w", subnet, err)
@@ -183,4 +211,62 @@ func defaultVaultInitOutputPath() string {
 		return filepath.Join(os.TempDir(), "bootstrap-home-infra", "recovery", "vault-init.json")
 	}
 	return filepath.Join(homeDir, ".local", "share", "bootstrap-home-infra", "recovery", "vault-init.json")
+}
+
+// ValidWizardDomain applies the same rule as Validate during editing.
+func ValidWizardDomain(domain string) bool { return internalDomainRE.MatchString(domain) }
+
+func ExpandWizardPath(value string) string {
+	if strings.HasPrefix(value, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, value[2:])
+		}
+	}
+	return value
+}
+
+// ValidateRecoveryPath checks the nearest existing ancestor so a symlink
+// cannot redirect a new recovery file back into the checkout.
+func ValidateRecoveryPath(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("use an absolute file path")
+	}
+	if path != filepath.Clean(path) {
+		return fmt.Errorf("enter a clean absolute file path")
+	}
+	existing := path
+	for {
+		info, err := os.Lstat(existing)
+		if err == nil {
+			if existing == path && !info.Mode().IsRegular() {
+				return fmt.Errorf("choose a regular file for recovery")
+			}
+			break
+		}
+		if !os.IsNotExist(err) || existing == filepath.Dir(existing) {
+			return fmt.Errorf("cannot access recovery path")
+		}
+		existing = filepath.Dir(existing)
+	}
+	actual, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return fmt.Errorf("cannot resolve recovery path")
+	}
+	if existing == path {
+		actual = filepath.Dir(actual)
+	}
+	for {
+		_, err := os.Lstat(filepath.Join(actual, ".git"))
+		if err == nil {
+			return fmt.Errorf("choose a path outside the checkout")
+		}
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("cannot check recovery path")
+		}
+		if actual == filepath.Dir(actual) {
+			break
+		}
+		actual = filepath.Dir(actual)
+	}
+	return nil
 }
