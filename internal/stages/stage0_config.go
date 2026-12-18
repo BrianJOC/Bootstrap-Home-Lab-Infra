@@ -152,9 +152,6 @@ func (s *ConfigStage) ensureHostTrust(cfg *config.Config, rc *runcontext.RunCont
 		return fmt.Errorf("observed SSH fingerprint %s does not match configured ssh_host_fingerprint %s", info.Fingerprint, cfg.SSHHostFingerprint)
 	}
 
-	details := fmt.Sprintf("target=%s address=%s algorithm=%s fingerprint=%s",
-		info.Target, info.Address, info.Algorithm, info.Fingerprint)
-
 	switch state {
 	case ssh.TrustMatch:
 		sink.Log("info", s.Name(), "SSH host identity matches the pinned key", map[string]string{"fingerprint": info.Fingerprint})
@@ -166,7 +163,11 @@ func (s *ConfigStage) ensureHostTrust(cfg *config.Config, rc *runcontext.RunCont
 				return fmt.Errorf("SSH host is unknown; headless first use requires ssh_host_fingerprint or --accept-new-host-key")
 			}
 		} else {
-			accepted, confirmErr := sink.Confirm("Unknown SSH host. Confirm this fingerprint and pin it? " + details)
+			accepted, confirmErr := sink.Confirm(fmt.Sprintf(
+				"SSH host identity  ·  First connection\n\n"+
+					"Target       %q\nAddress      %s\nAlgorithm    %s\nFingerprint  %s\n\n"+
+					"Compare the fingerprint with a trusted source before accepting.\n\n"+
+					"Trust and remember?", info.Target, info.Address, info.Algorithm, info.Fingerprint))
 			if confirmErr != nil {
 				return fmt.Errorf("confirming SSH host identity: %w", confirmErr)
 			}

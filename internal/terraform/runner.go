@@ -113,7 +113,9 @@ func (r *Runner) ApplyModule(component, moduleDir string, variables, sensitive m
 	for _, key := range keys {
 		args = append(args, "-var", key+"="+variables[key])
 	}
-	if err := r.run(moduleDir, environment, args...); err != nil {
+	// Either output stream can contain raw attributes, even on failure.
+	// Keep both the saved plan and its apply output out of every sink.
+	if err := r.runProtected(component, moduleDir, environment, args...); err != nil {
 		return "", err
 	}
 	if err := os.Chmod(planPath, 0600); err != nil {
@@ -125,7 +127,12 @@ func (r *Runner) ApplyModule(component, moduleDir string, variables, sensitive m
 			return "", fmt.Errorf("saved Terraform plan %s requires --approve-terraform in headless mode", planPath)
 		}
 	} else {
-		approved, confirmErr := r.sink.Confirm("Apply the saved Terraform plan at " + planPath + "?")
+		approved, confirmErr := r.sink.Confirm(fmt.Sprintf(
+			"Terraform  ·  Saved plan\n\nComponent   %s\nProtected plan (0600)\nplan=%s\n\n"+
+				"Change summary unavailable. To inspect, set plan as above in a private\n"+
+				"terminal, then run from the project root. Output may contain secrets.\n\n"+
+				"TF_DATA_DIR=%s \\\n  terraform -chdir=%s show \"$plan\"\n\nApply this saved plan?",
+			component, shellQuote(planPath), shellQuote(dataDir), shellQuote(moduleDir)))
 		if confirmErr != nil {
 			return "", confirmErr
 		}
@@ -133,7 +140,7 @@ func (r *Runner) ApplyModule(component, moduleDir string, variables, sensitive m
 			return "", fmt.Errorf("Terraform plan was not approved")
 		}
 	}
-	applyErr := r.run(moduleDir, environment, applySavedPlanArgs(statePath, planPath)...)
+	applyErr := r.runProtected(component, moduleDir, environment, applySavedPlanArgs(statePath, planPath)...)
 	protectErr := protectLocalState(statePath)
 	if applyErr != nil {
 		return "", applyErr
@@ -142,6 +149,21 @@ func (r *Runner) ApplyModule(component, moduleDir string, variables, sensitive m
 		return "", protectErr
 	}
 	return statePath, nil
+}
+
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+}
+
+func (r *Runner) runProtected(component, moduleDir string, environment []string, args ...string) error {
+	if r.sink != nil {
+		r.sink.Log("info", "terraform", "terraform "+args[0]+" for "+component+" (sensitive output withheld)", nil)
+	}
+	private := &Runner{rc: r.rc}
+	if err := private.run(moduleDir, environment, args...); err != nil {
+		return fmt.Errorf("%s: %w (sensitive output withheld)", component, err)
+	}
+	return nil
 }
 
 func protectLocalState(statePath string) error {
@@ -546,6 +568,10 @@ const terraformLogLineLimit = 256 * 1024
 // line. Stopping at a Scanner token limit leaves Terraform blocked writing to
 // its pipe, so retain a useful prefix for the log and discard the remainder.
 func streamTerraformOutput(reader io.Reader, sink stage.Sink, level string) error {
+	if sink == nil {
+		_, err := io.Copy(io.Discard, reader)
+		return err
+	}
 	buffered := bufio.NewReaderSize(reader, 32*1024)
 	line := make([]byte, 0, terraformLogLineLimit)
 	truncated := false

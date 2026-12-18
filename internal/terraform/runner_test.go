@@ -11,6 +11,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/homelab/bootstrap-home-infra/internal/runcontext"
 )
 
 type runnerSink struct {
@@ -58,6 +61,25 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 	}
 
 	switch os.Getenv("TERRAFORM_HELPER_SCENARIO") {
+	case "saved-plan", "failed-plan":
+		for i, arg := range os.Args {
+			if path, ok := strings.CutPrefix(arg, "-out="); ok {
+				if err := os.WriteFile(path, []byte("sensitive-canary"), 0644); err != nil {
+					os.Exit(2)
+				}
+				fmt.Fprintln(os.Stdout, "sensitive-canary")
+				fmt.Fprintln(os.Stderr, "sensitive-canary")
+				if os.Getenv("TERRAFORM_HELPER_SCENARIO") == "failed-plan" {
+					os.Exit(17)
+				}
+			}
+			if arg == "apply" && i < len(os.Args)-1 {
+				fmt.Fprintln(os.Stdout, "sensitive-canary")
+				if err := os.WriteFile(os.Getenv("TERRAFORM_HELPER_LOG"), []byte(os.Args[len(os.Args)-1]), 0600); err != nil {
+					os.Exit(2)
+				}
+			}
+		}
 	case "long-line":
 		fmt.Fprintln(os.Stdout, strings.Repeat("a", 512*1024))
 		fmt.Fprintln(os.Stdout, "after-long-line")
@@ -620,4 +642,76 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 			t.Fatalf("expected plan to run exactly once, got %q (err=%v)", string(raw), err)
 		}
 	})
+}
+
+type savedPlanSink struct {
+	runnerSink
+	approve  bool
+	decision string
+}
+
+func (s *savedPlanSink) Confirm(msg string) (bool, error) { s.decision = msg; return s.approve, nil }
+
+func TestSavedPlanDecision(t *testing.T) {
+	for _, approve := range []bool{false, true} {
+		installTerraformHelper(t, "saved-plan")
+		t.Setenv("HOME", t.TempDir())
+		runDir := t.TempDir()
+		applied := filepath.Join(runDir, "applied")
+		t.Setenv("TERRAFORM_HELPER_LOG", applied)
+		sink := &savedPlanSink{approve: approve}
+		runner := New(sink, &runcontext.RunContext{RunDir: runDir})
+		_, err := runner.ApplyModule("bootstrap-dns", t.TempDir(), nil, nil)
+		if (err == nil) != approve {
+			t.Fatalf("approve=%t: %v", approve, err)
+		}
+		plan := filepath.Join(runDir, "bootstrap-dns.tfplan")
+		if info, err := os.Stat(plan); err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("unprotected plan")
+		}
+		path, err := os.ReadFile(applied)
+		if approve && (err != nil || string(path) != plan) || !approve && !os.IsNotExist(err) {
+			t.Fatalf("approve=%v, applied %q (%v)", approve, path, err)
+		}
+		if sink.contains("sensitive-canary") || strings.Contains(sink.decision, "sensitive-canary") {
+			t.Error("raw plan data leaked")
+		}
+		for _, part := range []string{"Component", "bootstrap-dns", plan, "terraform", "show", "unavailable"} {
+			if !strings.Contains(sink.decision, part) {
+				t.Errorf("decision missing %q", part)
+			}
+		}
+		if strings.Count(sink.decision, plan) != 1 || strings.Count(ansi.Hardwrap(sink.decision+" [y/N]", 76, true), "\n") >= 18 {
+			t.Fatal("decision should identify the plan once and fit 80x24")
+		}
+	}
+}
+
+func TestHeadlessSavedPlan(t *testing.T) {
+	for _, tc := range []struct {
+		scenario string
+		approve  bool
+		want     string
+	}{
+		{"saved-plan", false, "--approve-terraform"},
+		{"saved-plan", true, ""},
+		{"failed-plan", true, "terraform plan failed: exit status 17"},
+	} {
+		installTerraformHelper(t, tc.scenario)
+		t.Setenv("HOME", t.TempDir())
+		rc := &runcontext.RunContext{RunDir: t.TempDir(), Headless: true, ApproveTerraform: tc.approve}
+		applied := filepath.Join(rc.RunDir, "applied")
+		t.Setenv("TERRAFORM_HELPER_LOG", applied)
+		sink := &savedPlanSink{}
+		_, err := New(sink, rc).ApplyModule("bootstrap-dns", t.TempDir(), nil, nil)
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Fatalf("wanted %q, got %v", tc.want, err)
+		}
+		if sink.decision != "" || sink.contains("sensitive-canary") || strings.Contains(fmt.Sprint(err), "sensitive-canary") {
+			t.Fatal("headless decision or sensitive output")
+		}
+		if _, err := os.Stat(applied); (err == nil) != (tc.want == "") {
+			t.Fatal("wrong headless apply behavior")
+		}
+	}
 }
