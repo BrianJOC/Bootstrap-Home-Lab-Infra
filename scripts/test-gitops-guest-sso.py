@@ -183,7 +183,7 @@ def open_no_redirect(jar, url, data=None, headers=None, method=None):
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
         with opener.open(req, timeout=45) as resp:
-            return resp.status, resp.geturl(), "", resp.read()
+            return resp.status, resp.geturl(), resp.headers.get("Location", ""), resp.read()
     except urllib.error.HTTPError as err:
         loc = err.headers.get("Location", "")
         body = err.read()
@@ -255,7 +255,7 @@ def verify_gitlab_unauthenticated(jar):
         parsed = urllib.parse.urlsplit(urllib.parse.urljoin(f"{GITLAB}/", location))
         return (
             parsed.scheme == "https"
-            and parsed.hostname == "gitlab.lab.test"
+            and parsed.netloc == "gitlab.lab.test"
             and parsed.path == "/users/sign_in"
         )
     except (urllib.error.URLError, TimeoutError, OSError):
@@ -265,7 +265,7 @@ def verify_gitlab_unauthenticated(jar):
 def authentik_flow_step(opener, login_url, username, password):
     parsed = urllib.parse.urlsplit(login_url)
     flow_match = re.fullmatch(r"/if/flow/([A-Za-z0-9_-]+)/?", parsed.path)
-    if parsed.hostname != "authentik.lab.test" or not flow_match:
+    if parsed.scheme != "https" or parsed.netloc != "authentik.lab.test" or not flow_match:
         raise CheckFailure("OIDC redirect did not reach an Authentik authentication flow")
     slug = flow_match.group(1)
     query = urllib.parse.urlencode({"query": parsed.query})
@@ -274,26 +274,29 @@ def authentik_flow_step(opener, login_url, username, password):
     if status != 200:
         raise CheckFailure("Authentik did not start the authentication flow")
     challenge = decode_challenge(body)
+    identified = password_submitted = False
     for _ in range(8):
         component = challenge.get("component")
         if component == "ak-stage-identification":
+            identified = True
             payload = {"component": component, "uid_field": username}
         elif component == "ak-stage-password":
+            password_submitted = identified
             payload = {"component": component, "password": password}
         elif component == "ak-stage-access-denied":
-            return "denied", ""
+            raise CheckFailure("Authentik denied authentication before application policy evaluation")
         elif component == "xak-flow-redirect":
             target = challenge.get("to")
             if not isinstance(target, str) or not target:
                 raise CheckFailure("Authentik completed flow without redirect target")
-            return "redirect", urllib.parse.urljoin(f"{AUTHENTIK}/", target)
+            return urllib.parse.urljoin(f"{AUTHENTIK}/", target), password_submitted
         else:
             raise CheckFailure(f"Authentik presented unsupported step: {component}")
         status, _, body = open_response(
             opener, endpoint, json.dumps(payload).encode(),
             {"Accept": "application/json", "Content-Type": "application/json"},
         )
-        if status not in (200, 302) or not body:
+        if status != 200 or not body:
             raise CheckFailure("Authentik rejected or aborted the flow step")
         challenge = decode_challenge(body)
     raise CheckFailure("Authentik authentication exceeded stage limit")
@@ -303,8 +306,7 @@ def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=Non
     """Drive redirects + Authentik flow API.
 
     If stop_on_host is set, stop before following a redirect onto that host and
-    return ("stopped", target_url, b""). If Authentik denies access via policy
-    (ak-stage-access-denied or Authentik policy-error page), return ("denied", url, b"").
+    return ("stopped", target_url, b"").
     """
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     current_url = start_url
@@ -313,18 +315,12 @@ def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=Non
         if stop_on_host and parsed.hostname == stop_on_host:
             return "stopped", current_url, b""
         if parsed.hostname == "authentik.lab.test" and re.fullmatch(r"/if/flow/[A-Za-z0-9_-]+/?", parsed.path):
-            outcome, target = authentik_flow_step(opener, current_url, username, password)
-            if outcome == "denied":
-                return "denied", current_url, b""
-            current_url = target
+            current_url, _ = authentik_flow_step(opener, current_url, username, password)
             continue
         code, _, loc, body = open_no_redirect(jar, current_url)
         if code in (301, 302, 303, 307, 308) and loc:
             current_url = urllib.parse.urljoin(current_url, loc)
             continue
-        if code == 200 and parsed.hostname == "authentik.lab.test" and "/application/o/authorize" in parsed.path:
-            # Authentik 2026 returns HTTP 200 policy-denied SPA shell when policy rejects the user.
-            return "denied", current_url, body
         return "landed", current_url, body
     raise CheckFailure("OIDC redirect loop exceeded limit")
 
@@ -411,9 +407,54 @@ def run_gitlab_sso_allowed(username, password, nonce, artifacts):
         raise CheckFailure("GitLab SSO committed file could not be verified")
 
 
+def verify_authentik_policy_denial(jar, auth_url, username, password, client, callback):
+    """Require the installed provider's post-login rejection of this exact authorization request."""
+    authorize = urllib.parse.urlsplit(auth_url)
+    query = urllib.parse.parse_qs(authorize.query, keep_blank_values=True)
+    if (
+        authorize._replace(query="").geturl() != AUTHENTIK + "/application/o/authorize/"
+        or query.get("client_id") != [client]
+        or query.get("redirect_uri") != [callback]
+        or len(query.get("state", [])) != 1 or not query["state"][0]
+        or "code" in query
+    ):
+        raise CheckFailure("Unexpected Authentik authorization request for denied user")
+
+    def redirect(url):
+        status, _, location, _ = open_no_redirect(jar, url)
+        if status != 302 or not location:
+            raise CheckFailure("Expected Authentik login redirect for denied user")
+        target = urllib.parse.urljoin(url, location)
+        parsed = urllib.parse.urlsplit(target)
+        if parsed.fragment or "code" in urllib.parse.parse_qs(parsed.query, keep_blank_values=True):
+            raise CheckFailure("Unexpected authorization response before denied-user login")
+        return target
+
+    login = redirect(auth_url)
+    if login.partition("?")[0] == AUTHENTIK + "/flows/-/default/authentication/":
+        login = redirect(login)
+    if login.partition("?")[0] != AUTHENTIK + "/if/flow/default-authentication-flow/":
+        raise CheckFailure("Unexpected Authentik login flow for denied user")
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    target, password_submitted = authentik_flow_step(opener, login, username, password)
+    resumed = urllib.parse.urlsplit(target)
+    if (
+        not password_submitted
+        or resumed._replace(query="") != authorize._replace(query="")
+        or urllib.parse.parse_qs(resumed.query, keep_blank_values=True) != query
+    ):
+        raise CheckFailure("Denied user did not resume the original authorization request")
+
+    status, _, location, body = open_no_redirect(jar, target)
+    return (
+        status == 200 and not location
+        and re.search(rb"<title>\s*Permission denied - authentik\s*</title>", body) is not None
+    )
+
+
 def run_gitlab_sso_denied(username, password):
     jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
     status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
     html_text = body.decode("utf-8", errors="replace")
     if status != 200 or not has_omniauth_form(html_text):
@@ -429,9 +470,9 @@ def run_gitlab_sso_denied(username, password):
     if code not in (302, 303) or not loc or urllib.parse.urlsplit(loc).hostname != "authentik.lab.test":
         raise CheckFailure("GitLab OmniAuth did not redirect denied user to authentik.lab.test")
 
-    outcome, final_url, _ = complete_authentik_oidc(jar, loc, username, password)
-    final_host = urllib.parse.urlsplit(final_url).hostname
-    denied_blocked = outcome == "denied" or (final_host == "authentik.lab.test")
+    denied_blocked = verify_authentik_policy_denial(
+        jar, loc, username, password, "gitlab", f"{GITLAB}/users/auth/openid_connect/callback"
+    )
     unauth_redirect = verify_gitlab_unauthenticated(jar)
     api_status, _, _ = open_response(opener, f"{GITLAB}/api/v4/user", headers={"Accept": "application/json"})
     return denied_blocked and unauth_redirect and api_status == 401
@@ -446,7 +487,9 @@ def _vault_start_oidc(role=""):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+            if resp.status != 200:
+                raise CheckFailure("Vault returned an unexpected OIDC auth_url status")
             doc = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
         err.read()
@@ -516,10 +559,7 @@ def run_vault_oidc_allowed(username, password, result):
 def run_vault_oidc_denied(username, password):
     jar = http.cookiejar.CookieJar()
     auth_url = _vault_start_oidc(role="")
-    outcome, target_url, _ = complete_authentik_oidc(jar, auth_url, username, password, stop_on_host="vault.lab.test")
-    if outcome == "stopped" and extract_vault_callback_params(target_url) is not None:
-        return False
-    return outcome == "denied" or urllib.parse.urlsplit(target_url).hostname == "authentik.lab.test"
+    return verify_authentik_policy_denial(jar, auth_url, username, password, "vault", VAULT_CALLBACK)
 
 
 def gitlab_sso_passed(evidence):

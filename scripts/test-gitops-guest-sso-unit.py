@@ -94,6 +94,8 @@ class GuestSSOUnitTests(unittest.TestCase):
             ("valid_signin_redirect", 302, "https://gitlab.lab.test/users/sign_in", True),
             ("relative_signin_redirect", 302, "/users/sign_in", True),
             ("wrong_host_redirect", 302, "https://evil.example/users/sign_in", False),
+            ("wrong_port_redirect", 302, "https://gitlab.lab.test:8443/users/sign_in", False),
+            ("userinfo_redirect", 302, "https://other@gitlab.lab.test/users/sign_in", False),
             ("http_200_leaked_session", 200, "", False),
             ("redirect_to_dashboard", 302, "https://gitlab.lab.test/", False),
         )
@@ -114,6 +116,101 @@ class GuestSSOUnitTests(unittest.TestCase):
 
                 with patch.object(sso.urllib.request, "build_opener", return_value=FakeOpener()):
                     self.assertEqual(sso.verify_gitlab_unauthenticated(jar), expected)
+
+    def check_denied(self, client, *, status=200, page=b"<title>\nPermission denied - authentik\n</title>",
+                     target=None, initial_denial=False, interrupted=False, api=401, dashboard=302,
+                     login_query="", final_location=""):
+        callback = sso.VAULT_CALLBACK if client == "vault" else sso.GITLAB + "/users/auth/openid_connect/callback"
+        authorize = sso.AUTHENTIK + "/application/o/authorize/?" + sso.urllib.parse.urlencode({
+            "state": "test-state", "client_id": client, "redirect_uri": callback,
+        })
+        flow = "/if/flow/default-authentication-flow/"
+        challenges = iter([
+            {"component": "ak-stage-identification"},
+            {"component": "ak-stage-password"},
+            {"component": "ak-stage-access-denied"} if interrupted else
+            {"component": "xak-flow-redirect", "to": target or authorize},
+        ])
+        started = False
+
+        def respond(request, *args, **kwargs):
+            nonlocal started
+            url = request.full_url
+
+            def reply(code, body=b"", location=""):
+                if code != 200:
+                    raise urllib.error.HTTPError(url, code, "fixture", {"Location": location}, io.BytesIO(body))
+                response = io.BytesIO(body)
+                response.status = code
+                response.headers = {"Location": location}
+                response.geturl = lambda: url
+                return response
+
+            if url == sso.GITLAB + "/users/sign_in":
+                return reply(200, b'<meta name="csrf-token" content="sample">/users/auth/openid_connect')
+            if url == sso.GITLAB + "/users/auth/openid_connect":
+                return reply(302, location=authorize)
+            if url == sso.VAULT + "/v1/auth/oidc/oidc/auth_url":
+                return reply(200, json.dumps({"data": {"auth_url": authorize}}).encode())
+            if url == authorize and not started and not initial_denial:
+                started = True
+                return reply(302, location="/flows/-/default/authentication/")
+            if url == sso.AUTHENTIK + "/flows/-/default/authentication/":
+                return reply(302, location=flow + login_query)
+            if url.startswith(sso.AUTHENTIK + "/api/v3/flows/executor/"):
+                return reply(200, json.dumps(next(challenges)).encode())
+            if url == sso.GITLAB + "/":
+                return reply(dashboard, location="/users/sign_in")
+            if url == sso.GITLAB + "/api/v4/user":
+                return reply(api)
+            if status is None:
+                raise urllib.error.URLError("fixture outage")
+            return reply(status, page, final_location)
+
+        check = sso.run_gitlab_sso_denied if client == "gitlab" else sso.run_vault_oidc_denied
+        with patch.object(sso.urllib.request.OpenerDirector, "open", side_effect=respond) as requests:
+            try:
+                blocked = check("fixture-denied", "synthetic")
+            except sso.CheckFailure:
+                blocked = False
+            if target:
+                self.assertNotIn(target, [call.args[0].full_url for call in requests.call_args_list])
+            return blocked
+
+    def test_policy_denial_requires_completed_login_and_explicit_authentik_page(self):
+        for client in ("gitlab", "vault"):
+            with self.subTest(client=client):
+                self.assertTrue(self.check_denied(client))
+            for case in (
+                {"initial_denial": True}, {"interrupted": True}, {"status": None},
+                {"status": 302}, {"status": 401}, {"status": 403}, {"status": 500},
+                {"page": b"<title>Welcome</title>"}, {"page": b""},
+                {"page": b"<title>Sign in</title><p>Permission denied</p>"},
+                {"login_query": "?code=unexpected"}, {"login_query": "#code=unexpected"},
+                {"final_location": sso.VAULT_CALLBACK + "?code=unexpected"},
+            ):
+                with self.subTest(client=client, case=case):
+                    self.assertFalse(self.check_denied(client, **case))
+
+    def test_denied_flow_rejects_unexpected_redirects_and_codes_before_following(self):
+        for client in ("gitlab", "vault"):
+            for target in (
+                "https://unexpected.example/",
+                "http://authentik.lab.test/application/o/authorize/",
+                "https://authentik.lab.test:8443/application/o/authorize/",
+                "https://authentik.lab.test/application/o/authorize/unexpected",
+                "https://authentik.lab.test/application/o/authorize/?client_id=other",
+                "https://authentik.lab.test/application/o/authorize/?code=unexpected",
+                sso.VAULT_CALLBACK + "?state=test-state&code=unexpected",
+                sso.GITLAB + "/users/auth/openid_connect/callback?state=test-state&code=unexpected",
+            ):
+                with self.subTest(client=client, target=target):
+                    self.assertFalse(self.check_denied(client, target=target))
+
+    def test_gitlab_denial_also_requires_sign_in_redirect_and_unauthorized_api(self):
+        for dashboard, api in ((200, 401), (302, 200), (302, 403), (302, 500)):
+            with self.subTest(dashboard=dashboard, api=api):
+                self.assertFalse(self.check_denied("gitlab", dashboard=dashboard, api=api))
 
     def test_validate_vault_token_policies_enforces_least_privilege_default_only(self):
         self.assertTrue(sso.vault_policies_least_privilege(["default"]))
