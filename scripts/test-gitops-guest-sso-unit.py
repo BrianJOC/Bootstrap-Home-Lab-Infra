@@ -342,12 +342,33 @@ class GuestSSOCleanupTests(unittest.TestCase):
         self.denied = "sso-gate-denied-abc123"
         self.users = {self.allowed: [{"id": 21, "username": self.allowed}], self.denied: []}
         self.fail_delete = None
+        self.clock = 0
+        self.remove_at = {}
+        self.delay = {}
+        self.lookup_failure = None
 
-        def gitlab_admin(token, method, path):
+        def advance(seconds):
+            self.assertGreater(seconds, 0)
+            self.clock += seconds
+            self.assertLessEqual(self.clock, 120)
+
+        stub("time", monotonic=lambda: self.clock, sleep=advance)
+
+        def gitlab_admin(token, method, path, timeout=10):
             if method == "GET":
-                return self.users[path.removeprefix("/users?username=")]
+                if "/users/21?hard_delete=true" in self.remove_at and path == self.lookup_failure:
+                    raise sso.CheckFailure("lookup unavailable")
+                if path.startswith("/projects/"):
+                    if self.clock >= self.remove_at.get(path, float("inf")):
+                        return sso.GITLAB_NOT_FOUND
+                    return {"id": 31}
+                users = self.users[path.removeprefix("/users?username=")]
+                return [u for u in users if self.clock < self.remove_at.get(
+                    f"/users/{u['id']}?hard_delete=true", float("inf"))]
             if path == self.fail_delete:
                 raise sso.CheckFailure("cleanup rejected")
+            self.assertNotIn(path, self.remove_at)
+            self.remove_at[path] = self.clock + self.delay.get(path, 0)
 
         self.admin = stub("gitlab_admin_api", side_effect=gitlab_admin)
         csrf = b'<meta name="csrf-token" content="csrf">'
@@ -417,6 +438,30 @@ class GuestSSOCleanupTests(unittest.TestCase):
         self.assertTrue(evidence["vault_oidc"]["token_revoked"])
         self.assertNotIn("admin", json.dumps(evidence))
 
+    def test_waits_for_async_user_and_project_deletion_without_resubmitting(self):
+        self.delay = {"/users/21?hard_delete=true": 90, "/projects/31": 40}
+        self.exercise("PASS")
+        self.assertGreaterEqual(self.clock, 90)
+        self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
+
+    def test_residual_project_blocks_success_at_deadline(self):
+        self.delay["/projects/31"] = 121
+        evidence = self.exercise()
+        self.assertFalse(evidence["gitlab_sso"]["project_cleaned"])
+        self.assertEqual(self.clock, 120)
+
+    def test_residual_user_blocks_success_at_deadline(self):
+        self.delay["/users/21?hard_delete=true"] = 121
+        evidence = self.exercise()
+        self.assertFalse(evidence["identities_cleaned"])
+        self.assertEqual(self.clock, 120)
+
+    def test_failed_post_delete_lookup_blocks_success(self):
+        self.lookup_failure = f"/users?username={self.allowed}"
+        evidence = self.exercise()
+        self.assertFalse(evidence["identities_cleaned"])
+        self.assertEqual(self.clock, 0)
+
     def test_revocation_failure_fails_cleanup(self):
         self.revocation_error = True
         evidence = self.exercise()
@@ -452,6 +497,35 @@ class GuestSSOCleanupTests(unittest.TestCase):
         evidence = self.exercise()
         self.assertFalse(evidence["identities_cleaned"])
         self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
+
+
+class GuestGitLabAdminTests(unittest.TestCase):
+    def test_only_project_get_404_proves_absence_and_redirects_are_disabled(self):
+        with patch.object(sso.urllib.request, "build_opener") as build:
+            opener = build.return_value
+            opener.open.side_effect = urllib.error.HTTPError(sso.GITLAB, 404, "", {}, io.BytesIO())
+            value = sso.gitlab_admin_api("synthetic", "GET", "/projects/31")
+            self.assertIs(value, sso.GITLAB_NOT_FOUND)
+            self.assertIsInstance(build.call_args.args[0], sso.NoRedirect)
+            self.assertLessEqual(opener.open.call_args.kwargs["timeout"], 10)
+            for method, path, status in (
+                ("GET", "/users?username=sso-gate-allowed-abc123", 404),
+                ("GET", "/projects/31", 403),
+                ("GET", "/projects/31", 302),
+                ("DELETE", "/projects/31", 404),
+            ):
+                with self.subTest(method=method, path=path, status=status):
+                    opener.open.side_effect = urllib.error.HTTPError(sso.GITLAB, status, "", {}, io.BytesIO())
+                    with self.assertRaises(sso.CheckFailure):
+                        sso.gitlab_admin_api("synthetic", method, path)
+
+    def test_unexpected_success_status_is_not_absence(self):
+        with patch.object(sso.urllib.request, "build_opener") as build:
+            response = build.return_value.open.return_value.__enter__.return_value
+            response.status = 202
+            response.read.return_value = b"[]"
+            with self.assertRaises(sso.CheckFailure):
+                sso.gitlab_admin_api("synthetic", "GET", "/users?username=sso-gate-allowed-abc123")
 
 
 if __name__ == "__main__":

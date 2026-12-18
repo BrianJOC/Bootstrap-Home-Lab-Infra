@@ -30,6 +30,8 @@ VAULT = "https://vault.lab.test"
 VAULT_CALLBACK = f"{VAULT}/ui/vault/auth/oidc/oidc/callback"
 AUTHENTIK_TOKEN_FILE = Path.home() / ".bootstrap/authentik-bootstrap-token"
 GITLAB_TOKEN_FILE = Path.home() / ".bootstrap/gitlab-api-token"
+GITLAB_NOT_FOUND = object()
+GITLAB_CLEANUP_WAIT = 120
 
 
 class CheckFailure(RuntimeError):
@@ -76,18 +78,23 @@ def authentik_api(token, method, path, body=None):
         raise CheckFailure(f"Authentik admin API {method} {path} could not be reached") from None
 
 
-def gitlab_admin_api(token, method, path):
+def gitlab_admin_api(token, method, path, timeout=10):
     req = urllib.request.Request(
         f"{GITLAB}/api/v4{path}",
         headers={"PRIVATE-TOKEN": token, "Accept": "application/json"},
         method=method,
     )
     try:
-        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
+            expected = (200,) if method == "GET" else (202, 204)
+            if resp.status not in expected:
+                raise CheckFailure(f"GitLab admin API {method} returned unexpected HTTP {resp.status}")
             raw = resp.read()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
-        err.read()
+        err.close()
+        if method == "GET" and path.startswith("/projects/") and err.code == 404:
+            return GITLAB_NOT_FOUND
         raise CheckFailure(f"GitLab admin API {method} {path} failed with HTTP {err.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckFailure(f"GitLab admin API {method} {path} could not be reached") from None
@@ -138,6 +145,45 @@ class GitLabArtifacts:
         self.project = None
 
 
+def gitlab_fixture_user_id(admin_token, username, timeout=10):
+    users = gitlab_admin_api(admin_token, "GET", f"/users?username={urllib.parse.quote(username)}", timeout=timeout)
+    if users == []:
+        return None
+    if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+        raise CheckFailure("GitLab fixture lookup returned an ambiguous result")
+    uid = users[0].get("id")
+    if users[0].get("username") != username or type(uid) is not int or uid <= 0:
+        raise CheckFailure("GitLab fixture lookup did not identify the expected user")
+    return uid
+
+
+def wait_for_gitlab_cleanup(admin_token, artifacts):
+    deadline = time.monotonic() + GITLAB_CLEANUP_WAIT
+
+    def timeout():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CheckFailure("GitLab fixture deletion did not finish in time")
+        return min(10, remaining)
+
+    project = artifacts.project
+    usernames = artifacts.usernames
+    while project or usernames:
+        if project:
+            result = gitlab_admin_api(admin_token, "GET", f"/projects/{project}", timeout=timeout())
+            if result is GITLAB_NOT_FOUND:
+                project = None
+            elif not isinstance(result, dict) or type(result.get("id")) is not int:
+                raise CheckFailure("GitLab project lookup returned an invalid response")
+        usernames = [
+            name for name in usernames
+            if gitlab_fixture_user_id(admin_token, name, timeout=timeout()) is not None
+        ]
+        if project or usernames:
+            time.sleep(min(5, timeout()))
+    return time.monotonic() <= deadline
+
+
 def cleanup_gitlab_artifacts(admin_token, artifacts):
     cleaned = True
     if artifacts.project:
@@ -147,18 +193,15 @@ def cleanup_gitlab_artifacts(admin_token, artifacts):
             cleaned = False
     for username in artifacts.usernames:
         try:
-            users = gitlab_admin_api(admin_token, "GET", f"/users?username={urllib.parse.quote(username)}")
-            if users == []:
-                continue
-            if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
-                raise CheckFailure("GitLab fixture lookup returned an ambiguous result")
-            uid = users[0].get("id")
-            if users[0].get("username") != username or type(uid) is not int or uid <= 0:
-                raise CheckFailure("GitLab fixture lookup did not identify the expected user")
-            gitlab_admin_api(admin_token, "DELETE", f"/users/{uid}?hard_delete=true")
+            uid = gitlab_fixture_user_id(admin_token, username)
+            if uid is not None:
+                gitlab_admin_api(admin_token, "DELETE", f"/users/{uid}?hard_delete=true")
         except CLEANUP_ERRORS:
             cleaned = False
-    return cleaned
+    try:
+        return cleaned and wait_for_gitlab_cleanup(admin_token, artifacts)
+    except CLEANUP_ERRORS:
+        return False
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
