@@ -142,11 +142,12 @@ func TestOverviewGatewayAndKey(t *testing.T) {
 func TestOverviewRecoveryResize(t *testing.T) {
 	m := newWizardModel(InitialModeWizard, completePreload(t), nil)
 	m.update(typeKey("3"))
-	cwd, err := os.Getwd()
-	if err != nil {
+	// The generated GitLab project runs these tests without Git metadata.
+	checkout := t.TempDir()
+	if err := os.Mkdir(filepath.Join(checkout, ".git"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	editSetup(m, filepath.Join(cwd, strings.Repeat("a", 180)))
+	editSetup(m, filepath.Join(checkout, strings.Repeat("a", 180)))
 	for _, size := range [][2]int{{120, 32}, {104, 28}, {80, 24}, {52, 15}, {80, 24}} {
 		m.setSize(size[0], size[1])
 		v := m.view()
