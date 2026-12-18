@@ -22,6 +22,15 @@ import (
 
 const minUbuntuVersion = "22.04"
 
+// FingerprintMismatchError reports a mismatch with the configured SSH fingerprint.
+type FingerprintMismatchError struct {
+	Observed, Configured string
+}
+
+func (e *FingerprintMismatchError) Error() string {
+	return fmt.Sprintf("observed SSH fingerprint %s does not match configured ssh_host_fingerprint %s", e.Observed, e.Configured)
+}
+
 // ConfigStage is Stage 0: config collection and SSH validation.
 type ConfigStage struct{}
 
@@ -149,7 +158,7 @@ func (s *ConfigStage) ensureHostTrust(cfg *config.Config, rc *runcontext.RunCont
 		return err
 	}
 	if cfg.SSHHostFingerprint != "" && cfg.SSHHostFingerprint != info.Fingerprint {
-		return fmt.Errorf("observed SSH fingerprint %s does not match configured ssh_host_fingerprint %s", info.Fingerprint, cfg.SSHHostFingerprint)
+		return &FingerprintMismatchError{Observed: info.Fingerprint, Configured: cfg.SSHHostFingerprint}
 	}
 
 	switch state {

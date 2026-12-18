@@ -14,6 +14,7 @@ import (
 	"github.com/homelab/bootstrap-home-infra/internal/runcontext"
 	"github.com/homelab/bootstrap-home-infra/internal/ssh"
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
+	"github.com/homelab/bootstrap-home-infra/internal/stages"
 	"github.com/homelab/bootstrap-home-infra/internal/tui"
 )
 
@@ -134,7 +135,7 @@ func (s *interactiveSink) StageFailed(name, _ string, path string, line int) {
 func (s *interactiveSink) Confirm(message string) (bool, error) {
 	ok, err := s.TUISink.Confirm(message)
 	// Declining optional retention leaves the rest of the lifecycle stage running.
-	s.declined = err == nil && !ok && !strings.HasPrefix(message, "Approve scheduled Restic retention")
+	s.declined = err == nil && !ok && s.running != "lifecycle"
 	return ok, err
 }
 
@@ -145,7 +146,8 @@ func recoveryAdvice(name string, err error) string {
 	case errors.Is(err, ssh.ErrAuthFailed):
 		return "SSH authentication failed. Verify the SSH user and key path."
 	case name == "config-collection":
-		if strings.Contains(err.Error(), "does not match configured ssh_host_fingerprint") {
+		var mismatch *stages.FingerprintMismatchError
+		if errors.As(err, &mismatch) {
 			return "SSH fingerprint mismatch. Verify the host independently before reviewing the expected fingerprint in Advanced."
 		}
 		return "Verify the SSH host identity, user and key before repeating the connection check."

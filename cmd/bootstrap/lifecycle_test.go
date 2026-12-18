@@ -17,6 +17,7 @@ import (
 	"github.com/homelab/bootstrap-home-infra/internal/logging"
 	"github.com/homelab/bootstrap-home-infra/internal/runcontext"
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
+	"github.com/homelab/bootstrap-home-infra/internal/stages"
 	"github.com/homelab/bootstrap-home-infra/internal/tui"
 )
 
@@ -54,6 +55,8 @@ func TestInteractiveLifecycle(t *testing.T) {
 		{"unknown", "typo", "s", "Unknown stage", nil, true},
 		{"fail", "", "s", "failed at vault", []string{check, "dns", "vault"}, true},
 		{"fingerprint", check, "s", "fingerprint mismatch", []string{check}, true},
+		{"fingerprint text", check, "s", "Verify the SSH host identity", []string{check}, true},
+		{"retention", "lifecycle", "s", "failed at lifecycle", []string{check, "lifecycle"}, true},
 		{"decline", "vault", "s", "declined", []string{check}, true},
 		{"interrupt confirm", "", "s", "interrupted", []string{check}, true},
 		{"interrupt prompt", "", "s", "interrupted", []string{check}, true},
@@ -90,9 +93,21 @@ func TestInteractiveLifecycle(t *testing.T) {
 					<-ctx.Done()
 					return nil // A final in-flight operation finished after cancellation.
 				}
-			case "fingerprint":
+			case "fingerprint", "fingerprint text":
 				guard.action = func(context.Context, stage.Sink) error {
-					return errors.New("observed SSH fingerprint does not match configured ssh_host_fingerprint " + lookupToken)
+					mismatch := &stages.FingerprintMismatchError{Observed: "SHA256:observed", Configured: lookupToken}
+					if tc.name == "fingerprint text" {
+						return errors.New(mismatch.Error())
+					}
+					return mismatch
+				}
+			case "retention":
+				last.name = "lifecycle"
+				last.action = func(_ context.Context, sink stage.Sink) error {
+					if ok, err := sink.Confirm("Enable scheduled retention?"); err != nil || ok {
+						t.Errorf("expected refusal, got %t, %v", ok, err)
+					}
+					return errors.New(lookupToken)
 				}
 			case "fail":
 				last.action = func(context.Context, stage.Sink) error { return errors.New(lookupToken) }
@@ -136,7 +151,7 @@ func TestInteractiveLifecycle(t *testing.T) {
 					}
 				case tui.ConfirmMsg, tui.PromptMsg:
 					answer := "\x03"
-					if tc.name == "decline" {
+					if tc.name == "decline" || tc.name == "retention" {
 						answer = "n"
 					}
 					go io.WriteString(keys, answer)
@@ -154,6 +169,9 @@ func TestInteractiveLifecycle(t *testing.T) {
 			}
 			if (err != nil) != tc.fail || !strings.Contains(summary, tc.want) || strings.Count(summary, "run.log") != 1 {
 				t.Fatalf("failed=%t, summary %q", err != nil, summary)
+			}
+			if tc.name == "fingerprint" && !strings.HasSuffix(err.Error(), "observed SSH fingerprint SHA256:observed does not match configured ssh_host_fingerprint "+lookupToken) {
+				t.Error("lost original fingerprint error")
 			}
 			if !slices.Equal(calls, tc.calls) || (!tc.fail && !slices.Equal(plan, tc.calls)) {
 				t.Fatalf("plan %v, checks %v, want %v", plan, calls, tc.calls)
