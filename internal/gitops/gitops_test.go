@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -778,9 +779,13 @@ func TestVaultOIDCUsesPort443AndGitLabTrustsCustomACMECA(t *testing.T) {
 		t.Fatal(err)
 	}
 	tfText := string(tfRaw)
+	// In terraform fmt output, only the resource's closing brace starts in column one.
+	uncommented := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(tfText, "")
+	backend := regexp.MustCompile(`(?ms)^resource "vault_jwt_auth_backend" "oidc" \{.*?^\}`).FindString(uncommented)
+	if !regexp.MustCompile(`(?m)^  default_role[ \t]*=[ \t]*"default"[ \t]*$`).MatchString(backend) {
+		t.Fatal(`vault_jwt_auth_backend.oidc must set default_role = "default"`)
+	}
 	for _, want := range []string{
-		`default_role`,
-		`"default"`,
 		`token_policies = ["default"]`,
 		`"https://vault.${var.internal_domain}/ui/vault/auth/oidc/oidc/callback"`,
 	} {
