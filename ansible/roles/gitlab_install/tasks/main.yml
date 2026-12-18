@@ -55,6 +55,12 @@
       {{ gitlab_package_status.rc == 0 and
          (gitlab_package_status.stdout | trim) == 'installed' }}
 
+- name: Invalidate previous GitLab configuration before package installation
+  ansible.builtin.file:
+    path: /etc/bootstrap-home-infra/gitlab-reconfigured
+    state: absent
+  when: not gitlab_package_configured
+
 - name: Install GitLab CE
   ansible.builtin.include_tasks: install.yml
   when: not gitlab_package_configured

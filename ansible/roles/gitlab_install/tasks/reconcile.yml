@@ -38,9 +38,51 @@
   no_log: true
   register: gitlab_configuration
 
-- name: Reconcile GitLab after install, interruption, or configuration drift
-  ansible.builtin.command: gitlab-ctl reconfigure
+# Day-2 reconciliation runs this file directly. Check the installed inputs
+# so a previous run that stopped after copying them still triggers a retry.
+- name: Fingerprint installed GitLab inputs
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    checksum_algorithm: sha256
+  vars:
+    gitlab_runtime_inputs:
+      - "{{ gitlab_config_dir }}/gitlab.rb"
+      - /etc/bootstrap-home-infra/gitlab-db-password
+      - /etc/bootstrap-home-infra/gitlab-oidc-secret
+  loop: "{{ gitlab_runtime_inputs + (gitlab_trusted_certs.results | map(attribute='dest') | sort) }}"
+  register: gitlab_inputs
   no_log: true
-  register: gitlab_reconfigure_result
-  changed_when: gitlab_configuration is changed or gitlab_trusted_certs is changed
-  failed_when: gitlab_reconfigure_result.rc != 0
+
+- name: Check the last successful GitLab configuration
+  ansible.builtin.stat:
+    path: /etc/bootstrap-home-infra/gitlab-reconfigured
+    checksum_algorithm: sha256
+  register: gitlab_previous
+  no_log: true
+
+- name: Reconcile GitLab after install, interruption, or configuration drift
+  vars:
+    gitlab_fingerprint: >-
+      {{ (gitlab_inputs.results | map(attribute='item') | list +
+          gitlab_inputs.results | map(attribute='stat.checksum') | list) | to_json | hash('sha256') }}
+  when: >-
+    gitlab_configuration is changed or gitlab_trusted_certs is changed or
+    gitlab_previous.stat.checksum | default('') != gitlab_fingerprint | hash('sha256')
+  no_log: true
+  block:
+    - name: Invalidate the previous success before changing Omnibus
+      ansible.builtin.file:
+        path: /etc/bootstrap-home-infra/gitlab-reconfigured
+        state: absent
+
+    - name: Apply GitLab configuration
+      ansible.builtin.command: gitlab-ctl reconfigure
+      changed_when: true
+
+    - name: Record successful GitLab configuration
+      ansible.builtin.copy:
+        content: "{{ gitlab_fingerprint }}"
+        dest: /etc/bootstrap-home-infra/gitlab-reconfigured
+        owner: root
+        group: root
+        mode: "0600"
