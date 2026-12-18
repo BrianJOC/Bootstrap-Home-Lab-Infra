@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -749,7 +750,7 @@ print('RELEASE_EVIDENCE:'+json.dumps({'sso':sso,'fixture':identity},sort_keys=Tr
 '''
 
 
-def verify_sso_evidence(value, source, fixture):
+def verify_sso_evidence(value, source, fixture, attempt_id):
     if not isinstance(value, dict):
         return {
             "gitlab-sso": (False, "GitLab SSO evidence is absent or unreadable"),
@@ -757,9 +758,15 @@ def verify_sso_evidence(value, source, fixture):
         }
     sso = value.get("sso")
     current = (
-        value.get("fixture") == fixture
+        isinstance(fixture, str) and bool(fixture)
+        and value.get("fixture") == fixture
         and isinstance(sso, dict)
         and sso.get("schema") == 1
+        and sso.get("status") == "PASS"
+        and sso.get("fixture") == fixture
+        and isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f]{32}", attempt_id) is not None
+        and sso.get("attempt_id") == attempt_id
+        and isinstance(source, str) and re.fullmatch(r"[0-9a-f]{64}", source) is not None
         and sso.get("source_fingerprint") == source
         and sso.get("identities_cleaned") is True
     )
@@ -980,13 +987,18 @@ def verify(runner):
 
     runner.record("gitlab-sso", "RUNNING", "verifying live GitLab OmniAuth SSO and repo/file flow")
     runner.record("vault-oidc", "RUNNING", "verifying live Vault port-443 OIDC default-role flow")
+    attempt_id = secrets.token_hex(16)
     sso_command = (
         f"cd {dev.GUEST_ROOT} && .venv/bin/python scripts/test-gitops-guest-sso.py"
         " --source-fingerprint " + shlex.quote(runner.state["source"])
+        + " --attempt-id " + shlex.quote(attempt_id)
     )
-    runner.guest("sso-test", sso_command, 300)
+    if not runner.guest("sso-test", sso_command, 300):
+        for name in ("gitlab-sso", "vault-oidc"):
+            runner.record(name, "FAIL", "SSO verification command failed")
+        return False
     sso_value = guest_json(runner, "sso-evidence", SSO_EVIDENCE_READER)
-    sso_results = verify_sso_evidence(sso_value, runner.state["source"], fixture)
+    sso_results = verify_sso_evidence(sso_value, runner.state["source"], fixture, attempt_id)
     for name, (passed, detail) in sso_results.items():
         runner.record(name, "PASS" if passed else "FAIL", detail)
     if not all(passed for passed, _ in sso_results.values()):

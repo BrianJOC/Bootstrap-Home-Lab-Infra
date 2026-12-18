@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -20,6 +21,41 @@ class GuestSSOUnitTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue((ROOT / "scripts/test-gitops-guest-sso.py").exists(), "scripts/test-gitops-guest-sso.py missing")
         self.assertFalse(hasattr(sso, "_LAST_SESSION_JAR"), "must not store mutable global session jar")
+
+    def test_evidence_captures_guest_identity_at_write_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proof.json"
+            with patch.object(Path, "read_text", autospec=True, side_effect=["machine\n", "boot\n"]) as read:
+                sso.write_evidence(path, {"fixture": "stale:identity"})
+            self.assertEqual(json.loads(path.read_text())["fixture"], "machine:boot")
+            self.assertEqual([str(c.args[0]) for c in read.call_args_list],
+                             ["/etc/machine-id", "/proc/sys/kernel/random/boot_id"])
+            for identity in (["", "boot"], ["machine", "\n"]):
+                with patch.object(Path, "read_text", side_effect=identity), self.assertRaises(sso.CheckFailure):
+                    sso.write_evidence(path, {})
+
+    def test_invalid_attempt_rejected_before_reading_credentials(self):
+        with (patch.object(sso, "require_guest"), patch.object(Path, "read_text") as read,
+              self.assertRaisesRegex(sso.CheckFailure, "attempt")):
+            sso.main(["--source-fingerprint", "c" * 64, "--attempt-id", "bad"])
+        read.assert_not_called()
+
+    def test_failed_guest_run_records_attempt_and_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "proof.json"
+            with (patch.object(sso, "require_guest"),
+                  patch.object(Path, "read_text", side_effect=["mock", "mock", "machine", "boot"]),
+                  patch.object(sso, "create_identities", side_effect=sso.CheckFailure("creation failed")),
+                  patch.object(sso, "cleanup_authentik_identities", return_value=True),
+                  patch.object(sso, "cleanup_gitlab_artifacts", return_value=True),
+                  self.assertRaisesRegex(sso.CheckFailure, "creation failed")):
+                sso.main(["--source-fingerprint", "c" * 64, "--attempt-id", "a" * 32,
+                          "--evidence", str(path)])
+            proof = json.loads(path.read_text())
+            self.assertEqual(proof["attempt_id"], "a" * 32)
+            self.assertEqual(proof["fixture"], "machine:boot")
+            self.assertEqual(proof["source_fingerprint"], "c" * 64)
+            self.assertEqual(proof["status"], "FAIL")
 
     def test_extract_csrf_and_omniauth_action(self):
         html = (
