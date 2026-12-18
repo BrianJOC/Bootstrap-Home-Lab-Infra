@@ -296,9 +296,11 @@ def authentik_flow_step(jar, login_url, username, password):
         status, _, location, body = open_no_redirect(
             jar, endpoint, json.dumps(payload).encode(), {**accept, "Content-Type": "application/json"},
         )
-        if status == 302 and location in (endpoint, endpoint.removeprefix(AUTHENTIK)):
-            # Authentik may advance a submitted stage with one GET on the same executor.
-            status, _, _, body = open_no_redirect(jar, endpoint, headers=accept)
+        # The installed password stage redirects twice before returning the next challenge.
+        for _ in range(2):
+            if status != 302 or location not in (endpoint, endpoint.removeprefix(AUTHENTIK)):
+                break
+            status, _, location, body = open_no_redirect(jar, endpoint, headers=accept)
         if status != 200 or not body:
             raise CheckFailure("Authentik rejected or aborted the flow step")
         challenge = decode_challenge(body)
