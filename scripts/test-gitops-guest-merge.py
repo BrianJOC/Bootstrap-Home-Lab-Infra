@@ -21,6 +21,7 @@ import uuid
 BASE = "https://gitlab.lab.test/api/v4"
 PROJECT_PATH = "infrastructure%2Fiac"
 CHECKPOINT = Path("logs/gitops-guest-merge-checkpoint.json")
+UNSUCCESSFUL_PIPELINE = ("failed", "canceled", "skipped", "manual")
 TRACE_PREFIX = r"(?:\d{4}-\d{2}-\d{2}T\S+ [0-9A-Za-z]{2}[OE]\+? )?"
 MUTATION_SUMMARY = re.compile(
     rf"(?m)^{TRACE_PREFIX}(?:bootstrap-[\w-]+|k3s-[\w-]+|services-[\w-]+|maas-machines): (?:create|update|delete|replace)(?:/\w+)?(?:\s|$)"
@@ -126,7 +127,7 @@ def wait_pipeline(gitlab, pipeline_id):
             previous = status
         if status == "success":
             return
-        if status in ("failed", "canceled", "skipped", "manual"):
+        if status in UNSUCCESSFUL_PIPELINE:
             jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline_id}/jobs")
             print(json.dumps([{"id": j["id"], "name": j["name"], "status": j["status"]} for j in jobs]), flush=True)
             raise RuntimeError(f"pipeline {pipeline_id} ended {status}; rerun to start a new pipeline")
@@ -134,15 +135,17 @@ def wait_pipeline(gitlab, pipeline_id):
     raise RuntimeError("disposable pipeline exceeded the one-hour test budget")
 
 
-def successful_mr_plan(gitlab, iid, sha):
+def current_mr_pipeline(gitlab, iid, mr):
     pipelines = gitlab.api("GET", gitlab.root + f"/merge_requests/{iid}/pipelines")
-    for pipeline in pipelines:
-        if pipeline.get("sha") != sha or pipeline.get("status") != "success":
-            continue
-        jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}/jobs")
-        if any(job.get("name") == "plan" and job.get("status") == "success" for job in jobs):
-            return pipeline
-    return None
+    candidates = [mr.get("head_pipeline"), *pipelines]
+    return max((p for p in candidates if p and p.get("sha") == mr["sha"]),
+               key=lambda p: p["id"], default=None)
+
+
+def require_plan_success(gitlab, iid, pipeline_id):
+    jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline_id}/jobs")
+    if not any(job.get("name") == "plan" and job.get("status") == "success" for job in jobs):
+        raise RuntimeError(f"MR !{iid} pipeline {pipeline_id} succeeded without a successful plan job")
 
 
 def require_reconcile_success(gitlab, pipeline_id):
@@ -154,48 +157,74 @@ def require_reconcile_success(gitlab, pipeline_id):
 def ensure_mr_plan(gitlab, iid):
     mr = gitlab.mr(iid)
     sha = mr["sha"]
-    if successful_mr_plan(gitlab, iid, sha):
-        print(f"MR !{iid} has a successful plan for {sha[:12]}", flush=True)
-        return sha
-    pipeline = None
-    for attempt in range(5):
-        try:
-            pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+    # A newly opened MR can report a null head while GitLab schedules its automatic plan.
+    discovery_polls = 3 if "head_pipeline" in mr else 0
+    attempts = 0
+    while True:
+        if mr["sha"] != sha:
+            raise RuntimeError(f"MR !{iid} changed while waiting for its plan")
+        pipeline = current_mr_pipeline(gitlab, iid, mr)
+        if pipeline and pipeline["status"] not in UNSUCCESSFUL_PIPELINE:
             break
-        except APIError as error:
-            if error.status == 405 and attempt + 1 < 5:
-                time.sleep(3)
-                continue
-            raise
-    wait_pipeline(gitlab, pipeline["id"])
-    jobs = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}/jobs")
-    if not any(job.get("name") == "plan" and job.get("status") == "success" for job in jobs):
-        raise RuntimeError(f"MR !{iid} pipeline {pipeline['id']} succeeded without a successful plan job")
-    completed = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}")
-    if completed.get("sha") != sha:
+        if not pipeline and discovery_polls:
+            discovery_polls -= 1
+        else:
+            attempts += 1
+            try:
+                pipeline = gitlab.api("POST", gitlab.root + f"/merge_requests/{iid}/pipelines")
+                break
+            except APIError as error:
+                if error.status != 405 or attempts >= 5:
+                    raise
+        time.sleep(3)
+        mr = gitlab.mr(iid)
+    needs_wait = pipeline.get("status") != "success"
+    if needs_wait:
+        wait_pipeline(gitlab, pipeline["id"])
+    require_plan_success(gitlab, iid, pipeline["id"])
+    if needs_wait:
+        pipeline = gitlab.api("GET", gitlab.root + f"/pipelines/{pipeline['id']}")
+    if pipeline.get("sha") != sha:
         raise RuntimeError(f"MR !{iid} plan pipeline ran for a stale source SHA")
     return sha
 
 
-def merge_and_apply(gitlab, iid, expected_head_sha=None):
+def merge_mr(gitlab, iid, expected_head_sha):
     mr = gitlab.mr(iid)
-    if mr.get("target_branch") != "main":
-        raise RuntimeError(f"MR !{iid} targets {mr.get('target_branch')!r}, expected main")
-    if expected_head_sha and mr.get("sha") != expected_head_sha:
-        raise RuntimeError(f"MR !{iid} changed after its successful plan; rerun the acceptance fixture")
-    if mr["state"] != "merged":
-        for attempt in range(12):
+    sha = expected_head_sha or mr.get("sha")
+    deadline, attempts = None, 0
+    while True:
+        if mr.get("target_branch") != "main":
+            raise RuntimeError(f"MR !{iid} targets {mr.get('target_branch')!r}, expected main")
+        if mr.get("sha") != sha:
+            raise RuntimeError(f"MR !{iid} changed after its successful plan; rerun the acceptance fixture")
+        if mr["state"] == "merged":
+            return mr
+        if deadline is None:
+            deadline = time.monotonic() + 3600
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"MR !{iid} exceeded the one-hour CI budget")
+        head = mr.get("head_pipeline")
+        if not sha or not head or head.get("sha") != sha:
+            raise RuntimeError(f"MR !{iid} has a missing or stale head pipeline")
+        status = head["status"]
+        if status in UNSUCCESSFUL_PIPELINE:
+            raise RuntimeError(f"MR !{iid} head pipeline {head['id']} ended {status}")
+        if status == "success" and mr.get("detailed_merge_status") != "ci_still_running":
+            require_plan_success(gitlab, iid, head["id"])
+            attempts += 1
             try:
-                merged = gitlab.api("PUT", gitlab.root + f"/merge_requests/{iid}/merge", {"sha": mr["sha"]})
-                break
+                return gitlab.api("PUT", gitlab.root + f"/merge_requests/{iid}/merge", {"sha": sha})
             except APIError as error:
-                if error.status in (405, 422) and attempt + 1 < 12:
-                    time.sleep(3)
-                    continue
-                raise
-        sha = merged.get("merge_commit_sha") or merged.get("squash_commit_sha")
-    else:
-        sha = mr.get("merge_commit_sha") or mr.get("squash_commit_sha")
+                if error.status not in (405, 422) or attempts >= 12:
+                    raise
+        time.sleep(3)
+        mr = gitlab.mr(iid)
+
+
+def merge_and_apply(gitlab, iid, expected_head_sha=None):
+    merged = merge_mr(gitlab, iid, expected_head_sha)
+    sha = merged.get("merge_commit_sha") or merged.get("squash_commit_sha")
     if not sha:
         raise RuntimeError(f"MR !{iid} has no merge commit SHA")
     deadline = time.monotonic() + 90
@@ -496,11 +525,12 @@ def run(args):
         save(checkpoint, state)
     gitlab = GitLab(token)
     deploy = ensure_deploy_mr(gitlab, state, checkpoint)
-    deploy_sha = gitlab.mr(deploy)["sha"]
+    deploy_mr = gitlab.mr(deploy)
+    deploy_sha = deploy_mr["sha"]
     bind_checkpoint(state, checkpoint, "deploy_head_sha", deploy_sha,
                     ("deploy_plan", "deploy_plan_sha", "deploy_apply", "deploy_pipeline", "deploy_pipeline_sha",
                      "deploy_verified", "authentik_login_verified", "full_resume_verified", "no_change_verified"))
-    if not state.get("deploy_plan") or state.get("deploy_plan_sha") != deploy_sha:
+    if deploy_mr["state"] == "opened" or not state.get("deploy_plan") or state.get("deploy_plan_sha") != deploy_sha:
         plan_sha = ensure_mr_plan(gitlab, deploy)
         state["deploy_plan_sha"] = plan_sha
         mark(state, checkpoint, "deploy_plan")
@@ -515,11 +545,12 @@ def run(args):
         no_change(gitlab); mark(state, checkpoint, "no_change_verified")
     verify_full_resume(state, checkpoint, args.source_fingerprint)
     removal = ensure_removal_mr(gitlab, state, checkpoint)
-    removal_sha = gitlab.mr(removal)["sha"]
+    removal_mr = gitlab.mr(removal)
+    removal_sha = removal_mr["sha"]
     bind_checkpoint(state, checkpoint, "removal_head_sha", removal_sha,
                     ("removal_plan", "removal_plan_sha", "removal_apply", "removal_pipeline",
                      "removal_pipeline_sha", "removal_verified", "removal_rerun_verified"))
-    if not state.get("removal_plan") or state.get("removal_plan_sha") != removal_sha:
+    if removal_mr["state"] == "opened" or not state.get("removal_plan") or state.get("removal_plan_sha") != removal_sha:
         plan_sha = ensure_mr_plan(gitlab, removal)
         state["removal_plan_sha"] = plan_sha
         mark(state, checkpoint, "removal_plan")
