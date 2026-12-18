@@ -204,7 +204,7 @@ func runTUI(rc *config.RunConfig, rctx *runcontext.RunContext, all []stage.Stage
 		program.Send(tui.StartStagesMsg{Stages: planned})
 		runner := stage.NewRunner(work, sink, logPath)
 		runErr = runner.Run(ctx, active.Config, active.Secrets, rctx)
-		program.Quit()
+		program.Send(tui.RunFinishedMsg{})
 	}()
 
 	final, tuiErr := program.Run()

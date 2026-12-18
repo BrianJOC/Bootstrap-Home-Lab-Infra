@@ -57,6 +57,7 @@ func TestInteractiveLifecycle(t *testing.T) {
 		{"decline", "vault", "s", "declined", []string{check}, true},
 		{"interrupt confirm", "", "s", "interrupted", []string{check}, true},
 		{"interrupt prompt", "", "s", "interrupted", []string{check}, true},
+		{"terminal quit", check, "s", "interrupted", []string{check}, true},
 		{"partial", "", "1\r\x15192.0.2.55\rs", "configuration saved. Environment file unchanged", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,6 +84,12 @@ func TestInteractiveLifecycle(t *testing.T) {
 			guard := lifecycleStage{name: check, calls: &calls}
 			last := lifecycleStage{name: "vault", calls: &calls}
 			switch tc.name {
+			case "terminal quit":
+				guard.action = func(ctx context.Context, sink stage.Sink) error {
+					sink.Log("info", check, "close terminal", nil)
+					<-ctx.Done()
+					return nil // A final in-flight operation finished after cancellation.
+				}
 			case "fingerprint":
 				guard.action = func(context.Context, stage.Sink) error {
 					return errors.New("observed SSH fingerprint does not match configured ssh_host_fingerprint " + lookupToken)
@@ -119,6 +126,10 @@ func TestInteractiveLifecycle(t *testing.T) {
 			var plan []string
 			filter := func(_ tea.Model, msg tea.Msg) tea.Msg {
 				switch m := msg.(type) {
+				case tui.LogMsg:
+					if m.Text == "close terminal" {
+						return tea.Quit()
+					}
 				case tui.StartStagesMsg:
 					for _, s := range m.Stages {
 						plan = append(plan, s.Name)

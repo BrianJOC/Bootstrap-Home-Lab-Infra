@@ -28,6 +28,9 @@ type StartStagesMsg struct {
 	Stages []StageStatus
 }
 
+// RunFinishedMsg distinguishes a runner-requested exit from an external quit.
+type RunFinishedMsg struct{}
+
 // FatalMsg is sent when wizard post-processing fails.
 // AppModel renders the error and quits.
 type FatalMsg struct {
@@ -36,11 +39,12 @@ type FatalMsg struct {
 
 // AppModel is the root tea.Model. Holds an active screen and delegates to it.
 type AppModel struct {
-	current screen
-	width   int
-	height  int
-	logPath string // stored for progressModel construction
-	errMsg  string
+	current  screen
+	width    int
+	height   int
+	logPath  string // stored for progressModel construction
+	errMsg   string
+	finished bool
 }
 
 // NewApp constructs the root AppModel.
@@ -55,10 +59,11 @@ func NewApp(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardR
 	}
 }
 
-// Interrupted records Ctrl+C even if the last stage completed concurrently.
+// Interrupted detects an external quit or Ctrl+C during progress, even when
+// the last stage finishes concurrently.
 func (a AppModel) Interrupted() bool {
 	pm, ok := a.current.(*progressModel)
-	return ok && pm.interrupted
+	return !a.finished || (ok && pm.interrupted)
 }
 
 // Init satisfies tea.Model.
@@ -76,6 +81,10 @@ func (a AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case FatalMsg:
 		a.errMsg = msg.Err.Error()
+		return a, tea.Quit
+
+	case RunFinishedMsg:
+		a.finished = true
 		return a, tea.Quit
 
 	case StartStagesMsg:
