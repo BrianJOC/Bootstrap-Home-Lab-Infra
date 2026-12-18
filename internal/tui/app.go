@@ -19,13 +19,13 @@ type InitialMode int
 
 const (
 	InitialModeWizard   InitialMode = iota // no config / --wizard flag
-	InitialModePreamble                    // config present, show "use it?" prompt
+	InitialModePreamble                    // saved configuration
 )
 
 // StartStagesMsg is sent by the main.go goroutine after wizard completion.
 // AppModel swaps to progressModel on receiving it.
 type StartStagesMsg struct {
-	RC *config.RunConfig
+	Stages []StageStatus
 }
 
 // FatalMsg is sent when wizard post-processing fails.
@@ -36,30 +36,29 @@ type FatalMsg struct {
 
 // AppModel is the root tea.Model. Holds an active screen and delegates to it.
 type AppModel struct {
-	current  screen
-	width    int
-	height   int
-	resultCh chan config.WizardResult
-	stages   []StageStatus // stored for progressModel construction
-	logPath  string        // stored for progressModel construction
-	errMsg   string
+	current screen
+	width   int
+	height  int
+	logPath string // stored for progressModel construction
+	errMsg  string
 }
 
 // NewApp constructs the root AppModel.
-func NewApp(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardResult, stages []StageStatus, logPath string) AppModel {
-	var initial screen
-	switch mode {
-	case InitialModePreamble:
-		initial = newWizardModel(InitialModePreamble, rc, resultCh)
-	default:
-		initial = newWizardModel(InitialModeWizard, rc, resultCh)
-	}
+func NewApp(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardResult, opts SetupOptions, logPath string) AppModel {
+	initial := newWizardModel(mode, rc, resultCh)
+	initial.configure(opts)
 	return AppModel{
-		current:  initial,
-		resultCh: resultCh,
-		stages:   stages,
-		logPath:  logPath,
+		current: initial,
+		width:   initial.width,
+		height:  initial.height,
+		logPath: logPath,
 	}
+}
+
+// Interrupted records Ctrl+C even if the last stage completed concurrently.
+func (a AppModel) Interrupted() bool {
+	pm, ok := a.current.(*progressModel)
+	return ok && pm.interrupted
 }
 
 // Init satisfies tea.Model.
@@ -80,7 +79,7 @@ func (a AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Quit
 
 	case StartStagesMsg:
-		pm := newProgressModel(a.stages, a.logPath)
+		pm := newProgressModel(msg.Stages, a.logPath)
 		pm.setSize(a.width, a.height)
 		a.current = pm
 		return a, pm.init()
@@ -103,6 +102,9 @@ func (a AppModel) View() string {
 	if a.errMsg != "" {
 		return styleHeader.Width(a.width).Render("bootstrap-home-infra") + "\n" +
 			styleErrorPanel.Width(a.width-4).Render("FATAL: "+a.errMsg)
+	}
+	if w, ok := a.current.(*wizardModel); ok && w.submitted {
+		return "Starting…"
 	}
 	return a.current.view()
 }

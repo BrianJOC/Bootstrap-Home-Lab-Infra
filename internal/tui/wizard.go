@@ -81,6 +81,7 @@ type wizardModel struct {
 	cursor, width, height, scroll       int
 	input                               textinput.Model
 	editing, submitted, gatewayOverride bool
+	cancelled                           bool
 	confirmFirst, errMsg                string
 	lookupHost                          func(context.Context, string) ([]string, error)
 	cancelDNS                           context.CancelFunc
@@ -484,7 +485,7 @@ func (m *wizardModel) submit(check bool) tea.Cmd {
 }
 
 func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
-	if m.submitted {
+	if m.submitted || m.cancelled {
 		return m, nil
 	}
 	switch key := msg.(type) {
@@ -504,6 +505,7 @@ func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 	case tea.KeyMsg:
 		if key.Type == tea.KeyCtrlC {
+			m.cancelled = true
 			m.clearZone()
 			if m.cancelDNS != nil {
 				m.cancelDNS()
@@ -543,6 +545,7 @@ func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		switch k {
 		case "q":
+			m.cancelled = true
 			if m.cancelDNS != nil {
 				m.cancelDNS()
 			}
