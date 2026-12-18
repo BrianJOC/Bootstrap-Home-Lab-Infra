@@ -83,6 +83,8 @@ type wizardModel struct {
 	editing, submitted, gatewayOverride bool
 	cancelled                           bool
 	confirmFirst, errMsg                string
+	checkedKey                          string
+	keyUsable                           bool
 	lookupHost                          func(context.Context, string) ([]string, error)
 	cancelDNS                           context.CancelFunc
 	dnsVersion                          int
@@ -124,6 +126,7 @@ func newWizardModel(_ InitialMode, rc *config.RunConfig, ch chan config.WizardRe
 		if home, err := os.UserHomeDir(); err == nil {
 			if key := detectSSHKey(filepath.Join(home, ".ssh")); key != "" {
 				m.values["ssh_key_path"] = key
+				m.checkedKey, m.keyUsable = key, true
 			}
 		}
 	}
@@ -190,8 +193,12 @@ func (m *wizardModel) validate(f fieldDef, v string) error {
 		_, err := config.WizardHost(v)
 		return err
 	case "ssh_key_path":
-		if !usableSSHKey(v) {
-			return fmt.Errorf("choose a readable SSH key file")
+		// Cache only the verdict for redraws. Edits and submission force a fresh check.
+		if m.checkedKey != v {
+			m.checkedKey, m.keyUsable = v, usableSSHKey(v)
+		}
+		if !m.keyUsable {
+			return fmt.Errorf("choose a readable, unencrypted SSH private key (max 64 KiB)")
 		}
 	case "bootstrap_server_ip":
 		if net.ParseIP(v) == nil {
@@ -401,6 +408,9 @@ func (m *wizardModel) commit() tea.Cmd {
 	if f.key == "ssh_key_path" || f.key == "vault_init_output_path" {
 		v = config.ExpandWizardPath(v)
 	}
+	if f.key == "ssh_key_path" {
+		m.checkedKey = ""
+	}
 	if m.confirmFirst != "" && m.confirmFirst != v {
 		m.input.Reset()
 		m.confirmFirst = ""
@@ -462,6 +472,7 @@ func (m *wizardModel) result() (config.WizardResult, error) {
 }
 
 func (m *wizardModel) submit(check bool) tea.Cmd {
+	m.checkedKey = ""
 	for i, f := range m.fields {
 		if err := m.problem(i); err != nil {
 			if f.section == advanced {
@@ -504,24 +515,26 @@ func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 		}
 	case tea.KeyMsg:
-		if key.Type == tea.KeyCtrlC {
-			m.cancelled = true
+		pending := m.editing || m.cancelZone != nil || m.zoneID != "" || m.cancelDNS != nil
+		if key.Type == tea.KeyCtrlC || (key.Type == tea.KeyEsc && pending) {
 			m.clearZone()
 			if m.cancelDNS != nil {
 				m.cancelDNS()
+				m.cancelDNS = nil
+				m.dnsVersion++
 			}
 			m.endEdit()
+			if key.Type == tea.KeyEsc {
+				return m, nil
+			}
+			m.cancelled = true
 			return m, tea.Quit
 		}
 		if !m.room() {
 			return m, nil
 		}
 		if m.editing {
-			switch key.Type {
-			case tea.KeyEsc:
-				m.endEdit()
-				return m, nil
-			case tea.KeyEnter:
+			if key.Type == tea.KeyEnter {
 				return m, m.commit()
 			}
 			m.errMsg = ""
@@ -539,9 +552,6 @@ func (m *wizardModel) update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		if m.cancelZone != nil || m.zoneID != "" {
 			m.clearZone()
-			if k == "esc" {
-				return m, nil
-			}
 		}
 		switch k {
 		case "q":

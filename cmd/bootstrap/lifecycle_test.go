@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"errors"
 	"io"
 	"os"
@@ -19,6 +22,7 @@ import (
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
 	"github.com/homelab/bootstrap-home-infra/internal/stages"
 	"github.com/homelab/bootstrap-home-infra/internal/tui"
+	"golang.org/x/crypto/ssh"
 )
 
 type lifecycleStage struct {
@@ -40,6 +44,14 @@ func (s lifecycleStage) Run(ctx context.Context, _ *config.Config, _ *config.Sec
 }
 
 func TestInteractiveLifecycle(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := ssh.MarshalPrivateKey(key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	const check = "config-collection"
 	for _, tc := range []struct {
 		name, target, keys, want string
@@ -69,7 +81,7 @@ func TestInteractiveLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(rc.SSHKeyPath, []byte("fixture"), 0600); err != nil {
+			if err := os.WriteFile(rc.SSHKeyPath, pem.EncodeToMemory(block), 0600); err != nil {
 				t.Fatal(err)
 			}
 			before, err := os.Stat(rctx.ConfigPath)

@@ -2,7 +2,6 @@
 package tui
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,9 +20,7 @@ func emptyPreload() *config.RunConfig {
 func testKey(t *testing.T) string {
 	t.Helper()
 	key := filepath.Join(t.TempDir(), "id_ed25519")
-	if err := os.WriteFile(key, []byte("fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeTestKey(t, key)
 	return key
 }
 func completePreload(t *testing.T) *config.RunConfig {
