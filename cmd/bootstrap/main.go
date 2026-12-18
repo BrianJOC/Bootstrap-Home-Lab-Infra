@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"golang.org/x/term"
@@ -692,6 +692,16 @@ func main() {
 	}
 }
 
+func overrideTarget(rc *config.RunConfig, target string, headless bool) {
+	if target == "" || target == rc.TargetHost {
+		return
+	}
+	if !headless && config.WizardTargetNeedsIP(rc.TargetHost, target, rc.BootstrapServerIP) {
+		rc.BootstrapServerIP = ""
+	}
+	rc.TargetHost = target
+}
+
 func runBootstrap(cmd *cobra.Command, args []string) error {
 	// Load configuration.
 	rc, err := config.Load(flagConfig, flagEnv)
@@ -700,9 +710,7 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply --target override if provided.
-	if flagTarget != "" {
-		rc.TargetHost = flagTarget
-	}
+	overrideTarget(rc, flagTarget, flagHeadless)
 
 	// In headless mode (except config-collection), validate config strictly.
 	if flagHeadless && flagStage != "config-collection" {
@@ -726,10 +734,11 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	}
 	defer logger.Sync() //nolint:errcheck
 
-	logger.Info("bootstrap started",
-		zap.String("target", rc.TargetHost),
-		zap.Int("pid", os.Getpid()),
-	)
+	if flagHeadless {
+		logger.Info("bootstrap started", zap.String("target", rc.TargetHost), zap.Int("pid", os.Getpid()))
+	} else {
+		logger.Info("bootstrap setup started", zap.Int("pid", os.Getpid()))
+	}
 
 	logPath := runDir + "/bootstrap.log"
 	rctx := runcontext.New(runDir)
@@ -762,7 +771,14 @@ func runBootstrap(cmd *cobra.Command, args []string) error {
 	if flagHeadless {
 		return runHeadless(rc, rctx, allStages, logger, logPath, flagStage)
 	}
-	return runTUI(rc, rctx, allStages, flagStage, logPath, flagWizard)
+	summary, err := runTUI(rc, rctx, allStages, flagStage, logPath, flagWizard, logger)
+	if err != nil {
+		// main prints the safe outcome once, after Bubble Tea restores the shell.
+		cmd.SilenceErrors, cmd.SilenceUsage = true, true
+		return errors.New(summary)
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), summary)
+	return nil
 }
 
 // buildStages returns all bootstrap stages in dependency order.
@@ -808,103 +824,4 @@ func selectInitialScreen(rc *config.RunConfig, wizardFlag bool) tui.InitialMode 
 		return tui.InitialModeWizard
 	}
 	return tui.InitialModePreamble
-}
-
-// runTUI collects or accepts configuration, then runs stages in the progress TUI.
-func runTUI(rc *config.RunConfig, rctx *runcontext.RunContext, allStages []stage.Stage, targetStage, logPath string, wizardFlag bool) error {
-	// Build initial stage statuses.
-	statuses := make([]tui.StageStatus, len(allStages))
-	for i, s := range allStages {
-		statuses[i] = tui.StageStatus{
-			Name:  s.Name(),
-			State: "pending",
-		}
-	}
-
-	resultCh := make(chan config.WizardResult, 1)
-	mode := selectInitialScreen(rc, wizardFlag)
-	model := tui.NewApp(mode, rc, resultCh, statuses, logPath)
-	program := tea.NewProgram(model, tea.WithAltScreen())
-
-	tuiSink := tui.NewTUISink(program)
-	runErrCh := make(chan error, 1)
-
-	// Wait for the wizard or preamble, persist new values, then start the runner.
-	go func() {
-		result := <-resultCh
-		activeRC := rc
-
-		if !result.Noop {
-			var err error
-			activeRC, err = config.FromWizardResult(result)
-			if err != nil {
-				program.Send(tui.FatalMsg{Err: err})
-				runErrCh <- err
-				return
-			}
-
-			// Preserve environment-derived test/API overrides loaded before the wizard.
-			activeRC.ACMEServerURL = rc.ACMEServerURL
-			activeRC.ACMECACertURL = rc.ACMECACertURL
-			activeRC.ACMEServerHostIP = rc.ACMEServerHostIP
-			activeRC.CloudflareAPIBaseURL = rc.CloudflareAPIBaseURL
-			activeRC.TechnitiumAPIURL = rc.TechnitiumAPIURL
-			activeRC.VaultAPIURL = rc.VaultAPIURL
-			activeRC.AuthentikAPIURL = rc.AuthentikAPIURL
-			activeRC.GitLabAPIURL = rc.GitLabAPIURL
-			activeRC.GitLabBaseURL = rc.GitLabBaseURL
-			activeRC.MAASAPIURL = rc.MAASAPIURL
-			activeRC.APIInsecure = rc.APIInsecure
-
-			if err := config.Validate(activeRC); err != nil {
-				program.Send(tui.FatalMsg{Err: err})
-				runErrCh <- err
-				return
-			}
-			if err := config.WriteConfigYAML(rctx.ConfigPath, activeRC.Config); err != nil {
-				program.Send(tui.FatalMsg{Err: err})
-				runErrCh <- err
-				return
-			}
-			if err := config.WriteEnvFile(rctx.EnvPath, activeRC.Secrets); err != nil {
-				program.Send(tui.FatalMsg{Err: err})
-				runErrCh <- err
-				return
-			}
-		}
-
-		program.Send(tui.StartStagesMsg{RC: activeRC})
-
-		runner := stage.NewRunner(allStages, tuiSink, logPath)
-		ctx := context.Background()
-		if targetStage != "" {
-			var err error
-			if targetStage != "config-collection" {
-				err = runner.RunStage(ctx, activeRC.Config, activeRC.Secrets, rctx, "config-collection")
-			}
-			if err == nil {
-				err = runner.RunStage(ctx, activeRC.Config, activeRC.Secrets, rctx, targetStage)
-			}
-			runErrCh <- err
-		} else {
-			err := runner.Run(ctx, activeRC.Config, activeRC.Secrets, rctx)
-			runErrCh <- err
-		}
-		tuiSink.Quit()
-	}()
-
-	// Run the TUI (blocks until quit).
-	finalModel, err := program.Run()
-	if err != nil {
-		return fmt.Errorf("TUI error: %w", err)
-	}
-	_ = finalModel
-
-	select {
-	case err := <-runErrCh:
-		return err
-	default:
-		// The user exited before completing the wizard.
-		return nil
-	}
 }

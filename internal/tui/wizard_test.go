@@ -2,6 +2,8 @@
 package tui
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,7 +18,21 @@ func emptyPreload() *config.RunConfig {
 	return &config.RunConfig{Config: &config.Config{}, Secrets: &config.Secrets{}}
 }
 
-func completePreload() *config.RunConfig { return completeRC() }
+func testKey(t *testing.T) string {
+	t.Helper()
+	key := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(key, testKeyPEM(t), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+func completePreload(t *testing.T) *config.RunConfig {
+	rc := completeRC()
+	rc.SSHKeyPath = testKey(t)
+	rc.VaultInitOutputPath = filepath.Join(t.TempDir(), "vault-init.json")
+	rc.ControllerRecoveryPassword = "fixture-recovery"
+	return rc
+}
 
 func pressEnter() tea.Msg { return tea.KeyMsg{Type: tea.KeyEnter} }
 func pressEsc() tea.Msg   { return tea.KeyMsg{Type: tea.KeyEsc} }
@@ -53,23 +69,37 @@ func validWizardValue(key string) string {
 	return values[key]
 }
 
-// advanceToField fills every preceding field with a valid value.
-func advanceToField(key string, resultCh chan config.WizardResult) *wizardModel {
+// Fill all previous fields explicitly, even if setup would skip a default.
+func advanceToField(t *testing.T, key string, resultCh chan config.WizardResult) *wizardModel {
+	t.Helper()
 	m := newWizardModel(InitialModeWizard, emptyPreload(), resultCh)
 	m.setSize(80, 24)
-	target := fieldIndex(m, key)
-	if target < 0 {
-		panic("unknown wizard field: " + key)
-	}
-	for m.cursor < target {
-		value := validWizardValue(m.fields[m.cursor].key)
-		if value != "" || m.input.Value() == "" {
-			m.input.SetValue(value)
+	for i, f := range m.fields {
+		if !m.visible(i) {
+			continue
 		}
-		next, _ := m.update(pressEnter())
-		m = next.(*wizardModel)
+		m.state = f.section
+		m.cursor = i
+		if f.key == key {
+			return m
+		}
+		value := validWizardValue(f.key)
+		if f.key == "ssh_key_path" {
+			value = testKey(t)
+		}
+		m.update(pressEnter())
+		m.input.SetValue(value)
+		m.update(pressEnter())
+		if m.confirmFirst != "" {
+			m.input.SetValue(value)
+			m.update(pressEnter())
+		}
+		if m.errMsg != "" {
+			t.Fatalf("%s: %s", f.key, m.errMsg)
+		}
 	}
-	return m
+	t.Fatal("unknown wizard field")
+	return nil
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -78,7 +108,8 @@ func TestWizardModel_FieldAdvance(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
 	m := newWizardModel(InitialModeWizard, emptyPreload(), resultCh)
 	m.setSize(80, 24)
-
+	m.values["ssh_user"] = ""
+	m.update(pressEnter())
 	m.input.SetValue("192.168.1.100")
 	next, _ := m.update(pressEnter())
 	m2 := next.(*wizardModel)
@@ -93,7 +124,7 @@ func TestWizardModel_FieldAdvance(t *testing.T) {
 
 func TestWizardModel_BackNavigation(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := advanceToField("ssh_key_path", resultCh)
+	m := advanceToField(t, "ssh_key_path", resultCh)
 	if m.cursor != 2 {
 		t.Fatalf("setup: cursor = %d, want 2", m.cursor)
 	}
@@ -122,6 +153,7 @@ func TestWizardModel_ValidationError(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
 	m := newWizardModel(InitialModeWizard, emptyPreload(), resultCh)
 	m.setSize(80, 24)
+	m.update(pressEnter())
 	m.input.SetValue("") // empty — fails validateNonEmpty
 	next, _ := m.update(pressEnter())
 	m2 := next.(*wizardModel)
@@ -135,7 +167,8 @@ func TestWizardModel_ValidationError(t *testing.T) {
 
 func TestWizardModel_PasswordMasked(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := advanceToField("CF_DNS_API_TOKEN", resultCh)
+	m := advanceToField(t, "CF_DNS_API_TOKEN", resultCh)
+	m.update(pressEnter())
 	if m.fields[m.cursor].key != "CF_DNS_API_TOKEN" {
 		t.Fatalf("expected CF_DNS_API_TOKEN at cursor %d, got %q", m.cursor, m.fields[m.cursor].key)
 	}
@@ -146,12 +179,12 @@ func TestWizardModel_PasswordMasked(t *testing.T) {
 
 func TestWizardModel_PreambleAccept(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := newWizardModel(InitialModePreamble, completePreload(), resultCh)
+	m := newWizardModel(InitialModePreamble, completePreload(t), resultCh)
 	m.setSize(80, 24)
 	if m.state != "preamble" {
 		t.Fatalf("state = %q, want preamble", m.state)
 	}
-	_, cmd := m.update(pressEnter())
+	_, cmd := m.update(typeKey("s"))
 	if cmd == nil {
 		t.Fatal("cmd nil after preamble accept")
 	}
@@ -168,9 +201,9 @@ func TestWizardModel_PreambleAccept(t *testing.T) {
 
 func TestWizardModel_PreambleReject(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := newWizardModel(InitialModePreamble, completePreload(), resultCh)
+	m := newWizardModel(InitialModePreamble, completePreload(t), resultCh)
 	m.setSize(80, 24)
-	next, _ := m.update(typeKey("n"))
+	next, _ := m.update(typeKey("e"))
 	m2 := next.(*wizardModel)
 	if m2.state != "fields" {
 		t.Errorf("state = %q, want fields", m2.state)
@@ -185,7 +218,8 @@ func TestWizardModel_PreambleReject(t *testing.T) {
 
 func TestWizardModel_PasswordConfirmMismatch(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := advanceToField("BOOTSTRAP_ADMIN_PASSWORD", resultCh)
+	m := advanceToField(t, "BOOTSTRAP_ADMIN_PASSWORD", resultCh)
+	m.update(pressEnter())
 	if m.fields[m.cursor].key != "BOOTSTRAP_ADMIN_PASSWORD" {
 		t.Fatalf("expected BOOTSTRAP_ADMIN_PASSWORD at cursor %d, got %q", m.cursor, m.fields[m.cursor].key)
 	}
@@ -194,7 +228,7 @@ func TestWizardModel_PasswordConfirmMismatch(t *testing.T) {
 	m.input.SetValue("password1")
 	next, _ := m.update(pressEnter())
 	m2 := next.(*wizardModel)
-	if !m2.confirmMode {
+	if m2.confirmFirst == "" {
 		t.Fatal("expected confirmMode=true after first password entry")
 	}
 
@@ -212,7 +246,7 @@ func TestWizardModel_PasswordConfirmMismatch(t *testing.T) {
 	if m3.input.Value() != "" {
 		t.Errorf("input not cleared after mismatch: %q", m3.input.Value())
 	}
-	if m3.confirmMode {
+	if m3.confirmFirst != "" {
 		t.Error("confirmMode still true after mismatch")
 	}
 	// Cursor should not advance.
@@ -223,10 +257,12 @@ func TestWizardModel_PasswordConfirmMismatch(t *testing.T) {
 
 func TestWizardModel_BackNavigation_SkipsBootstrapIP(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := advanceToField("CF_DNS_API_TOKEN", resultCh)
+	m := advanceToField(t, "CF_DNS_API_TOKEN", resultCh)
+	m.update(pressEnter())
 	if m.fields[m.cursor].key != "CF_DNS_API_TOKEN" {
 		t.Fatalf("setup: cursor %d = %q, want CF_DNS_API_TOKEN", m.cursor, m.fields[m.cursor].key)
 	}
+	m.update(pressEsc()) // cancel editor first
 	next, _ := m.update(pressEsc())
 	m2 := next.(*wizardModel)
 	// Should land on the Vault recovery path, with the derived bootstrap IP
@@ -242,19 +278,23 @@ func TestWizardModel_BackNavigation_SkipsBootstrapIP(t *testing.T) {
 
 func TestWizardModel_CompletionEmitsResult(t *testing.T) {
 	resultCh := make(chan config.WizardResult, 1)
-	m := advanceToField("BOOTSTRAP_ADMIN_PASSWORD", resultCh)
+	m := advanceToField(t, "BOOTSTRAP_ADMIN_PASSWORD", resultCh)
+	m.update(pressEnter())
 
 	// First entry.
 	m.input.SetValue("securepass")
 	next, _ := m.update(pressEnter())
 	m2 := next.(*wizardModel)
-	if !m2.confirmMode {
+	if m2.confirmFirst == "" {
 		t.Fatal("expected confirmMode after first password entry")
 	}
 
 	// Matching confirm.
 	m2.input.SetValue("securepass")
-	_, cmd := m2.update(pressEnter())
+	if _, cmd := m2.update(pressEnter()); cmd != nil || m2.state != review {
+		t.Fatal("confirmation must only open review")
+	}
+	_, cmd := m2.update(typeKey("s"))
 	if cmd == nil {
 		t.Fatal("cmd nil after wizard completion")
 	}

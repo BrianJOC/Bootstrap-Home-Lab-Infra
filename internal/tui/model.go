@@ -1,13 +1,16 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/textinput"
-	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // StageStatus holds the display state of a single bootstrap stage.
@@ -49,248 +52,394 @@ type WarningBoxMsg struct {
 	Lines []string
 }
 
-// progressModel is the Bubbletea model for the bootstrap progress screen.
+// progressModel keeps decisions independent of the scrolling progress area.
 type progressModel struct {
-	stages       []StageStatus
-	logView      viewport.Model
-	input        textinput.Model
-	promptMsg    string
-	verifyMsg    string
-	warningLines []string
-	mode         string // "progress", "prompt", "verify", "warning"
-	logPath      string
-	width        int
-	height       int
-	err          error
-	errMsg       string
-	logLines     []string
+	stages        []StageStatus
+	started       time.Time
+	elapsed       time.Duration
+	width, height int
+	interrupted   bool
 
-	// Channels for synchronization with the runner goroutine.
-	promptResponse chan string
-	promptErrChan  chan error
-	verifyResponse chan bool
-	verifyErrChan  chan error
+	latest      string
+	logLines    []progressEvent
+	logRows     []string
+	logOffset   int
+	details     bool
+	stageOffset int
+
+	prompt  *PromptMsg
+	confirm *ConfirmMsg
+	warning []string
+	input   textinput.Model
 }
 
-// newProgressModel creates a new progressModel with the given stages and log path.
-func newProgressModel(stages []StageStatus, logPath string) *progressModel {
-	if stages == nil {
-		stages = []StageStatus{}
-	}
-	vp := viewport.New(80, 20)
-	ti := textinput.New()
-	ti.CharLimit = 512
-
+func newProgressModel(stages []StageStatus, _ string) *progressModel {
+	input := textinput.New()
+	input.CharLimit = 512
 	return &progressModel{
-		stages:  stages,
-		logView: vp,
-		input:   ti,
-		mode:    "progress",
-		logPath: logPath,
+		stages:  append([]StageStatus(nil), stages...),
+		started: time.Now(),
+		input:   input,
 	}
 }
 
-// Init initializes the model.
+type progressTick time.Time
+
 func (m *progressModel) Init() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return progressTick(t) })
+}
+
+func (m *progressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case progressTick:
+		m.elapsed = time.Time(msg).Sub(m.started).Truncate(time.Second)
+		return m, m.Init()
+	case tea.WindowSizeMsg:
+		m.setSize(msg.Width, msg.Height)
+	case StageUpdateMsg:
+		m.warning = nil
+		for i, s := range m.stages {
+			if s.Name != msg.Name {
+				continue
+			}
+			// Runner calls StageComplete without StageStarted on a satisfied Check.
+			if msg.State == "done" && (s.State == "pending" || s.State == "") {
+				msg.State = "skipped"
+			}
+			m.stages[i].State = msg.State
+			m.stageOffset = max(0, i-m.pageSize()+1)
+			break
+		}
+	case LogMsg:
+		m.log(msg)
+	case error:
+		m.log(LogMsg{Level: "error", Text: msg.Error()})
+	case WarningBoxMsg:
+		m.warning = msg.Lines
+		for _, line := range msg.Lines {
+			m.log(LogMsg{Level: "warn", Text: line})
+		}
+	case ConfirmMsg:
+		m.warning = nil
+		m.confirm = &msg
+	case PromptMsg:
+		m.warning = nil
+		m.prompt = &msg
+		m.input.Reset()
+		m.input.EchoMode = textinput.EchoNormal
+		if msg.Masked {
+			m.input.EchoMode = textinput.EchoPassword
+		}
+		return m, m.input.Focus()
+	case tea.KeyMsg:
+		return m, m.key(msg)
+	default:
+		if m.prompt != nil {
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
+	}
+	return m, nil
+}
+
+func (m *progressModel) key(key tea.KeyMsg) tea.Cmd {
+	if key.Type == tea.KeyCtrlC {
+		m.interrupted = true
+		m.input.Reset()
+		return tea.Quit
+	}
+	if m.interrupted {
+		return nil
+	}
+	if q := m.confirm; q != nil {
+		switch key.String() {
+		case "esc":
+			if q.ErrChan != nil {
+				q.ErrChan <- context.Canceled
+			}
+		case "n", "N", "q", "enter":
+			if q.Response != nil {
+				q.Response <- false
+			}
+		case "y", "Y":
+			if q.Response == nil || !m.canDecide() {
+				return nil
+			}
+			q.Response <- true
+		default:
+			return nil
+		}
+		m.confirm = nil
+		return nil
+	}
+	if p := m.prompt; p != nil {
+		switch {
+		case key.Type == tea.KeyEsc:
+			if p.ErrChan != nil {
+				p.ErrChan <- context.Canceled
+			}
+		case !m.canDecide():
+			return nil
+		case key.Type == tea.KeyEnter:
+			if p.Response != nil {
+				p.Response <- m.input.Value()
+			}
+		default:
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(key)
+			return cmd
+		}
+		m.input.Blur()
+		m.input.Reset()
+		m.prompt = nil
+		return nil
+	}
+	if len(m.warning) > 0 {
+		m.warning = nil
+		return nil
+	}
+	switch key.String() {
+	case "d", "D":
+		m.details = !m.details
+		if m.details {
+			m.reflowLogs()
+			m.logOffset = max(0, len(m.logRows)-m.pageSize())
+		} else {
+			m.logRows = nil
+		}
+	default:
+		if m.details {
+			m.logOffset = m.scroll(key.Type, m.logOffset, len(m.logRows))
+		} else {
+			m.stageOffset = m.scroll(key.Type, m.stageOffset, len(m.stages))
+		}
+	}
 	return nil
 }
 
-// Update handles incoming messages and updates the model state.
-func (m *progressModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	var cmds []tea.Cmd
+// Reserve the header, active and latest rows, section label and controls.
+func (m *progressModel) pageSize() int { return max(1, m.height-10) }
+func (m *progressModel) columns() int  { return max(76, m.width-4) }
 
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch m.mode {
-		case "prompt":
-			switch msg.Type {
-			case tea.KeyEnter:
-				response := m.input.Value()
-				m.input.Reset()
-				m.mode = "progress"
-				if m.promptResponse != nil {
-					m.promptResponse <- response
-					m.promptResponse = nil
-				}
-				return m, nil
-			case tea.KeyCtrlC, tea.KeyEsc:
-				if m.promptErrChan != nil {
-					m.promptErrChan <- fmt.Errorf("prompt cancelled")
-					m.promptErrChan = nil
-				}
-				m.mode = "progress"
-				return m, nil
-			}
-			var cmd tea.Cmd
-			m.input, cmd = m.input.Update(msg)
-			cmds = append(cmds, cmd)
-
-		case "verify":
-			switch msg.String() {
-			case "y", "Y":
-				if m.verifyResponse != nil {
-					m.verifyResponse <- true
-					m.verifyResponse = nil
-				}
-				m.mode = "progress"
-			case "n", "N", "q":
-				if m.verifyResponse != nil {
-					m.verifyResponse <- false
-					m.verifyResponse = nil
-				}
-				m.mode = "progress"
-			case "ctrl+c":
-				if m.verifyErrChan != nil {
-					m.verifyErrChan <- fmt.Errorf("verify cancelled")
-					m.verifyErrChan = nil
-				}
-				m.mode = "progress"
-			}
-
-		case "warning":
-			m.mode = "progress"
-			m.warningLines = nil
-
-		default:
-			switch msg.Type {
-			case tea.KeyCtrlC:
-				return m, tea.Quit
-			}
-		}
-
-	case tea.WindowSizeMsg:
-		m.setSize(msg.Width, msg.Height)
-
-	case LogMsg:
-		line := fmt.Sprintf("[%s] %s: %s", strings.ToUpper(msg.Level), msg.Stage, msg.Text)
-		m.logLines = append(m.logLines, line)
-		// Keep rolling window of last 1000 lines.
-		if len(m.logLines) > 1000 {
-			m.logLines = m.logLines[len(m.logLines)-1000:]
-		}
-		m.logView.SetContent(strings.Join(m.logLines, "\n"))
-		m.logView.GotoBottom()
-
-	case StageUpdateMsg:
-		for i, s := range m.stages {
-			if s.Name == msg.Name {
-				m.stages[i].State = msg.State
-				break
-			}
-		}
-
-	case PromptMsg:
-		m.mode = "prompt"
-		m.promptMsg = msg.Label
-		m.promptResponse = msg.Response
-		m.promptErrChan = msg.ErrChan
-		if msg.Masked {
-			m.input.EchoMode = textinput.EchoPassword
-		} else {
-			m.input.EchoMode = textinput.EchoNormal
-		}
-		m.input.Focus()
-		cmds = append(cmds, textinput.Blink)
-
-	case ConfirmMsg:
-		m.mode = "verify"
-		m.verifyMsg = msg.Message + " (y/n)"
-		m.verifyResponse = msg.Response
-		m.verifyErrChan = msg.ErrChan
-
-	case WarningBoxMsg:
-		m.mode = "warning"
-		m.warningLines = msg.Lines
-
-	case error:
-		m.errMsg = msg.Error()
+func (m *progressModel) scroll(key tea.KeyType, offset, count int) int {
+	switch key {
+	case tea.KeyUp:
+		offset--
+	case tea.KeyDown:
+		offset++
+	case tea.KeyPgUp:
+		offset -= m.pageSize()
+	case tea.KeyPgDown:
+		offset += m.pageSize()
+	case tea.KeyHome:
+		offset = 0
+	case tea.KeyEnd:
+		offset = count
 	}
-
-	var vpCmd tea.Cmd
-	m.logView, vpCmd = m.logView.Update(msg)
-	cmds = append(cmds, vpCmd)
-
-	return m, tea.Batch(cmds...)
+	return max(0, min(offset, count-m.pageSize()))
 }
 
-// View renders the TUI.
-func (m *progressModel) View() string {
-	if m.width == 0 {
-		return "Initializing bootstrap..."
+// Terminal controls from child processes must not overwrite the action row.
+func progressText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+type progressEvent struct {
+	text string
+	rows int
+}
+
+func (m *progressModel) log(msg LogMsg) {
+	m.latest = progressText(msg.Text)
+	line := fmt.Sprintf("[%s] %s  %s", strings.ToUpper(msg.Level), msg.Stage, msg.Text)
+	follow := m.logOffset+m.pageSize() >= len(m.logRows)
+	m.logLines = append(m.logLines, progressEvent{text: progressText(line)})
+	if len(m.logLines) > 1000 {
+		if m.details {
+			n := m.logLines[0].rows
+			m.logRows = m.logRows[n:]
+			m.logOffset = max(0, m.logOffset-n)
+		}
+		m.logLines = m.logLines[1:]
 	}
-
-	stageWidth := 30
-	logWidth := m.width - stageWidth - 4
-	if logWidth < 20 {
-		logWidth = 20
+	if m.details {
+		m.wrapEvent(&m.logLines[len(m.logLines)-1])
+		if follow {
+			m.logOffset = max(0, len(m.logRows)-m.pageSize())
+		}
 	}
+}
 
-	// Build stage list.
-	var stageRows []string
-	for _, s := range m.stages {
-		stageRows = append(stageRows, renderStageRow(s.Name, s.State))
+func (m *progressModel) wrapEvent(event *progressEvent) {
+	rows := strings.Split(ansi.Hardwrap(event.text, m.columns(), true), "\n")
+	event.rows = len(rows)
+	m.logRows = append(m.logRows, rows...)
+}
+
+func (m *progressModel) reflowLogs() {
+	m.logRows = nil
+	for i := range m.logLines {
+		m.wrapEvent(&m.logLines[i])
 	}
-	stageContent := strings.Join(stageRows, "\n")
-	stagePane := styleStagePane.Width(stageWidth).Render(
-		styleLogLabel.Render("STAGE PROGRESS") + "\n\n" + stageContent,
-	)
+}
 
-	// Build log pane.
-	logContent := m.logView.View()
-	logPane := styleLogPane.Width(logWidth).Render(
-		styleLogLabel.Render("Log") + "\n" + logContent,
-	)
-
-	// Main content area.
-	mainArea := lipgloss.JoinHorizontal(lipgloss.Top, stagePane, " ", logPane)
-
-	// Bottom area: warning, prompt, verify, or error.
-	var bottom string
-	switch m.mode {
-	case "warning":
-		content := strings.Join(m.warningLines, "\n")
-		bottom = styleWarningBox.Width(m.width-4).Render(content) + "\n(Press any key to continue)"
-	case "prompt":
-		bottom = stylePromptLabel.Render(m.promptMsg) + "\n" + m.input.View()
-	case "verify":
-		bottom = stylePromptLabel.Render(m.verifyMsg)
+func (m *progressModel) decisionRows() []string {
+	var label string
+	switch {
+	case m.confirm != nil:
+		label = m.confirm.Message + " [y/N]"
+	case m.prompt != nil:
+		label = m.prompt.Label
 	default:
-		if m.errMsg != "" {
-			bottom = styleErrorPanel.Width(m.width - 4).Render("ERROR: " + m.errMsg)
+		label = strings.Join(m.warning, "\n")
+	}
+	rows := strings.Split(ansi.Hardwrap(progressText(label), m.columns(), true), "\n")
+	if m.prompt != nil && m.confirm == nil {
+		rows = append(rows, "", m.input.View())
+	}
+	return rows
+}
+
+// Use the same bounds to draw and to accept. Long paths can exceed even a
+// normally supported window, so dimensions alone are not sufficient.
+func (m *progressModel) canDecide() bool {
+	return m.width >= 80 && m.height >= 24 && len(m.decisionRows()) <= m.height-6
+}
+
+func (m *progressModel) stageRows() (string, []string) {
+	active := ""
+	rows := make([]string, 0, len(m.stages))
+	for _, s := range m.stages {
+		state := "Pending"
+		switch s.State {
+		case "running":
+			state = "Running"
+			active = s.Name
+		case "done":
+			state = "Completed"
+		case "failed":
+			state = "Failed"
+			active = s.Name + " failed"
+		case "skipped":
+			state = "Already complete"
+		default:
+			if active == "" {
+				active = "Checking " + s.Name
+			}
 		}
+		row := fmt.Sprintf("%-19s %s", state, s.Name)
+		switch s.State {
+		case "pending", "":
+			row = iconPending + " " + row
+		case "skipped":
+			row = iconSkipped + " " + row
+		default:
+			row = renderStageRow(row, s.State)
+		}
+		rows = append(rows, row)
 	}
-
-	header := styleHeader.Width(m.width).Render("bootstrap-home-infra")
-
-	if bottom != "" {
-		return header + "\n" + mainArea + "\n" + bottom
+	if len(m.stages) == 0 {
+		active = "Preparing"
 	}
-	return header + "\n" + mainArea
+	if active == "" {
+		active = "Complete"
+	}
+	start := min(m.stageOffset, max(0, len(rows)-m.pageSize()))
+	return active, rows[start:min(len(rows), start+m.pageSize())]
 }
 
-// screen interface implementation.
-
-func (m *progressModel) init() tea.Cmd { return nil }
-
-func (m *progressModel) update(msg tea.Msg) (screen, tea.Cmd) {
-	// Discard the tea.Model return (always m); only need cmd.
-	_, cmd := m.Update(msg)
-	return m, cmd
+func (m *progressModel) View() string {
+	decision := m.confirm != nil || m.prompt != nil || len(m.warning) > 0
+	if m.width < 80 || m.height < 24 || (decision && !m.canDecide()) {
+		hint := "Ctrl+C  Interrupt"
+		if len(m.warning) > 0 {
+			hint = "Esc  Dismiss warning"
+		}
+		if m.confirm != nil || m.prompt != nil {
+			hint = "Esc  Cancel"
+		}
+		if m.height <= 1 {
+			return ansi.Truncate(hint, max(0, m.width), "")
+		}
+		notice := "Enlarge terminal to continue (80×24 minimum)"
+		if m.width >= 80 && m.height >= 24 {
+			notice = fmt.Sprintf("Enlarge to %d rows or widen the terminal to see the full decision.", len(m.decisionRows())+6)
+		}
+		return ansi.Truncate(notice, m.width, "") + "\n" + ansi.Truncate(hint, m.width, "")
+	}
+	w := m.columns()
+	title := "Progress"
+	controls := "D  Details    Ctrl+C  Interrupt"
+	var body []string
+	if decision {
+		title = "Decision"
+		body = m.decisionRows()
+		controls = "Esc  Cancel    Ctrl+C  Interrupt"
+		if m.confirm != nil {
+			last := len(body) - 1
+			body[last] = stylePromptLabel.Render(body[last])
+			controls = "Y  Accept    N / Enter  Decline    " + controls
+		} else if m.prompt != nil {
+			controls = "Enter  Submit    " + controls
+		} else {
+			title = "Warning"
+			controls = "Any key  Continue    Ctrl+C  Interrupt"
+		}
+	} else {
+		active, rows := m.stageRows()
+		heading := "STAGES"
+		if m.details {
+			heading = "DETAILS"
+			controls = "D  Stages   ↑/↓  Scroll   PgUp/PgDn  Page   End  Follow   Ctrl+C  Interrupt"
+			rows = m.logRows[m.logOffset:min(len(m.logRows), m.logOffset+m.pageSize())]
+		} else if len(m.stages) > m.pageSize() {
+			controls = "↑/↓  Scroll    " + controls
+		}
+		latest := strings.ReplaceAll(m.latest, "\n", " ")
+		body = []string{"Active    " + active, "Latest    " + latest, "", stylePromptLabel.Render(heading)}
+		body = append(body, rows...)
+	}
+	elapsed := "Elapsed  " + m.elapsed.String()
+	header := stylePromptLabel.Render("BOOTSTRAP") + "    " + title
+	header += strings.Repeat(" ", w-lipgloss.Width(header)-len(elapsed)) + elapsed
+	rule := stylePending.Render(strings.Repeat("─", w))
+	lines := []string{header, rule, ""}
+	for _, row := range body {
+		lines = append(lines, ansi.Truncate(row, w, "…"))
+	}
+	for len(lines) < m.height-3 {
+		lines = append(lines, "")
+	}
+	lines = append(lines, rule, controls)
+	return "  " + strings.Join(lines, "\n  ")
 }
 
-func (m *progressModel) view() string { return m.View() }
+func (m *progressModel) init() tea.Cmd                        { return m.Init() }
+func (m *progressModel) update(msg tea.Msg) (screen, tea.Cmd) { _, cmd := m.Update(msg); return m, cmd }
+func (m *progressModel) view() string                         { return m.View() }
 
 func (m *progressModel) setSize(w, h int) {
-	m.width = w
-	m.height = h
-	logWidth := (w * 70 / 100) - 4
-	if logWidth < 20 {
-		logWidth = 20
+	if m.width == w && m.height == h {
+		return
 	}
-	logHeight := h - 6
-	if logHeight < 5 {
-		logHeight = 5
+	follow := m.logOffset+m.pageSize() >= len(m.logRows)
+	columns := m.columns()
+	m.width, m.height = w, h
+	m.input.Width = max(1, w-9)
+	m.input.SetCursor(m.input.Position())
+	if m.details {
+		if columns != m.columns() {
+			m.reflowLogs()
+		}
+		if follow {
+			m.logOffset = len(m.logRows)
+		}
+		m.logOffset = max(0, min(m.logOffset, len(m.logRows)-m.pageSize()))
 	}
-	m.logView.Width = logWidth
-	m.logView.Height = logHeight
 }

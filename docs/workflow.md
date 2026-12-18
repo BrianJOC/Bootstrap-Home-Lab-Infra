@@ -11,12 +11,15 @@
 
 Each stage is self-contained. Steps are marked:
 
-- `[AUTO]` — runs without user input; emits a status line to TUI and log file
+- `[AUTO]` — runs without user input
 - `[PROMPT]` — pauses for user input via TUI
 - `[VERIFY]` — pauses for user confirmation before continuing
 
-Every `[AUTO]` failure emits to both TUI error panel and the log file with a
-full path reference (e.g. `see: logs/bootstrap-2026-03-19T14:00:00.log:142`).
+After the interactive screen closes, the shell shows the scope, target, result
+and log path. The interactive `logs/run-<timestamp>/bootstrap.log` records
+stage starts, completions (including already complete checks), failures
+and the final outcome with recovery guidance. Detailed events stay in the
+terminal. The log excludes raw tool errors, prompts and credentials.
 
 Network checks (DNS resolution, port reachability) are always explicit numbered
 steps, never assumed. Vault seal state is always checked before any
@@ -35,49 +38,46 @@ Vault-dependent step.
 
 ### Happy Path
 
-1. `[AUTO]` Bootstrap binary starts; TUI initializes; multi-pane layout renders
-   (progress pane, live log pane, error panel)
-   - TUI emits: `Bootstrap v<version> starting`
-   - Log: `[INFO] bootstrap started; target=<ip>; pid=<pid>`
+1. `[AUTO]` Load the selected `--config` and `--env` files. The defaults are
+   `config.yaml` and `.env`. Interactive starts, including `--wizard`, use one
+   overview. Setup focuses the first missing answer or opens Review for a
+   complete saved setup.
 
-2. `[AUTO]` Check for existing `config.yaml` at `./config.yaml`
-   - If found: load values as defaults; skip to step 4 for review
-   - If not found: begin interactive collection (step 3)
+2. `[PROMPT]` Press **1** for Connection, **2** for Network, **3** for Access
+   and **4** or **R** for Review. Use **Enter** to edit or commit a field,
+   **Esc** to discard that edit and **Tab** to move. **A** opens Advanced,
+   including the expected SSH fingerprint, VLAN ID and Vault share settings.
+   - Check the SSH username, key path and destination. A numeric host with
+     an optional port supplies the server IP. Verify the suggested IP for a
+     hostname or enter it manually. Review any separate server IP for a NAT
+     guest. Check the gateway suggested from the subnet.
+   - Enter the DNS token and passwords manually or reuse saved values.
+     Keep the Vault recovery file outside the checkout.
+   - Enter the Cloudflare zone ID manually or, with a token set, press **F**
+     in Network. Edit the search name if the zone is a parent domain.
+     **Enter** sends a read-only search to Cloudflare. Review the unique
+     exact match and press **Y** to use it or **Esc** to keep the old ID.
+     On a failed or ambiguous lookup, enter the ID from the Cloudflare
+     dashboard. No additional permissions are required for manual entry.
 
-3. `[PROMPT]` Collect configuration interactively in the TUI:
-   - **Target host** — IP or hostname of the Ubuntu server to bootstrap
-   - **SSH user** — default `ubuntu`
-   - **SSH key path** — default `~/.ssh/id_ed25519`
-   - **Internal domain** — e.g. `home.example.com`
-   - **Cloudflare API token** — for DNS-01 challenge (masked input)
-   - **Cloudflare zone ID** — for the domain above
-   - **Bootstrap server static IP** — used for DNS and Vault listener binding
-   - **Lab VLAN subnet and gateway** — routing boundary for the lab segment
-   - **MAAS DHCP** — defaults off; if enabled, also collect VLAN ID, target
-     interface, and dynamic range for the dedicated lab network
-   - **Admin email** — used for Vault, GitLab, Authentik admin accounts
-   - **Initial admin password** — master password for all bootstrap admin accounts
-     (masked input; must meet minimum strength requirements)
-   - **Vault unseal shares count** — default `5`; minimum `3`
-   - **Vault unseal threshold** — default `3`
-   - **Backups** — recommend TrueNAS/Restic; present daily 02:30,
-     `7 daily / 5 weekly / 12 monthly`, weekly/monthly integrity checks, and
-     quarterly restore reminder; allow edit or disable
-   - **Optional USB repository** — disabled by default; if enabled, collect its
-     path, masked password, and manual/weekly/monthly copy cadence
-   - **Monitoring** — target-local Kuma + Beszel, seven-day incidents/logs,
-     built-in metrics aggregation, and configurable resource budget
-   - **Paging** — recommend Discord, Telegram, ntfy, or webhook; show default
-     debounce/threshold/reminder policy, test the destination, or select
-     dashboard-only mode
+3. `[VERIFY]` Review the target, changes, credential status, paths, approvals
+   and stage order. Use the arrow keys to scroll. **Q** or **Ctrl+C** before
+   submission exits successfully without saving settings, pinning a host or
+   starting work. **Enter** never launches the run.
 
-4. `[VERIFY]` Display collected config summary (credentials masked); prompt:
-   `Proceed with these values? [y/N]`
+4. `[VERIFY]` Press **S** for the displayed scope. With no stage flag,
+   **C** requests only a connection check. A check may save local settings,
+   pin an approved SSH key and write a run manifest. It installs no services.
+   During a run, **D** toggles detailed events and the arrows scroll. Enlarge
+   the terminal if a decision does not fit. Compare the full SSH fingerprint
+   independently. For Terraform, inspect the protected saved plan before
+   approval. Declining prevents that apply.
 
-5. `[AUTO]` Write `config.yaml` to working directory (credentials stored as
-   references, not plaintext — Cloudflare token and admin password stored in
-   local OS keychain or as environment variable references)
-   - Log: `[INFO] config written; path=./config.yaml`
+5. `[AUTO]` Revalidate the confirmed draft. Keep unchanged files intact.
+   Save changed setup to the displayed configuration and protected environment
+   paths, in that order. If only the first save succeeds, check both files,
+   correct the environment path or permissions and review credentials before
+   another attempt.
 
 6. `[VERIFY]` Establish and validate SSH host identity:
    - Connect only far enough to obtain the host public key; timeout 10s
@@ -93,12 +93,10 @@ Vault-dependent step.
      expected new fingerprint; it never prompts or silently replaces
    - Reconnect using strict verification, then authenticate with the provided
      key
-   - On success: log `[INFO] SSH reachable; host=<ip>; user=<user>`
-   - On failure: emit to TUI error panel and log; go to Recovery 6a
+   - On failure, follow recovery step 6a
 
 7. `[AUTO]` Detect target architecture (x86_64 or aarch64) via SSH command
    `uname -m`
-   - Log: `[INFO] target arch=<arch>`
 
 8. `[AUTO]` Detect target OS and version via SSH command
    `lsb_release -rs` and `lsb_release -is`
@@ -106,23 +104,22 @@ Vault-dependent step.
 
 9. `[AUTO]` Write run manifest: `./logs/run-<timestamp>/manifest.json` with
    target, arch, config hash, and start time
-   - Log: `[INFO] run manifest written; path=./logs/run-<timestamp>/manifest.json`
 
 ### Branch Conditions
 
-- Existing `config.yaml` found → load defaults, skip interactive collection,
-  jump to step 4 for review
-- `--stage <name>` flag present → skip config collection after load, jump to
-  named stage directly (requires valid `config.yaml`)
-- `--headless` flag present → skip TUI; read `config.yaml` only; no prompts;
-  fail hard on any missing required value
+- `--stage config-collection` runs only the connection check.
+- Any other registered `--stage <name>` runs the configuration preflight
+  followed by the named stage. An unknown stage stops interactive setup
+  before connection. Setup cannot widen a requested scope.
+- `--headless` retains its existing file, trust and approval flags and
+  skips interactive setup.
 
 ### Failure Modes
 
 | Step | Failure | Trigger |
 |------|---------|---------|
-| 2 | `config.yaml` parse error | Malformed YAML |
-| 3 | Input validation failure | Invalid IP, weak password, malformed token format |
+| 1 | `config.yaml` parse error | Malformed YAML |
+| 2 | Input validation failure | Invalid IP, unreadable key or missing credential |
 | 6 | SSH connection refused | Wrong IP, firewall, SSH daemon not running |
 | 6 | SSH auth failure | Wrong key, wrong user |
 | 6 | SSH host key unknown | First connection has not been approved or pre-pinned |
@@ -132,36 +129,23 @@ Vault-dependent step.
 
 ### Recovery Paths
 
-- **6a** SSH failure: display error with specific reason; allow operator to
-  correct host/user/key values and retry; `[PROMPT]` for corrected values;
-  re-run step 6
-- **6b** Changed host key: display a red identity warning with old and new
-  fingerprints; operator may cancel or confirm an intentional replacement by
-  typing the target. Cancellation preserves the old pin
-- **3a** Input validation failure: inline TUI validation; re-prompt the
-  specific field that failed; do not clear other fields
-- **8a** OS mismatch: `[VERIFY]` warning prompt; operator can choose to
-  continue at own risk or abort
+- For a setup error, edit the highlighted field without clearing other values.
+- **6a** Verify SSH host identity independently, then check the host, user,
+  port and key. Correct a key path when prompted or repeat setup.
+- On changed identity, compare the old and new fingerprints. Type the exact
+  target only if you verified an intentional replacement. Cancellation
+  preserves the old pin.
+- On OS mismatch, review the warning before continuing or aborting.
 
-### Handoff Contract
+### Interrupted runs
 
-Produces:
-- `config.yaml` — validated configuration; referenced by all subsequent stages
-- `logs/run-<timestamp>/manifest.json` — run metadata
-- Confirmed SSH access to target host
-
-### Observable States
-
-| State | TUI | Log |
-|-------|-----|-----|
-| Starting | `Stage 0: Config collection — starting` | `[INFO] stage=config-collection status=start` |
-| Collecting | Input fields visible in TUI form | `[INFO] prompting for config` |
-| SSH check | `Verifying SSH connectivity...` | `[INFO] ssh-check host=<ip>` |
-| First-use trust | Fingerprint verification panel | `[INFO] ssh-host-key action=pin fingerprint=<sha256>` |
-| Key changed | Red old/new fingerprint panel | `[WARN] ssh-host-key action=changed old=<sha256> new=<sha256>` |
-| SSH OK | `SSH connection verified` | `[INFO] ssh-check status=ok` |
-| Complete | `Stage 0: Config collection — complete` | `[INFO] stage=config-collection status=complete` |
-| Error | Red error panel; `see: <log path>:<line>` | `[ERROR] stage=config-collection error=<msg>` |
+**Ctrl+C** during progress requests cancellation. An in-flight operation
+may finish before the runner stops. A stopped run, failed stage or declined
+required approval exits with an error. Inspect the reported log and the
+target before resuming. Keep saved files, pins, state and recovery material.
+Repeat the same command and scope, review the configuration, and let stage
+checks determine remaining work. Verify identity and approve plans again
+when prompted. Never clear the trust store or force an apply to resume.
 
 ---
 

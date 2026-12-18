@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"context"
+	"sync"
+
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
@@ -9,11 +12,18 @@ import (
 // TUISink implements stage.Sink by sending messages to a Bubbletea program.
 type TUISink struct {
 	program *tea.Program
+	done    chan struct{}
+	once    sync.Once
 }
 
 // NewTUISink creates a TUISink backed by the given Bubbletea program.
 func NewTUISink(program *tea.Program) *TUISink {
-	return &TUISink{program: program}
+	return &TUISink{program: program, done: make(chan struct{})}
+}
+
+// Close releases the runner when the program exits without a decision.
+func (s *TUISink) Close() {
+	s.once.Do(func() { close(s.done) })
 }
 
 // StageStarted sends a stage state update to the TUI (state: "running").
@@ -40,6 +50,11 @@ func (s *TUISink) Log(level, stageName, msg string, fields map[string]string) {
 // Prompt pauses the runner, updates the model to prompt mode, and waits for input.
 // If masked is true, input is hidden (password mode).
 func (s *TUISink) Prompt(label string, masked bool) (string, error) {
+	select {
+	case <-s.done:
+		return "", context.Canceled
+	default:
+	}
 	responseChan := make(chan string, 1)
 	errChan := make(chan error, 1)
 
@@ -51,6 +66,8 @@ func (s *TUISink) Prompt(label string, masked bool) (string, error) {
 	})
 
 	select {
+	case <-s.done:
+		return "", context.Canceled
 	case response := <-responseChan:
 		return response, nil
 	case err := <-errChan:
@@ -60,6 +77,11 @@ func (s *TUISink) Prompt(label string, masked bool) (string, error) {
 
 // Confirm pauses the runner, updates the model to confirm mode, and waits for a yes/no answer.
 func (s *TUISink) Confirm(msg string) (bool, error) {
+	select {
+	case <-s.done:
+		return false, context.Canceled
+	default:
+	}
 	responseChan := make(chan bool, 1)
 	errChan := make(chan error, 1)
 
@@ -70,6 +92,8 @@ func (s *TUISink) Confirm(msg string) (bool, error) {
 	})
 
 	select {
+	case <-s.done:
+		return false, context.Canceled
 	case response := <-responseChan:
 		return response, nil
 	case err := <-errChan:
@@ -84,6 +108,7 @@ func (s *TUISink) ShowWarningBox(lines []string) {
 
 // Quit signals the TUI to quit.
 func (s *TUISink) Quit() {
+	s.Close()
 	s.program.Send(tea.Quit())
 }
 

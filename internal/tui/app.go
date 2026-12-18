@@ -19,14 +19,17 @@ type InitialMode int
 
 const (
 	InitialModeWizard   InitialMode = iota // no config / --wizard flag
-	InitialModePreamble                    // config present, show "use it?" prompt
+	InitialModePreamble                    // saved configuration
 )
 
 // StartStagesMsg is sent by the main.go goroutine after wizard completion.
 // AppModel swaps to progressModel on receiving it.
 type StartStagesMsg struct {
-	RC *config.RunConfig
+	Stages []StageStatus
 }
+
+// RunFinishedMsg distinguishes a runner-requested exit from an external quit.
+type RunFinishedMsg struct{}
 
 // FatalMsg is sent when wizard post-processing fails.
 // AppModel renders the error and quits.
@@ -39,27 +42,28 @@ type AppModel struct {
 	current  screen
 	width    int
 	height   int
-	resultCh chan config.WizardResult
-	stages   []StageStatus // stored for progressModel construction
-	logPath  string        // stored for progressModel construction
+	logPath  string // stored for progressModel construction
 	errMsg   string
+	finished bool
 }
 
 // NewApp constructs the root AppModel.
-func NewApp(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardResult, stages []StageStatus, logPath string) AppModel {
-	var initial screen
-	switch mode {
-	case InitialModePreamble:
-		initial = newWizardModel(InitialModePreamble, rc, resultCh)
-	default:
-		initial = newWizardModel(InitialModeWizard, rc, resultCh)
-	}
+func NewApp(mode InitialMode, rc *config.RunConfig, resultCh chan config.WizardResult, opts SetupOptions, logPath string) AppModel {
+	initial := newWizardModel(mode, rc, resultCh)
+	initial.configure(opts)
 	return AppModel{
-		current:  initial,
-		resultCh: resultCh,
-		stages:   stages,
-		logPath:  logPath,
+		current: initial,
+		width:   initial.width,
+		height:  initial.height,
+		logPath: logPath,
 	}
+}
+
+// Interrupted detects an external quit or Ctrl+C during progress, even when
+// the last stage finishes concurrently.
+func (a AppModel) Interrupted() bool {
+	pm, ok := a.current.(*progressModel)
+	return !a.finished || (ok && pm.interrupted)
 }
 
 // Init satisfies tea.Model.
@@ -79,8 +83,12 @@ func (a AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.errMsg = msg.Err.Error()
 		return a, tea.Quit
 
+	case RunFinishedMsg:
+		a.finished = true
+		return a, tea.Quit
+
 	case StartStagesMsg:
-		pm := newProgressModel(a.stages, a.logPath)
+		pm := newProgressModel(msg.Stages, a.logPath)
 		pm.setSize(a.width, a.height)
 		a.current = pm
 		return a, pm.init()
@@ -103,6 +111,9 @@ func (a AppModel) View() string {
 	if a.errMsg != "" {
 		return styleHeader.Width(a.width).Render("bootstrap-home-infra") + "\n" +
 			styleErrorPanel.Width(a.width-4).Render("FATAL: "+a.errMsg)
+	}
+	if w, ok := a.current.(*wizardModel); ok && w.submitted {
+		return "Starting…"
 	}
 	return a.current.view()
 }
