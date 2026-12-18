@@ -323,6 +323,211 @@ class GuestSSOUnitTests(unittest.TestCase):
         self.assertFalse(sso.vault_oidc_passed(uncleaned))
 
 
+def reply(req, status, body=b"", location=""):
+    headers = http.client.HTTPMessage()
+    if location:
+        headers["Location"] = location
+    response = sso.urllib.response.addinfourl(io.BytesIO(body), headers, req.full_url, status)
+    response.msg = "fixture"
+    return response
+
+
+class GuestSSOTransportTests(unittest.TestCase):
+    def test_authentik_admin_requires_direct_success(self):
+        for method, path, expected in (
+            ("GET", "/core/groups/?name=adults", 200),
+            ("POST", "/core/users/", 201),
+            ("POST", "/core/users/11/set_password/", 204),
+            ("DELETE", "/core/users/11/", 204),
+        ):
+            for status in (302, 202, expected):
+                with self.subTest(path=path, status=status):
+                    def respond(req):
+                        if req.full_url == "https://other.example/login":
+                            return reply(req, 200, b"{}")
+                        return reply(req, status, b"{}", "https://other.example/login" if status == 302 else "")
+
+                    with patch.object(sso.urllib.request.HTTPSHandler, "https_open", side_effect=respond) as send:
+                        if status == expected:
+                            sso.authentik_api("synthetic", method, path)
+                        else:
+                            with self.assertRaises(sso.CheckFailure):
+                                sso.authentik_api("synthetic", method, path)
+                        self.assertEqual(send.call_count, 1)
+
+    def allowed(self, client, *, request_change=lambda url: url, callback_change=lambda url: url,
+                failure="", status=302, landing="/dashboard/projects", consent=""):
+        callback = (sso.GITLAB + "/users/auth/openid_connect/callback" if client == "gitlab"
+                    else sso.VAULT_CALLBACK)
+        authorize = request_change(sso.AUTHENTIK + "/application/o/authorize/?" + sso.urllib.parse.urlencode({
+            "state": "original", "client_id": client, "redirect_uri": callback,
+        }))
+        target = callback_change(callback + "?state=original&code=sample")
+        csrf = b'<meta name="csrf-token" content="fixture">'
+        started = False
+        self.sent = []
+        self.result = {}
+
+        def respond(req):
+            nonlocal started
+            url = req.full_url
+            self.sent.append(url)
+            path = sso.urllib.parse.urlsplit(url).path
+            if failure and path.endswith(failure) and status == 302:
+                return reply(req, 302, location="https://other.example/login")
+            if url == sso.GITLAB + "/users/sign_in":
+                return reply(req, 200, csrf + b"/users/auth/openid_connect")
+            if url == sso.GITLAB + "/users/auth/openid_connect":
+                return reply(req, 302, location=authorize)
+            if url == sso.VAULT + "/v1/auth/oidc/oidc/auth_url":
+                return reply(req, 200, json.dumps({"data": {"auth_url": authorize}}).encode())
+            if url == authorize:
+                if started:
+                    return reply(req, 302, location=consent or target)
+                started = True
+                return reply(req, 302, location="/flows/-/default/authentication/")
+            if url == sso.AUTHENTIK + "/flows/-/default/authentication/":
+                return reply(req, 302, location="/if/flow/default-authentication-flow/")
+            if url.startswith(callback + "?"):
+                return reply(req, 302, location=landing)
+            if path == "/api/v4/user":
+                return reply(req, 200, b'{"username":"fixture"}')
+            if path == "/api/v4/projects":
+                return reply(req, 201, b'{"id":31}')
+            if path.endswith("/sso-proof.txt"):
+                return reply(req, 201)
+            if path.endswith("/raw"):
+                return reply(req, 200, b"gitlab-sso-verified:sample\n")
+            if path == "/v1/auth/oidc/oidc/callback":
+                return reply(req, status if failure == "/oidc/callback" else 200,
+                             b'{"auth":{"client_token":"fixture","policies":["default"]}}')
+            if path.endswith("/lookup-self"):
+                return reply(req, status if failure == "/lookup-self" else 200, b'{"data":{"policies":["default"]}}')
+            if path.endswith("/revoke-self"):
+                return reply(req, status if failure == "/revoke-self" else 204)
+            return reply(req, 200, csrf)
+
+        with (patch.object(sso.urllib.request.HTTPSHandler, "https_open", side_effect=respond),
+              patch.object(sso.urllib.request.HTTPHandler, "http_open", side_effect=respond),
+              patch.object(sso, "authentik_flow_step", side_effect=[(authorize, True), (target, False)])):
+            if client == "vault":
+                sso.run_vault_oidc_allowed("fixture", "synthetic", self.result)
+            else:
+                sso.run_gitlab_sso_allowed("fixture", "synthetic", "sample", sso.GitLabArtifacts())
+
+    def test_allowed_completes_both_flows(self):
+        self.allowed("gitlab")
+        self.assertIn(sso.GITLAB + "/users/auth/openid_connect/callback?state=original&code=sample", self.sent)
+        self.allowed("vault")
+        self.assertTrue(self.result["token_revoked"])
+
+    def test_allowed_accepts_only_bound_callback_from_consent_flow(self):
+        for client in ("gitlab", "vault"):
+            with self.subTest(client=client):
+                consent = "/if/flow/default-provider-authorization-implicit-consent/?state=original"
+                self.allowed(client, consent=consent)
+                with self.assertRaises(sso.CheckFailure):
+                    self.allowed(client, consent=consent, callback_change=lambda url: url + "&state=wrong")
+                self.assertEqual(self.sent[-1].partition("?")[0], sso.AUTHENTIK + "/application/o/authorize/")
+
+    def test_allowed_rejects_wrong_consent_flow_or_state(self):
+        for consent in (
+            "/if/flow/other/?state=original",
+            "/if/flow/default-provider-authorization-implicit-consent/?state=wrong",
+            "/if/flow/default-provider-authorization-implicit-consent/?state=original&state=duplicate",
+        ):
+            with self.subTest(consent=consent), self.assertRaises(sso.CheckFailure):
+                self.allowed("gitlab", consent=consent)
+
+    def test_vault_credential_requests_require_direct_success(self):
+        for endpoint in ("/oidc/callback", "/lookup-self", "/revoke-self"):
+            for status in (302, 202, 200 if endpoint == "/revoke-self" else 201):
+                with self.subTest(endpoint=endpoint, status=status):
+                    with self.assertRaises(sso.CheckFailure):
+                        self.allowed("vault", failure=endpoint, status=status)
+                    self.assertNotIn("https://other.example/login", self.sent)
+                    self.assertTrue(any(url.partition("?")[0].endswith(endpoint) for url in self.sent))
+                    issued = endpoint == "/lookup-self" or (endpoint == "/oidc/callback" and status != 302)
+                    self.assertEqual(self.result.get("token_revoked", False), issued)
+
+    def test_allowed_requires_expected_authorization_before_following(self):
+        for client in ("gitlab", "vault"):
+            for change in (
+                lambda url: url.replace("https:", "http:"),
+                lambda url: url.replace("authentik.", "other@authentik."),
+                lambda url: url.replace("/authorize/", "/other/"),
+                lambda url: url.replace("client_id=", "client_id=other"),
+                lambda url: url.replace("redirect_uri=", "redirect_uri=other"),
+                lambda url: url + "&state=duplicate",
+            ):
+                with self.subTest(client=client, change=change):
+                    with self.assertRaises(sso.CheckFailure):
+                        self.allowed(client, request_change=change)
+                    self.assertFalse(any("client_id=" in url for url in self.sent))
+
+    def test_allowed_rejects_bad_or_missing_callback_before_following(self):
+        for client in ("gitlab", "vault"):
+            for change in (
+                lambda url: "https://other.example/login",
+                lambda url: url.replace("https:", "http:"),
+                lambda url: url.replace(".test/", ".test:8443/"),
+                lambda url: url.replace("/callback", "/other"),
+                lambda url: url.replace("state=original", "state=other"),
+                lambda url: url + "&state=duplicate",
+                lambda url: url + "&code=duplicate",
+                lambda url: url + "#fragment",
+                lambda url: url.replace("&code=sample", ""),
+                lambda url: sso.GITLAB + "/",
+            ):
+                with self.subTest(client=client, change=change):
+                    with self.assertRaises(sso.CheckFailure):
+                        self.allowed(client, callback_change=change)
+                    self.assertEqual(self.sent[-1].partition("?")[0], sso.AUTHENTIK + "/application/o/authorize/")
+
+    def test_gitlab_rejects_external_redirect_after_callback(self):
+        with self.assertRaises(sso.CheckFailure):
+            self.allowed("gitlab", landing="https://other.example/login")
+        self.assertNotIn("https://other.example/login", self.sent)
+
+
+class GuestAuthentikCleanupTests(unittest.TestCase):
+    def test_lost_create_response_only_deletes_exact_owned_fixture_and_confirms_absence(self):
+        for case in ("owned", "unrelated", "wrong-name", "duplicate", "lingering", "invalid-id", "missing"):
+            with self.subTest(case=case):
+                records, deleted, lookups = [], [], []
+                user = {}
+
+                def api(token, method, path, body=None):
+                    if path == "/core/groups/?name=adults":
+                        return {"results": [{"name": "adults", "pk": "adults-pk"}]}
+                    if method == "POST":
+                        self.assertEqual(body["groups"], ["adults-pk"])
+                        user.update(body, pk=11)
+                        raise sso.CheckFailure("lost response")
+                    if method == "DELETE":
+                        deleted.append(path)
+                        return
+                    self.assertEqual(path, "/core/users/?username=sso-gate-allowed-sample")
+                    lookups.append(path)
+                    if case == "missing" or (deleted and case != "lingering"):
+                        return {"results": []}
+                    if case == "unrelated":
+                        user["attributes"] = {}
+                    if case == "wrong-name":
+                        user["username"] = "other"
+                    if case == "invalid-id":
+                        user["pk"] = True
+                    return {"results": [user] * (2 if case == "duplicate" else 1)}
+
+                with patch.object(sso, "authentik_api", side_effect=api):
+                    with self.assertRaises(sso.CheckFailure):
+                        sso.create_identities("synthetic", "sample", "synthetic", records)
+                    cleaned = sso.cleanup_authentik_identities("synthetic", records)
+                self.assertEqual(deleted, ["/core/users/11/"] if case in ("owned", "lingering") else [])
+                self.assertEqual(len(lookups), 2 if deleted else 1)
+                self.assertEqual(cleaned, case in ("owned", "missing"))
+
+
 class GuestSSOCleanupTests(unittest.TestCase):
     def setUp(self):
         def stub(name, **kwargs):
@@ -333,11 +538,25 @@ class GuestSSOCleanupTests(unittest.TestCase):
         self.enterContext(patch.object(Path, "read_text", return_value="synthetic"))
         self.enterContext(patch.object(sso.secrets, "token_hex", return_value="abc123"))
         self.write = stub("write_evidence")
-        self.auth_responses = [
-            {"results": [{"name": "adults", "pk": "adults-pk"}]},
-            {"pk": 11}, None, {"pk": 12}, None, None, None,
-        ]
-        self.auth = stub("authentik_api", side_effect=self.auth_responses)
+        self.auth_users = {}
+        self.auth_delete_error = None
+
+        def authentik_admin(token, method, path, body=None):
+            if path == "/core/groups/?name=adults":
+                return {"results": [{"name": "adults", "pk": "adults-pk"}]}
+            if method == "POST" and path == "/core/users/":
+                user = dict(body, pk=11 + len(self.auth_users))
+                self.auth_users[user["username"]] = user
+                return user
+            if method == "GET":
+                user = self.auth_users.get(path.removeprefix("/core/users/?username="))
+                return {"results": [user] if user else []}
+            if method == "DELETE":
+                if self.auth_delete_error and path == "/core/users/11/":
+                    raise self.auth_delete_error
+                del self.auth_users[self.allowed if path == "/core/users/11/" else self.denied]
+
+        self.auth = stub("authentik_api", side_effect=authentik_admin)
         self.allowed = "sso-gate-allowed-abc123"
         self.denied = "sso-gate-denied-abc123"
         self.users = {self.allowed: [{"id": 21, "username": self.allowed}], self.denied: []}
@@ -374,21 +593,24 @@ class GuestSSOCleanupTests(unittest.TestCase):
         csrf = b'<meta name="csrf-token" content="csrf">'
         self.responses = [
             (200, "", csrf + b"/users/auth/openid_connect"),
+            (200, "", csrf),
             (200, "", json.dumps({"username": self.allowed}).encode()),
             (201, "", b'{"id": 31}'),
             (201, "", b""),
             (200, "", b"gitlab-sso-verified:abc123\n"),
         ]
         stub("open_response", side_effect=lambda *args, **kwargs: self.responses.pop(0))
-        stub("open_no_redirect", return_value=(302, "", sso.AUTHENTIK + "/application/o/authorize/", b""))
+        stub("open_no_redirect", side_effect=[
+            (302, "", sso.AUTHENTIK + "/application/o/authorize/", b""),
+            (302, "", "/dashboard/projects", b""),
+        ])
         stub("complete_authentik_oidc", side_effect=[
-            ("landed", sso.GITLAB + "/", csrf),
-            ("stopped", sso.VAULT_CALLBACK + "?state=stub&code=stub", b""),
+            (sso.GITLAB_CALLBACK, ("stub", "stub")),
+            (sso.VAULT_CALLBACK + "?state=stub&code=stub", ("stub", "stub")),
         ])
         self.gitlab_denied = stub("run_gitlab_sso_denied", return_value=True)
         stub("_vault_start_oidc", return_value=sso.AUTHENTIK)
         stub("run_vault_oidc_denied", return_value=True)
-        stub("_ssl_context")
         self.policies = ["default"]
         self.revocation_error = False
 
@@ -405,10 +627,10 @@ class GuestSSOCleanupTests(unittest.TestCase):
                     raise urllib.error.URLError("unreachable")
                 body = {}
             response = io.BytesIO(json.dumps(body).encode())
-            response.status = 200
+            response.status = 204 if req.full_url.endswith("/revoke-self") else 200
             return response
 
-        self.vault = self.enterContext(patch.object(sso.urllib.request, "urlopen", side_effect=vault))
+        self.vault = self.enterContext(patch.object(sso.urllib.request.OpenerDirector, "open", side_effect=vault))
 
     def exercise(self, expected="FAIL"):
         if expected == "PASS":
@@ -469,12 +691,12 @@ class GuestSSOCleanupTests(unittest.TestCase):
         self.assertFalse(evidence["vault_oidc"]["token_revoked"])
 
     def test_failed_commit_still_deletes_created_project(self):
-        self.responses[3] = (403, "", b"")
+        self.responses[4] = (403, "", b"")
         self.exercise()
         self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
 
     def test_missing_project_id_uses_exact_fixture_path(self):
-        self.responses[2] = (201, "", b"{}")
+        self.responses[3] = (201, "", b"{}")
         self.exercise()
         self.assertIn("/projects/sso-gate-allowed-abc123%2Fsso-proof-abc123", self.deleted)
 
@@ -493,7 +715,7 @@ class GuestSSOCleanupTests(unittest.TestCase):
         self.assertEqual(self.deleted, ["/projects/31"])
 
     def test_truncated_authentik_cleanup_response_does_not_skip_gitlab(self):
-        self.auth_responses[-2] = http.client.IncompleteRead(b"")
+        self.auth_delete_error = http.client.IncompleteRead(b"")
         evidence = self.exercise()
         self.assertFalse(evidence["identities_cleaned"])
         self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])

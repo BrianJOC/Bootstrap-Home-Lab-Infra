@@ -16,7 +16,6 @@ from pathlib import Path
 import re
 import secrets
 import socket
-import ssl
 import sys
 import time
 import urllib.error
@@ -27,6 +26,7 @@ import urllib.request
 AUTHENTIK = "https://authentik.lab.test"
 GITLAB = "https://gitlab.lab.test"
 VAULT = "https://vault.lab.test"
+GITLAB_CALLBACK = f"{GITLAB}/users/auth/openid_connect/callback"
 VAULT_CALLBACK = f"{VAULT}/ui/vault/auth/oidc/oidc/callback"
 AUTHENTIK_TOKEN_FILE = Path.home() / ".bootstrap/authentik-bootstrap-token"
 GITLAB_TOKEN_FILE = Path.home() / ".bootstrap/gitlab-api-token"
@@ -57,10 +57,6 @@ def write_evidence(path, evidence):
     tmp.replace(out)
 
 
-def _ssl_context():
-    return ssl.create_default_context()
-
-
 def authentik_api(token, method, path, body=None):
     payload = None if body is None else json.dumps(body).encode()
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
@@ -68,14 +64,17 @@ def authentik_api(token, method, path, body=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(f"{AUTHENTIK}/api/v3{path}", data=payload, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=30, context=_ssl_context()) as resp:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as resp:
+            expected = 200 if method == "GET" else 201 if method == "POST" and path == "/core/users/" else 204
+            if resp.status != expected:
+                raise CheckFailure(f"Authentik admin API {method} returned unexpected HTTP {resp.status}")
             raw = resp.read()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
-        err.read()
+        err.close()
         raise CheckFailure(f"Authentik admin API {method} {path} failed with HTTP {err.code}") from None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise CheckFailure(f"Authentik admin API {method} {path} could not be reached") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise CheckFailure(f"Authentik admin API {method} {path} request failed") from None
 
 
 def gitlab_admin_api(token, method, path, timeout=10):
@@ -110,17 +109,19 @@ def create_identities(token, nonce, password, records):
     created = {}
     for kind, group_pks in (("allowed", [adults_pk]), ("denied", [])):
         username = f"sso-gate-{kind}-{nonce}"
+        # The server can commit a creation even when its response never arrives.
+        record = {"username": username, "owner": secrets.token_hex(16)}
+        records.append(record)
         user = authentik_api(token, "POST", "/core/users/", {
+            "attributes": {"sso_gate_owner": record["owner"]},
             "username": username,
             "name": f"SSO Gate {kind.title()} {nonce}",
             "email": f"{username}@lab.test",
             "is_active": True,
             "groups": group_pks,
         })
-        pk = user.get("pk") if isinstance(user, dict) else None
-        if not pk:
-            raise CheckFailure(f"Authentik did not return a user ID for {kind} SSO user")
-        records.append(pk)
+        pk = owned_authentik_id(record, user)
+        record["pk"] = pk
         authentik_api(token, "POST", f"/core/users/{pk}/set_password/", {"password": password})
         created[kind] = username
     return created["allowed"], created["denied"]
@@ -129,11 +130,38 @@ def create_identities(token, nonce, password, records):
 CLEANUP_ERRORS = (CheckFailure, ValueError, OSError, http.client.HTTPException)
 
 
-def cleanup_authentik_identities(token, pks):
+def owned_authentik_id(record, user):
+    if not isinstance(user, dict):
+        raise CheckFailure("Invalid Authentik fixture response")
+    pk = user.get("pk")
+    attributes = user.get("attributes")
+    if (
+        type(pk) is not int or pk <= 0 or pk != record.get("pk", pk)
+        or user.get("username") != record["username"]
+        or not isinstance(attributes, dict) or attributes.get("sso_gate_owner") != record["owner"]
+    ):
+        raise CheckFailure("Authentik user did not match the owned fixture")
+    return pk
+
+
+def authentik_fixture_id(token, record):
+    username = urllib.parse.quote(record["username"], safe="")
+    doc = authentik_api(token, "GET", f"/core/users/?username={username}")
+    results = doc.get("results") if isinstance(doc, dict) else None
+    if not isinstance(results, list) or len(results) > 1:
+        raise CheckFailure("Ambiguous Authentik fixture lookup")
+    return owned_authentik_id(record, results[0]) if results else None
+
+
+def cleanup_authentik_identities(token, records):
     cleaned = True
-    for pk in list(pks):
+    for record in records:
         try:
-            authentik_api(token, "DELETE", f"/core/users/{pk}/")
+            pk = authentik_fixture_id(token, record)
+            if pk is not None:
+                authentik_api(token, "DELETE", f"/core/users/{pk}/")
+                if authentik_fixture_id(token, record) is not None:
+                    cleaned = False
         except CLEANUP_ERRORS:
             cleaned = False
     return cleaned
@@ -258,23 +286,19 @@ def has_omniauth_form(html_text):
     return "/users/auth/openid_connect" in html_text
 
 
+def extract_callback_params(url, callback):
+    if not isinstance(url, str) or url.partition("?")[0] != callback or "#" in url:
+        return None
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+    state = qs.get("state", [])
+    code = qs.get("code", [])
+    if len(state) != 1 or not state[0] or len(code) != 1 or not code[0] or "error" in qs:
+        return None
+    return state[0], code[0]
+
+
 def extract_vault_callback_params(url):
-    if not isinstance(url, str) or not url:
-        return None
-    parsed = urllib.parse.urlsplit(url)
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != "vault.lab.test"
-        or parsed.port is not None
-        or parsed.path != "/ui/vault/auth/oidc/oidc/callback"
-    ):
-        return None
-    qs = urllib.parse.parse_qs(parsed.query)
-    state = (qs.get("state") or [""])[0]
-    code = (qs.get("code") or [""])[0]
-    if not state or not code:
-        return None
-    return state, code
+    return extract_callback_params(url, VAULT_CALLBACK)
 
 
 def vault_policies_least_privilege(policies):
@@ -350,31 +374,25 @@ def authentik_flow_step(jar, login_url, username, password):
     raise CheckFailure("Authentik authentication exceeded stage limit")
 
 
-def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=None):
-    """Drive redirects + Authentik flow API.
-
-    If stop_on_host is set, stop before following a redirect onto that host and
-    return ("stopped", target_url, b"").
-    """
-    current_url = start_url
-    for _ in range(12):
-        parsed = urllib.parse.urlsplit(current_url)
-        if stop_on_host and parsed.hostname == stop_on_host:
-            return "stopped", current_url, b""
-        if parsed.hostname == "authentik.lab.test" and re.fullmatch(r"/if/flow/[A-Za-z0-9_-]+/?", parsed.path):
-            current_url, _ = authentik_flow_step(jar, current_url, username, password)
-            continue
-        code, _, loc, body = open_no_redirect(jar, current_url)
-        if code in (301, 302, 303, 307, 308) and loc:
-            current_url = urllib.parse.urljoin(current_url, loc)
-            continue
-        return "landed", current_url, body
-    raise CheckFailure("OIDC redirect loop exceeded limit")
+def complete_authentik_oidc(jar, start_url, username, password, client, callback):
+    current, state = login_to_authentik(jar, start_url, username, password, client, callback)
+    status, _, location, _ = open_no_redirect(jar, current)
+    if status != 302 or not location:
+        raise CheckFailure("Missing Authentik OIDC callback redirect")
+    target = urllib.parse.urljoin(current, location)
+    if target.partition("?")[0] == AUTHENTIK + "/if/flow/default-provider-authorization-implicit-consent/":
+        parsed = urllib.parse.urlsplit(target)
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if parsed.fragment or "code" in query or query.get("state") != [state]:
+            raise CheckFailure("Unexpected authorization response before consent")
+        target, _ = authentik_flow_step(jar, target, username, password)
+    params = extract_callback_params(target, callback)
+    if not params or params[0] != state:
+        raise CheckFailure("Unexpected OIDC callback or state")
+    return target, params
 
 
-def run_gitlab_sso_allowed(username, password, nonce, artifacts):
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+def start_gitlab_oidc(jar, opener):
     status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
     html_text = body.decode("utf-8", errors="replace")
     if status != 200 or not has_omniauth_form(html_text):
@@ -390,13 +408,25 @@ def run_gitlab_sso_allowed(username, password, nonce, artifacts):
     if code not in (302, 303) or not loc or urllib.parse.urlsplit(loc).hostname != "authentik.lab.test":
         raise CheckFailure("GitLab OmniAuth did not redirect to authentik.lab.test")
 
-    outcome, final_url, final_body = complete_authentik_oidc(jar, loc, username, password)
+    return loc
+
+
+def run_gitlab_sso_allowed(username, password, nonce, artifacts):
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
+    loc = start_gitlab_oidc(jar, opener)
+    callback, _ = complete_authentik_oidc(jar, loc, username, password, "gitlab", GITLAB_CALLBACK)
+    status, _, location, _ = open_no_redirect(jar, callback)
+    if status != 302 or not location:
+        raise CheckFailure("GitLab callback did not redirect to a landing page")
+    landing = urllib.parse.urljoin(callback, location)
+    parsed = urllib.parse.urlsplit(landing)
+    if parsed.scheme != "https" or parsed.netloc != "gitlab.lab.test" or parsed.path == "/users/sign_in":
+        raise CheckFailure("Unexpected GitLab landing page")
+    status, _, final_body = open_response(opener, landing)
     final_text = final_body.decode("utf-8", errors="replace")
-    final_parsed = urllib.parse.urlsplit(final_url)
     if (
-        outcome != "landed"
-        or final_parsed.hostname != "gitlab.lab.test"
-        or final_parsed.path == "/users/sign_in"
+        status != 200
         or "Could not authenticate you from OpenIDConnect" in final_text
     ):
         raise CheckFailure("GitLab OmniAuth login for allowed Authentik user did not complete")
@@ -454,8 +484,8 @@ def run_gitlab_sso_allowed(username, password, nonce, artifacts):
         raise CheckFailure("GitLab SSO committed file could not be verified")
 
 
-def verify_authentik_policy_denial(jar, auth_url, username, password, client, callback):
-    """Require the installed provider's post-login rejection of this exact authorization request."""
+def login_to_authentik(jar, auth_url, username, password, client, callback):
+    """Authenticate and resume exactly the original OIDC request for either policy outcome."""
     authorize = urllib.parse.urlsplit(auth_url)
     query = urllib.parse.parse_qs(authorize.query, keep_blank_values=True)
     if (
@@ -465,23 +495,23 @@ def verify_authentik_policy_denial(jar, auth_url, username, password, client, ca
         or len(query.get("state", [])) != 1 or not query["state"][0]
         or "code" in query
     ):
-        raise CheckFailure("Unexpected Authentik authorization request for denied user")
+        raise CheckFailure("Unexpected Authentik authorization request")
 
     def redirect(url):
         status, _, location, _ = open_no_redirect(jar, url)
         if status != 302 or not location:
-            raise CheckFailure("Expected Authentik login redirect for denied user")
+            raise CheckFailure("Expected Authentik login redirect")
         target = urllib.parse.urljoin(url, location)
         parsed = urllib.parse.urlsplit(target)
         if parsed.fragment or "code" in urllib.parse.parse_qs(parsed.query, keep_blank_values=True):
-            raise CheckFailure("Unexpected authorization response before denied-user login")
+            raise CheckFailure("Unexpected authorization response before login")
         return target
 
     login = redirect(auth_url)
     if login.partition("?")[0] == AUTHENTIK + "/flows/-/default/authentication/":
         login = redirect(login)
     if login.partition("?")[0] != AUTHENTIK + "/if/flow/default-authentication-flow/":
-        raise CheckFailure("Unexpected Authentik login flow for denied user")
+        raise CheckFailure("Unexpected Authentik login flow")
     target, password_submitted = authentik_flow_step(jar, login, username, password)
     resumed = urllib.parse.urlsplit(target)
     if (
@@ -489,8 +519,13 @@ def verify_authentik_policy_denial(jar, auth_url, username, password, client, ca
         or resumed._replace(query="") != authorize._replace(query="")
         or urllib.parse.parse_qs(resumed.query, keep_blank_values=True) != query
     ):
-        raise CheckFailure("Denied user did not resume the original authorization request")
+        raise CheckFailure("User did not resume the original authorization request")
 
+    return target, query["state"][0]
+
+
+def verify_authentik_policy_denial(jar, auth_url, username, password, client, callback):
+    target, _ = login_to_authentik(jar, auth_url, username, password, client, callback)
     status, _, location, body = open_no_redirect(jar, target)
     return (
         status == 200 and not location
@@ -501,23 +536,9 @@ def verify_authentik_policy_denial(jar, auth_url, username, password, client, ca
 def run_gitlab_sso_denied(username, password):
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
-    status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
-    html_text = body.decode("utf-8", errors="replace")
-    if status != 200 or not has_omniauth_form(html_text):
-        raise CheckFailure("GitLab sign-in page did not expose Authentik form for denied-user test")
-    csrf = extract_csrf_token(html_text)
-    form_data = urllib.parse.urlencode({"authenticity_token": csrf}).encode()
-    code, _, loc, _ = open_no_redirect(
-        jar, f"{GITLAB}/users/auth/openid_connect",
-        data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded", "Referer": f"{GITLAB}/users/sign_in"},
-        method="POST",
-    )
-    if code not in (302, 303) or not loc or urllib.parse.urlsplit(loc).hostname != "authentik.lab.test":
-        raise CheckFailure("GitLab OmniAuth did not redirect denied user to authentik.lab.test")
-
+    loc = start_gitlab_oidc(jar, opener)
     denied_blocked = verify_authentik_policy_denial(
-        jar, loc, username, password, "gitlab", f"{GITLAB}/users/auth/openid_connect/callback"
+        jar, loc, username, password, "gitlab", GITLAB_CALLBACK
     )
     unauth_redirect = verify_gitlab_unauthenticated(jar)
     api_status, _, _ = open_response(opener, f"{GITLAB}/api/v4/user", headers={"Accept": "application/json"})
@@ -551,28 +572,29 @@ def _vault_start_oidc(role=""):
 def run_vault_oidc_allowed(username, password, result):
     jar = http.cookiejar.CookieJar()
     auth_url = _vault_start_oidc(role="")
-    outcome, target_url, _ = complete_authentik_oidc(jar, auth_url, username, password, stop_on_host="vault.lab.test")
-    if outcome != "stopped":
-        raise CheckFailure("Vault OIDC flow did not redirect back to vault.lab.test callback")
-    params = extract_vault_callback_params(target_url)
-    if params is None:
-        raise CheckFailure("Vault OIDC callback URL did not match port-443 callback contract")
-    state, code = params
+    _, (state, code) = complete_authentik_oidc(jar, auth_url, username, password, "vault", VAULT_CALLBACK)
     qs = urllib.parse.urlencode({"state": state, "code": code})
     cb_req = urllib.request.Request(f"{VAULT}/v1/auth/oidc/oidc/callback?{qs}", headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(NoRedirect())
     try:
-        with urllib.request.urlopen(cb_req, timeout=30, context=_ssl_context()) as resp:
+        with opener.open(cb_req, timeout=30) as resp:
+            callback_status = resp.status
             cb_doc = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as err:
-        err.read()
+        err.close()
         raise CheckFailure(f"Vault OIDC callback token exchange failed with HTTP {err.code}") from None
+    except (OSError, ValueError, http.client.HTTPException):
+        raise CheckFailure("Vault OIDC callback request failed") from None
 
-    auth = cb_doc.get("auth") or {}
-    client_token = auth.get("client_token", "")
+    auth = cb_doc.get("auth") if isinstance(cb_doc, dict) else None
+    client_token = auth.get("client_token") if isinstance(auth, dict) else None
     if not isinstance(client_token, str) or not client_token:
         raise CheckFailure("Vault OIDC token missing")
 
     try:
+        # Even an unexpected 2xx callback can issue a token that must be revoked.
+        if callback_status != 200:
+            raise CheckFailure("Unexpected Vault OIDC callback status")
         result.update(default_role_used=True, port_443_callback_used=True, token_issued=True)
         policies = auth.get("policies")
         if not vault_policies_least_privilege(policies):
@@ -582,11 +604,15 @@ def run_vault_oidc_allowed(username, password, result):
             f"{VAULT}/v1/auth/token/lookup-self",
             headers={"X-Vault-Token": client_token, "Accept": "application/json"},
         )
-        with urllib.request.urlopen(l_req, timeout=30, context=_ssl_context()) as resp:
+        with opener.open(l_req, timeout=30) as resp:
+            if resp.status != 200:
+                raise CheckFailure("Unexpected Vault lookup-self status")
             result["lookup_self_status"] = resp.status
             lookup_doc = json.loads(resp.read().decode("utf-8"))
             if not vault_policies_least_privilege((lookup_doc.get("data") or {}).get("policies")):
                 raise CheckFailure("Vault lookup-self reported unexpected policies")
+    except (OSError, ValueError, http.client.HTTPException):
+        raise CheckFailure("Vault lookup-self request failed") from None
     finally:
         try:
             r_req = urllib.request.Request(
@@ -594,8 +620,8 @@ def run_vault_oidc_allowed(username, password, result):
                 headers={"X-Vault-Token": client_token},
                 method="POST",
             )
-            with urllib.request.urlopen(r_req, timeout=30, context=_ssl_context()) as resp:
-                result["token_revoked"] = resp.status in (200, 204)
+            with opener.open(r_req, timeout=30) as resp:
+                result["token_revoked"] = resp.status == 204
         except CLEANUP_ERRORS:
             result["token_revoked"] = False
         if not result["token_revoked"]:
@@ -657,7 +683,7 @@ def run(args):
 
     nonce = secrets.token_hex(6)
     password = secrets.token_urlsafe(24)
-    authentik_pks = []
+    authentik_records = []
     gitlab_artifacts = GitLabArtifacts()
     evidence = {
         "schema": 1,
@@ -689,7 +715,7 @@ def run(args):
 
     failure = None
     try:
-        allowed_name, denied_name = create_identities(auth_token, nonce, password, authentik_pks)
+        allowed_name, denied_name = create_identities(auth_token, nonce, password, authentik_records)
 
         try:
             gitlab_artifacts.usernames.append(allowed_name)
@@ -722,7 +748,7 @@ def run(args):
     except CheckFailure as err:
         failure = failure or err
     finally:
-        ak_clean = cleanup_authentik_identities(auth_token, authentik_pks)
+        ak_clean = cleanup_authentik_identities(auth_token, authentik_records)
         gl_clean = cleanup_gitlab_artifacts(gitlab_token, gitlab_artifacts)
         evidence["gitlab_sso"]["project_cleaned"] = gl_clean
         evidence["identities_cleaned"] = ak_clean and gl_clean and evidence["vault_oidc"]["token_revoked"]
