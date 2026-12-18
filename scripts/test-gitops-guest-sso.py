@@ -8,6 +8,7 @@ only sanitized boolean/status evidence (never tokens, passwords, or cookies).
 """
 import argparse
 from datetime import datetime, timezone
+import http.client
 import http.cookiejar
 import json
 import os
@@ -87,8 +88,6 @@ def gitlab_admin_api(token, method, path):
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as err:
         err.read()
-        if err.code == 404:
-            return None
         raise CheckFailure(f"GitLab admin API {method} {path} failed with HTTP {err.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise CheckFailure(f"GitLab admin API {method} {path} could not be reached") from None
@@ -120,32 +119,44 @@ def create_identities(token, nonce, password, records):
     return created["allowed"], created["denied"]
 
 
+CLEANUP_ERRORS = (CheckFailure, ValueError, OSError, http.client.HTTPException)
+
+
 def cleanup_authentik_identities(token, pks):
     cleaned = True
     for pk in list(pks):
         try:
             authentik_api(token, "DELETE", f"/core/users/{pk}/")
-        except CheckFailure:
+        except CLEANUP_ERRORS:
             cleaned = False
     return cleaned
 
 
-def cleanup_gitlab_artifacts(admin_token, project_id, username):
+class GitLabArtifacts:
+    def __init__(self):
+        self.usernames = []
+        self.project = None
+
+
+def cleanup_gitlab_artifacts(admin_token, artifacts):
     cleaned = True
-    if project_id:
+    if artifacts.project:
         try:
-            gitlab_admin_api(admin_token, "DELETE", f"/projects/{project_id}")
-        except CheckFailure:
+            gitlab_admin_api(admin_token, "DELETE", f"/projects/{artifacts.project}")
+        except CLEANUP_ERRORS:
             cleaned = False
-    if username:
+    for username in artifacts.usernames:
         try:
             users = gitlab_admin_api(admin_token, "GET", f"/users?username={urllib.parse.quote(username)}")
-            if isinstance(users, list):
-                for user in users:
-                    uid = user.get("id")
-                    if uid and user.get("username") == username:
-                        gitlab_admin_api(admin_token, "DELETE", f"/users/{uid}?hard_delete=true")
-        except CheckFailure:
+            if users == []:
+                continue
+            if not isinstance(users, list) or len(users) != 1 or not isinstance(users[0], dict):
+                raise CheckFailure("GitLab fixture lookup returned an ambiguous result")
+            uid = users[0].get("id")
+            if users[0].get("username") != username or type(uid) is not int or uid <= 0:
+                raise CheckFailure("GitLab fixture lookup did not identify the expected user")
+            gitlab_admin_api(admin_token, "DELETE", f"/users/{uid}?hard_delete=true")
+        except CLEANUP_ERRORS:
             cleaned = False
     return cleaned
 
@@ -318,7 +329,7 @@ def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=Non
     raise CheckFailure("OIDC redirect loop exceeded limit")
 
 
-def run_gitlab_sso_allowed(username, password, nonce):
+def run_gitlab_sso_allowed(username, password, nonce, artifacts):
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     status, _, body = open_response(opener, f"{GITLAB}/users/sign_in")
@@ -357,6 +368,8 @@ def run_gitlab_sso_allowed(username, password, nonce):
 
     # Create a disposable project and commit a file using ONLY the SSO browser session (zero PATs).
     proj_name = f"sso-proof-{nonce}"
+    # A lost POST response can still leave a project at this exact namespace and path.
+    artifacts.project = urllib.parse.quote(f"{username}/{proj_name}", safe="")
     p_status, _, p_body = open_response(
         opener,
         f"{GITLAB}/api/v4/projects",
@@ -366,9 +379,14 @@ def run_gitlab_sso_allowed(username, password, nonce):
     )
     if p_status != 201:
         raise CheckFailure(f"GitLab SSO user could not create disposable project (HTTP {p_status})")
-    project_id = json.loads(p_body.decode("utf-8")).get("id")
-    if not project_id:
+    try:
+        project = json.loads(p_body)
+    except ValueError:
+        raise CheckFailure("GitLab project creation returned an invalid response") from None
+    project_id = project.get("id") if isinstance(project, dict) else None
+    if type(project_id) is not int or project_id <= 0:
         raise CheckFailure("GitLab project creation returned no project ID")
+    artifacts.project = project_id
 
     proof_content = f"gitlab-sso-verified:{nonce}\n"
     f_status, _, _ = open_response(
@@ -391,8 +409,6 @@ def run_gitlab_sso_allowed(username, password, nonce):
     )
     if r_status != 200 or r_body.decode("utf-8", errors="replace") != proof_content:
         raise CheckFailure("GitLab SSO committed file could not be verified")
-
-    return project_id
 
 
 def run_gitlab_sso_denied(username, password):
@@ -443,7 +459,7 @@ def _vault_start_oidc(role=""):
     return auth_url
 
 
-def run_vault_oidc_allowed(username, password):
+def run_vault_oidc_allowed(username, password, result):
     jar = http.cookiejar.CookieJar()
     auth_url = _vault_start_oidc(role="")
     outcome, target_url, _ = complete_authentik_oidc(jar, auth_url, username, password, stop_on_host="vault.lab.test")
@@ -464,19 +480,21 @@ def run_vault_oidc_allowed(username, password):
 
     auth = cb_doc.get("auth") or {}
     client_token = auth.get("client_token", "")
-    policies = auth.get("policies")
-    if not client_token or not vault_policies_least_privilege(policies):
-        raise CheckFailure("Vault OIDC token missing or violated least-privilege default policy")
+    if not isinstance(client_token, str) or not client_token:
+        raise CheckFailure("Vault OIDC token missing")
 
-    lookup_status = 0
-    revoked = False
     try:
+        result.update(default_role_used=True, port_443_callback_used=True, token_issued=True)
+        policies = auth.get("policies")
+        if not vault_policies_least_privilege(policies):
+            raise CheckFailure("Vault OIDC token violated least-privilege default policy")
+        result["policies"] = policies
         l_req = urllib.request.Request(
             f"{VAULT}/v1/auth/token/lookup-self",
             headers={"X-Vault-Token": client_token, "Accept": "application/json"},
         )
         with urllib.request.urlopen(l_req, timeout=30, context=_ssl_context()) as resp:
-            lookup_status = resp.status
+            result["lookup_self_status"] = resp.status
             lookup_doc = json.loads(resp.read().decode("utf-8"))
             if not vault_policies_least_privilege((lookup_doc.get("data") or {}).get("policies")):
                 raise CheckFailure("Vault lookup-self reported unexpected policies")
@@ -488,18 +506,11 @@ def run_vault_oidc_allowed(username, password):
                 method="POST",
             )
             with urllib.request.urlopen(r_req, timeout=30, context=_ssl_context()) as resp:
-                revoked = resp.status in (200, 204)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
-            revoked = False
-
-    return {
-        "default_role_used": True,
-        "port_443_callback_used": True,
-        "token_issued": True,
-        "policies": policies,
-        "lookup_self_status": lookup_status,
-        "token_revoked": revoked,
-    }
+                result["token_revoked"] = resp.status in (200, 204)
+        except CLEANUP_ERRORS:
+            result["token_revoked"] = False
+        if not result["token_revoked"]:
+            raise CheckFailure("Vault OIDC token revocation failed") from None
 
 
 def run_vault_oidc_denied(username, password):
@@ -561,8 +572,7 @@ def run(args):
     nonce = secrets.token_hex(6)
     password = secrets.token_urlsafe(24)
     authentik_pks = []
-    gitlab_project_id = None
-    allowed_name = ""
+    gitlab_artifacts = GitLabArtifacts()
     evidence = {
         "schema": 1,
         "test": "installed-gitlab-and-vault-oidc-sso",
@@ -596,13 +606,15 @@ def run(args):
         allowed_name, denied_name = create_identities(auth_token, nonce, password, authentik_pks)
 
         try:
-            gitlab_project_id = run_gitlab_sso_allowed(allowed_name, password, nonce)
+            gitlab_artifacts.usernames.append(allowed_name)
+            run_gitlab_sso_allowed(allowed_name, password, nonce, gitlab_artifacts)
             evidence["gitlab_sso"].update({
                 "allowed_logged_in": True,
                 "repo_created": True,
                 "file_committed": True,
                 "file_verified": True,
             })
+            gitlab_artifacts.usernames.append(denied_name)
             if run_gitlab_sso_denied(denied_name, password):
                 evidence["gitlab_sso"].update({
                     "denied_blocked": True,
@@ -614,8 +626,7 @@ def run(args):
             failure = failure or err
 
         try:
-            vault_res = run_vault_oidc_allowed(allowed_name, password)
-            evidence["vault_oidc"].update(vault_res)
+            run_vault_oidc_allowed(allowed_name, password, evidence["vault_oidc"])
             if run_vault_oidc_denied(denied_name, password):
                 evidence["vault_oidc"]["denied_blocked"] = True
             else:
@@ -626,9 +637,9 @@ def run(args):
         failure = failure or err
     finally:
         ak_clean = cleanup_authentik_identities(auth_token, authentik_pks)
-        gl_clean = cleanup_gitlab_artifacts(gitlab_token, gitlab_project_id, allowed_name)
+        gl_clean = cleanup_gitlab_artifacts(gitlab_token, gitlab_artifacts)
         evidence["gitlab_sso"]["project_cleaned"] = gl_clean
-        evidence["identities_cleaned"] = ak_clean and gl_clean
+        evidence["identities_cleaned"] = ak_clean and gl_clean and evidence["vault_oidc"]["token_revoked"]
         if failure is None and gitlab_sso_passed(evidence) and vault_oidc_passed(evidence):
             evidence["status"] = "PASS"
         write_evidence(args.evidence, evidence)

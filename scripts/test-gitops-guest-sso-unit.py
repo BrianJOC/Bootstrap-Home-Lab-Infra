@@ -1,4 +1,6 @@
 """Unit tests for scripts/test-gitops-guest-sso.py without mutating a live guest."""
+from argparse import Namespace
+import http.client
 import http.cookiejar
 import importlib.util
 import io
@@ -166,6 +168,137 @@ class GuestSSOUnitTests(unittest.TestCase):
         uncleaned["identities_cleaned"] = False
         self.assertFalse(sso.gitlab_sso_passed(uncleaned))
         self.assertFalse(sso.vault_oidc_passed(uncleaned))
+
+
+class GuestSSOCleanupTests(unittest.TestCase):
+    def setUp(self):
+        def stub(name, **kwargs):
+            return self.enterContext(patch.object(sso, name, **kwargs))
+
+        self.args = Namespace(source_fingerprint="a" * 64, attempt_id="b" * 32, evidence="unused")
+        stub("require_guest")
+        self.enterContext(patch.object(Path, "read_text", return_value="synthetic"))
+        self.enterContext(patch.object(sso.secrets, "token_hex", return_value="abc123"))
+        self.write = stub("write_evidence")
+        self.auth_responses = [
+            {"results": [{"name": "adults", "pk": "adults-pk"}]},
+            {"pk": 11}, None, {"pk": 12}, None, None, None,
+        ]
+        self.auth = stub("authentik_api", side_effect=self.auth_responses)
+        self.allowed = "sso-gate-allowed-abc123"
+        self.denied = "sso-gate-denied-abc123"
+        self.users = {self.allowed: [{"id": 21, "username": self.allowed}], self.denied: []}
+        self.fail_delete = None
+
+        def gitlab_admin(token, method, path):
+            if method == "GET":
+                return self.users[path.removeprefix("/users?username=")]
+            if path == self.fail_delete:
+                raise sso.CheckFailure("cleanup rejected")
+
+        self.admin = stub("gitlab_admin_api", side_effect=gitlab_admin)
+        csrf = b'<meta name="csrf-token" content="csrf">'
+        self.responses = [
+            (200, "", csrf + b"/users/auth/openid_connect"),
+            (200, "", json.dumps({"username": self.allowed}).encode()),
+            (201, "", b'{"id": 31}'),
+            (201, "", b""),
+            (200, "", b"gitlab-sso-verified:abc123\n"),
+        ]
+        stub("open_response", side_effect=lambda *args, **kwargs: self.responses.pop(0))
+        stub("open_no_redirect", return_value=(302, "", sso.AUTHENTIK + "/application/o/authorize/", b""))
+        stub("complete_authentik_oidc", side_effect=[
+            ("landed", sso.GITLAB + "/", csrf),
+            ("stopped", sso.VAULT_CALLBACK + "?state=stub&code=stub", b""),
+        ])
+        self.gitlab_denied = stub("run_gitlab_sso_denied", return_value=True)
+        stub("_vault_start_oidc", return_value=sso.AUTHENTIK)
+        stub("run_vault_oidc_denied", return_value=True)
+        stub("_ssl_context")
+        self.policies = ["default"]
+        self.revocation_error = False
+
+        def vault(req, **kwargs):
+            if "/oidc/callback?" in req.full_url:
+                body = {"auth": {"client_token": "fixture-token", "policies": self.policies}}
+            elif req.full_url.endswith("/lookup-self"):
+                body = {"data": {"policies": ["default"]}}
+            else:
+                self.assertEqual(req.full_url, sso.VAULT + "/v1/auth/token/revoke-self")
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.get_header("X-vault-token"), "fixture-token")
+                if self.revocation_error:
+                    raise urllib.error.URLError("unreachable")
+                body = {}
+            response = io.BytesIO(json.dumps(body).encode())
+            response.status = 200
+            return response
+
+        self.vault = self.enterContext(patch.object(sso.urllib.request, "urlopen", side_effect=vault))
+
+    def exercise(self, expected="FAIL"):
+        if expected == "PASS":
+            sso.run(self.args)
+        else:
+            with self.assertRaises(sso.CheckFailure):
+                sso.run(self.args)
+        evidence = self.write.call_args.args[1]
+        self.assertEqual(evidence["status"], expected)
+        self.assertNotIn("fixture-token", json.dumps(evidence))
+        self.assertEqual([c.args[2] for c in self.auth.call_args_list if c.args[1] == "DELETE"],
+                         ["/core/users/11/", "/core/users/12/"])
+        self.deleted = [c.args[2] for c in self.admin.call_args_list if c.args[1] == "DELETE"]
+        return evidence
+
+    def test_success_cleans_all_fixtures(self):
+        evidence = self.exercise("PASS")
+        self.assertTrue(evidence["identities_cleaned"])
+        self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
+        self.assertTrue(evidence["vault_oidc"]["token_revoked"])
+
+    def test_excess_privilege_still_revokes_token(self):
+        self.policies.append("admin")
+        evidence = self.exercise()
+        self.assertTrue(self.vault.call_args.args[0].full_url.endswith("/revoke-self"))
+        self.assertTrue(evidence["vault_oidc"]["token_issued"])
+        self.assertTrue(evidence["vault_oidc"]["token_revoked"])
+        self.assertNotIn("admin", json.dumps(evidence))
+
+    def test_revocation_failure_fails_cleanup(self):
+        self.revocation_error = True
+        evidence = self.exercise()
+        self.assertFalse(evidence["identities_cleaned"])
+        self.assertFalse(evidence["vault_oidc"]["token_revoked"])
+
+    def test_failed_commit_still_deletes_created_project(self):
+        self.responses[3] = (403, "", b"")
+        self.exercise()
+        self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
+
+    def test_missing_project_id_uses_exact_fixture_path(self):
+        self.responses[2] = (201, "", b"{}")
+        self.exercise()
+        self.assertIn("/projects/sso-gate-allowed-abc123%2Fsso-proof-abc123", self.deleted)
+
+    def test_accidental_denied_login_and_failed_deletion_continue_cleanup(self):
+        self.gitlab_denied.return_value = False
+        self.users[self.denied] = [{"id": 22, "username": self.denied}]
+        self.fail_delete = "/users/21?hard_delete=true"
+        evidence = self.exercise()
+        self.assertFalse(evidence["identities_cleaned"])
+        self.assertIn("/users/22?hard_delete=true", self.deleted)
+
+    def test_ambiguous_lookup_fails_closed_without_deleting_unrelated_user(self):
+        self.users[self.allowed] = [{"id": 23, "username": "unrelated"}]
+        evidence = self.exercise()
+        self.assertFalse(evidence["gitlab_sso"]["project_cleaned"])
+        self.assertEqual(self.deleted, ["/projects/31"])
+
+    def test_truncated_authentik_cleanup_response_does_not_skip_gitlab(self):
+        self.auth_responses[-2] = http.client.IncompleteRead(b"")
+        evidence = self.exercise()
+        self.assertFalse(evidence["identities_cleaned"])
+        self.assertEqual(self.deleted, ["/projects/31", "/users/21?hard_delete=true"])
 
 
 if __name__ == "__main__":
