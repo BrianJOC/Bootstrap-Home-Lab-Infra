@@ -11,6 +11,7 @@ terraform {
 resource "vault_jwt_auth_backend" "oidc" {
   path               = "oidc"
   type               = "oidc"
+  default_role       = "default"
   oidc_discovery_url = "https://authentik.${var.internal_domain}/application/o/vault/"
   oidc_client_id     = var.oidc_client_id
   oidc_client_secret = var.oidc_client_secret
@@ -30,7 +31,7 @@ resource "vault_jwt_auth_backend_role" "default" {
   token_policies = ["default"]
 
   bound_audiences       = [var.oidc_client_id]
-  allowed_redirect_uris = ["https://vault.${var.internal_domain}:8200/ui/vault/auth/oidc/oidc/callback"]
+  allowed_redirect_uris = ["https://vault.${var.internal_domain}/ui/vault/auth/oidc/oidc/callback"]
   user_claim            = "sub"
   role_type             = "oidc"
 }

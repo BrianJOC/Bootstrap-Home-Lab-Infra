@@ -1,118 +1,95 @@
 # Repeatable experimental release check
 
-This is the short feedback loop for the no-backup, GitLab-managed web-service
-release. It targets **only the repository's disposable ARM64 Ubuntu QEMU guest**.
-It does not deploy to a real Raspberry Pi or change your home network.
+Run this no-backup GitLab web-service check only on the repository's disposable
+ARM64 Ubuntu QEMU guest with synthetic credentials. **READY: YES** requires
+all 14 experimental gates to pass. The separate `raspberry-pi` gate stays
+`MISSING_TEST` and `physical_ready` stays false. QEMU cannot certify physical
+hardware or disaster recovery.
 
-> October 13 review: source implementation has advanced beyond the initial
-> runner described below. Installed-Authentik, interrupted-reconcile and
-> seed-source scripts now exist, and the runner declares their gates plus a
-> fresh-install gate. Its fixture tests and evidence wiring remain incomplete;
-> `verify` omits the merge script's required source fingerprint, and the new
-> evidence gates are not recorded. Treat this document's missing-test table as
-> the original contract, not a current inventory. Follow the
-> [restart checklist](../reports/restart-review-2026-10-13.md) before using it
-> to claim completion. Experimental QEMU `ready` and physical `physical_ready`
-> are now separate verdicts; no current combined pass exists.
+## Run the checks
 
-## Commands
-
-Use the existing Hermit environment from the repository root:
+From the repository root, run these Hermit commands in order. Finish source
+edits first, including changes under `docs/`. For fresh-install evidence,
+let standup create the guest as described [below](#standup-and-retries).
 
 ```sh
-bin/just release-status     # quick current guest probe + overall YES/NO
-bin/just release-source     # source, fixture, generated-project and gateway tests
-bin/just release-standup    # start mocks, create/resume test VM, sync source, bootstrap
-bin/just release-verify     # real guest GitLab deploy/rerun/removal acceptance
+bin/just release-source     # local prerequisites and tests
+bin/just release-standup    # start mocks, create or resume the VM, sync and bootstrap
+bin/just release-verify     # check the seed, SSO and GitLab lifecycle
+bin/just release-status     # probe the guest and report overall readiness
 ```
 
-Run source → standup → verify → status for the complete available sequence.
-Fix the first failing gate and repeat its command. `release-status` is read-only
-on the guest; it writes local evidence. The standup and verification commands
-mutate only disposable infrastructure with synthetic credentials.
+Codex can use the [scoped helper](development-permissions.md#scoped-execution)
+with each task name.
 
-For Codex, all four are available through the previously approved entry point:
+Read `logs/release-check/result.json`. Each action exits 0 if its own steps
+passed (`command_passed`). Only `release-status` exits 0 based on overall
+`ready`. It runs a read-only guest probe and uses saved results for other
+gates. Missing evidence blocks readiness. There is no manual override.
+A failed action or negative status exits 1. A runner error exits 2.
+Inspect the first failing step in the local mode-0600 logs under
+`logs/release-check/`. Redact before sharing and keep raw logs out of Git.
 
-```sh
-/Users/brian/src/bootstrap-home-infra/bin/python /Users/brian/src/bootstrap-home-infra/scripts/dev-authorized.py task release-status
-```
+## Required gates
 
-Replace the final task name for the other commands. No new general shell or
-network permission is needed; managed application policy still applies.
-
-## Results and exit codes
-
-Every completed run writes `logs/release-check/result.json` containing `ready`,
-`command_passed`, the source-content fingerprint and individual check results.
-`status` exits **0 only for overall YES**, otherwise 1. The other commands exit
-0 when their own sequence passed, 1 when it failed. An internal runner error
-exits 2. A passing `source` command is not a deployment-ready verdict.
-
-Results use `PASS`, `FAIL`, `NOT_RUN`, `RUNNING`, `STALE`, and `MISSING_TEST`. Failed
-commands point to separate mode-0600 logs under the ignored
-`logs/release-check/` directory. The short output shows only fixed diagnostic
-categories and stage names; detailed command logs stay local and must be
-reviewed/redacted before sharing. No raw log is committed as release evidence.
-
-Source changes invalidate earlier recorded passes. Guest replacement or reboot
-invalidates bootstrap/lifecycle evidence. `status` probes runtime again; saved
-component checks display their prior timestamps in JSON. An unfinished
-acceptance lifecycle resumes its saved MR/pipeline progress; invoking `verify`
-after a successful lifecycle starts a new one. Missing coverage never counts as
-a pass, and there is no manual “mark passed” option.
-
-## What is tested and what must still be implemented
-
-| Gate | Check and pass condition | Current automation |
+| Gate | Command | Pass condition |
 | --- | --- | --- |
-| Source | Go tests/build/vet, formatting/conflicts, Ansible syntax/lint, Terraform validation | Executable |
-| Fixture reliability | Wrong-SHA plans rejected; main pipeline recovery; stale checkpoint invalidation; verifier cannot turn missing coverage green | Executable unit tests |
-| Generated project | Generated source/toolchain/chart validation; real Terraform fresh/no-change/interrupted state lifecycle | Executable component tests |
-| Gateway | Real OAuth2 Proxy admits allowed synthetic OIDC group and denies another | Executable component test |
-| Runtime | ARM64 Ubuntu, backups and controller recovery disabled, k3s API ready, GitOps marker/helper present | Executable quick probe |
-| Standup | Bootstrap finishes successfully using the fixed disposable configuration | Executable, bounded to three hours |
-| GitLab lifecycle | Current-SHA MR plan → merge → successful main reconcile → DNS/TLS/app/core-host checks → no-change → reviewed removal → no-change | Executable, bounded to four hours total |
-| Installed identity | Actual Authentik users in allowed/denied groups log in through the deployed gateway; expected allow/deny responses | **Missing test**; mock OIDC and redirects do not satisfy this |
-| Full interruption | Interrupt actual bootstrap/CI at defined checkpoints, rerun, verify stable credentials/state and eventual convergence | **Missing test**; Terraform-only interruption does not satisfy this |
-| Clean current source | Fresh guest finishes the whole journey; seeded GitLab code is compared to the intended current source | **Missing test**; copying scripts to an old guest does not update or validate its seeded GitLab code |
-| Raspberry Pi | Supported 64-bit Ubuntu boots on the actual Pi; kernel/cgroups/storage/memory and the complete CI workload pass | **Missing hardware evidence**; QEMU ARM64 cannot certify this |
+| `doctor` | source | Local source prerequisites are available. |
+| `fixture-tests` | source | Runner, authorization, merge and identity regression tests pass. |
+| `source` | source | Formatting, conflicts, Go tests/build/vet, Ansible syntax/lint and Terraform validation pass. |
+| `generated` | source | Generated project and charts validate. Terraform completes fresh, unchanged and interrupted runs. |
+| `gateway` | source | OAuth2 Proxy admits and denies the expected synthetic OIDC groups. |
+| `guest` | standup, verify, status | ARM64 Ubuntu has backups and controller recovery disabled, k3s ready and the GitOps marker and helper installed. |
+| `bootstrap` | standup | Full bootstrap succeeds on this guest. |
+| `fresh-install` | standup | Bootstrap and the guest probe succeed on a fresh overlay created by standup from the base image. |
+| `seed-source-binding` | verify | Seeded GitLab files match the synchronized source at the recorded main commit. |
+| `gitlab-sso` | verify | The allowed user signs in via OmniAuth, creates a disposable project, commits and reads back a file. The denied user gets no session. Cleanup removes the project. |
+| `vault-oidc` | verify | The allowed user gets a token via the default role and port 443 callback. Policies equal `["default"]`, `lookup-self` returns 200 and the verifier revokes the token. The denied user gets no code or token. |
+| `merge-lifecycle` | verify | Current-SHA MR plan, merge, protected-main deploy, DNS/TLS/app and core-host checks, unchanged rerun, reviewed removal and final unchanged rerun succeed. |
+| `authentik-login` | verify | For the deployed commit, the allowed user reaches the app (200), the denied user is blocked and test identities are removed. |
+| `full-resume` | verify | After an observed interruption, a different pipeline reconciles the same commit with Terraform state and private values preserved. |
 
-The four missing gates are explicit entries in `scripts/release-check.py`.
-Replace each with a real executable assertion when implemented. This first
-runner will intentionally continue to report **NO** even if every currently
-implemented check passes. That exposes the remaining work instead of hiding it
-behind a green partial test suite. Backups are deliberately excluded from this
-experimental profile; this is not disaster-recovery certification.
+Both SSO gates require the installed Authentik to admit a temporary `adults`
+member and explicitly deny a non-member. If the guest SSO command fails,
+both gates fail and verification stops before the merge. On success the
+runner checks the guest's `logs/release-check/sso-evidence.json` for schema 1,
+`status` of `PASS`, `identities_cleaned: true` and the outcomes above.
+The `source_fingerprint`, `fixture` (machine and boot IDs) and runner-generated
+`attempt_id` must match this attempt. Mock logins and prior evidence cannot
+satisfy these checks.
 
-## Standup behavior and prerequisites
+## Standup and retries
 
-The integration doctor requires Docker, QEMU, the existing base image and test
-SSH key. If setup is missing, its log names the prerequisite and command; the
-runner does not silently replace keys or rebuild the base image. SSH must trust
-the fixed guest identity; changed keys fail closed under the accepted
-[SSH trust contract](ssh-host-trust.md).
+The integration doctor checks Docker, QEMU, the base image and the test SSH
+key. It never replaces keys or rebuilds the image. Changed SSH host keys fail
+closed. Follow the
+[SSH trust contract](ssh-host-trust.md) before retrying. Standup starts mock
+ACME/Cloudflare services and syncs declared source and the fixed test key.
+It excludes real `.env`, controller and Terraform state, and user keys.
 
-Standup starts mock ACME/Cloudflare services, resumes an existing snapshot when
-the VM is stopped, or starts a fresh overlay when none exists. It never invokes
-`vm-down` or deletes the current snapshot. It transfers declared source and only
-the fixed test SSH key; real `.env`, controller state, Terraform state and user
-keys are excluded. Extraction uses Python's safe tar data filter. Source sync
-is an update, not a clean mirror, another reason clean-source proof is separate.
+- **Fresh install.** With the VM stopped, preserve any existing
+  `test/images/run-snapshot.qcow2` by archiving it outside the active path
+  before standup. Otherwise standup resumes the snapshot. It never invokes
+  `vm-down` or deletes the snapshot. Syncing files to an existing installation
+  cannot establish a fresh install.
+- **Source change.** The runner fingerprints declared paths, file modes and
+  contents, including eligible untracked files. Changes during a command mark
+  passes `STALE`. A different fingerprint on the next run clears saved passes
+  and the checkpoint. Repeat the full sequence with a fresh overlay.
+- **Guest replacement or reboot.** A changed machine or boot ID invalidates
+  prior bootstrap, fresh-install and verification evidence and the checkpoint.
+  Repeat standup on a fresh overlay, then verify and status.
+- **Interrupted run with unchanged source and guest.** Retry the failed
+  command. Standup checks completed stages. GitLab jobs may continue after
+  timeout, so inspect saved job IDs. Verify repeats seed and SSO checks with
+  a new SSO attempt ID and resumes the unfinished MR/pipeline checkpoint.
+  After a successful lifecycle, verify starts a new one.
 
-Bootstrap checks already-completed stages and runs missing stages. Dependency
-setup is cached against its inputs rather than clearing the Python environment
-on every retry. The k3s download retains checksum verification with bounded
-timeouts/retries. Local and guest deadlines bound the commands; local and guest
-locks reject concurrent bootstrap runs. GitLab jobs already submitted may
-continue after the host verifier times out: inspect their saved IDs, then resume
-instead of starting another bootstrap.
-
-For a targeted diagnostic retry using the same fixture:
+For a targeted diagnostic retry on the same guest, use the scoped helper.
 
 ```sh
 /Users/brian/src/bootstrap-home-infra/bin/python /Users/brian/src/bootstrap-home-infra/scripts/dev-authorized.py guest 'cd /home/ansible/bootstrap-gitops-test && bash scripts/test-gitops-guest-bootstrap.sh --stage k3s'
 ```
 
-Finish with the full standup command so later stages also run. A targeted stage
-pass alone is not completion evidence. Once the missing gates are executable,
-the same loop can become the release gate without repeating a general audit.
+Run the full `release-standup` afterward. A single stage cannot establish
+bootstrap completion.

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -728,5 +729,88 @@ func TestLoadEmptyServicesMarshalsAsJSONArray(t *testing.T) {
 	}
 	if string(raw) != `{"gitops_services":[]}` {
 		t.Fatalf("marshaled gitops_services = %s, want {\"gitops_services\":[]}", string(raw))
+	}
+}
+
+func TestVaultOIDCUsesPort443AndGitLabTrustsCustomACMECA(t *testing.T) {
+	project := seededProject(t)
+
+	// Seeded bootstrap-authentik.tfvars.json must register Vault OIDC on Nginx port 443 (no :8200 or localhost:8250).
+	authRaw, err := os.ReadFile(filepath.Join(project, "platform", "bootstrap-authentik.tfvars.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authVars struct {
+		Services []struct {
+			Name        string   `json:"name"`
+			RedirectURI string   `json:"redirect_uri"`
+			Groups      []string `json:"groups"`
+		} `json:"services"`
+	}
+	if err := json.Unmarshal(authRaw, &authVars); err != nil {
+		t.Fatal(err)
+	}
+	wantVaultURI := "https://vault.home.example.com/ui/vault/auth/oidc/oidc/callback"
+	var foundVault bool
+	for _, svc := range authVars.Services {
+		if svc.Name == "vault" {
+			foundVault = true
+			if svc.RedirectURI != wantVaultURI {
+				t.Fatalf("seeded Authentik vault redirect_uri = %q, want %q", svc.RedirectURI, wantVaultURI)
+			}
+		}
+	}
+	if !foundVault {
+		t.Fatal("seeded Authentik services missing vault entry")
+	}
+
+	// Internal vault_address remains on :8200.
+	vaultRaw, err := os.ReadFile(filepath.Join(project, "platform", "bootstrap-vault.tfvars.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(vaultRaw), `"https://vault.home.example.com:8200"`) {
+		t.Fatalf("internal vault_address changed unexpectedly: %s", string(vaultRaw))
+	}
+
+	// terraform/modules/vault-oidc/main.tf must set default_role, least-privilege default policy, and port-443 callback only.
+	tfRaw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "vault-oidc", "main.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tfText := string(tfRaw)
+	// In terraform fmt output, only the resource's closing brace starts in column one.
+	uncommented := regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(tfText, "")
+	backend := regexp.MustCompile(`(?ms)^resource "vault_jwt_auth_backend" "oidc" \{.*?^\}`).FindString(uncommented)
+	if !regexp.MustCompile(`(?m)^  default_role[ \t]*=[ \t]*"default"[ \t]*$`).MatchString(backend) {
+		t.Fatal(`vault_jwt_auth_backend.oidc must set default_role = "default"`)
+	}
+	for _, want := range []string{
+		`token_policies = ["default"]`,
+		`"https://vault.${var.internal_domain}/ui/vault/auth/oidc/oidc/callback"`,
+	} {
+		if !strings.Contains(tfText, want) {
+			t.Fatalf("terraform/modules/vault-oidc/main.tf missing %q", want)
+		}
+	}
+	for _, forbid := range []string{":8200/ui/vault", "localhost:8250"} {
+		if strings.Contains(tfText, forbid) {
+			t.Fatalf("terraform/modules/vault-oidc/main.tf must not contain %q", forbid)
+		}
+	}
+
+	// ansible/roles/gitlab_install/tasks/reconcile.yml must sync custom ACME CAs into /etc/gitlab/trusted-certs/.
+	recRaw, err := os.ReadFile(filepath.Join("..", "..", "ansible", "roles", "gitlab_install", "tasks", "reconcile.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recText := string(recRaw)
+	for _, want := range []string{"/trusted-certs", "acme-test*.crt"} {
+		if !strings.Contains(recText, want) {
+			t.Fatalf("ansible/roles/gitlab_install/tasks/reconcile.yml missing %q", want)
+		}
+	}
+	if strings.Contains(recText, "verify_ssl: false") {
+		t.Fatal("ansible/roles/gitlab_install/tasks/reconcile.yml must never disable TLS verification")
 	}
 }

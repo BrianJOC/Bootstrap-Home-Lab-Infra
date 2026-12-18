@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -48,6 +49,8 @@ GATES = {
     "authentik-login": "Installed Authentik permits an allowed user and denies another",
     "full-resume": "Interrupted protected-main reconcile resumes with Terraform state and private values preserved",
     "seed-source-binding": "GitLab seed matches source files synchronized for this bootstrap",
+    "gitlab-sso": "Human GitLab OmniAuth login via Authentik completes repo/file creation and denies unauthorized users",
+    "vault-oidc": "Human Vault OIDC login via Authentik issues a least-privilege default token on port 443 and denies unauthorized users",
 }
 HARDWARE_GATE = "raspberry-pi"
 EVIDENCE_PREFIX = "RELEASE_EVIDENCE:"
@@ -300,6 +303,8 @@ def probe(runner, completed_bootstrap=False):
                 runner.state["gates"].pop("authentik-login", None)
                 runner.state["gates"].pop("full-resume", None)
                 runner.state["gates"].pop("seed-source-binding", None)
+                runner.state["gates"].pop("gitlab-sso", None)
+                runner.state["gates"].pop("vault-oidc", None)
                 runner.state.pop("acceptance_checkpoint", None)
                 runner.state["fresh_install_candidate"] = False
                 if not completed_bootstrap:
@@ -737,6 +742,77 @@ print('RELEASE_EVIDENCE:'+json.dumps({'checkpoint':checkpoint,'authentik':auth,'
 '''
 
 
+SSO_EVIDENCE_READER = r'''import json,pathlib
+root=pathlib.Path('/home/ansible/bootstrap-gitops-test')
+sso=json.loads((root/'logs/release-check/sso-evidence.json').read_text())
+identity=pathlib.Path('/etc/machine-id').read_text().strip()+':'+pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+print('RELEASE_EVIDENCE:'+json.dumps({'sso':sso,'fixture':identity},sort_keys=True))
+'''
+
+
+def verify_sso_evidence(value, source, fixture, attempt_id):
+    if not isinstance(value, dict):
+        return {
+            "gitlab-sso": (False, "GitLab SSO evidence is absent or unreadable"),
+            "vault-oidc": (False, "Vault OIDC evidence is absent or unreadable"),
+        }
+    sso = value.get("sso")
+    current = (
+        isinstance(fixture, str) and bool(fixture)
+        and value.get("fixture") == fixture
+        and isinstance(sso, dict)
+        and sso.get("schema") == 1
+        and sso.get("status") == "PASS"
+        and sso.get("fixture") == fixture
+        and isinstance(attempt_id, str) and re.fullmatch(r"[0-9a-f]{32}", attempt_id) is not None
+        and sso.get("attempt_id") == attempt_id
+        and isinstance(source, str) and re.fullmatch(r"[0-9a-f]{64}", source) is not None
+        and sso.get("source_fingerprint") == source
+        and sso.get("identities_cleaned") is True
+    )
+    g = sso.get("gitlab_sso") if isinstance(sso, dict) else None
+    v = sso.get("vault_oidc") if isinstance(sso, dict) else None
+    gitlab_ok = (
+        current
+        and isinstance(g, dict)
+        and all(g.get(k) is True for k in (
+            "allowed_logged_in",
+            "repo_created",
+            "file_committed",
+            "file_verified",
+            "denied_blocked",
+            "denied_unauthenticated",
+            "project_cleaned",
+        ))
+    )
+    vault_ok = (
+        current
+        and isinstance(v, dict)
+        and all(v.get(k) is True for k in (
+            "default_role_used",
+            "port_443_callback_used",
+            "token_issued",
+            "token_revoked",
+            "denied_blocked",
+        ))
+        and v.get("lookup_self_status") == 200
+        and isinstance(v.get("policies"), list)
+        and v.get("policies") == ["default"]
+    )
+    return {
+        "gitlab-sso": (
+            gitlab_ok,
+            "GitLab Authentik OmniAuth login, repo/file creation, and denial verified"
+            if gitlab_ok else "GitLab SSO evidence is failed, stale, or bound to another source/fixture",
+        ),
+        "vault-oidc": (
+            vault_ok,
+            "Vault port-443 OIDC default-role login, least-privilege default policy, and denial verified"
+            if vault_ok else "Vault OIDC evidence is failed, stale, or bound to another source/fixture",
+        ),
+    }
+
+
 def verify_seed_evidence(value, source, fixture):
     if not isinstance(value, dict):
         return False, "seed source evidence is absent or unreadable"
@@ -872,7 +948,7 @@ def verify(runner):
     if new_lifecycle:
         runner.state["acceptance_checkpoint"] = f"logs/release-acceptance-{time.time_ns()}.json"
         write_json(OUT / "state.json", runner.state)
-    for name in ("seed-source-binding", "merge-lifecycle", "authentik-login", "full-resume"):
+    for name in ("seed-source-binding", "gitlab-sso", "vault-oidc", "merge-lifecycle", "authentik-login", "full-resume"):
         runner.record(name, "NOT_RUN", "verification attempt has not collected current evidence")
 
     if not probe(runner):
@@ -907,6 +983,25 @@ def verify(runner):
     runner.record("seed-source-binding", "PASS" if seed_ok else "FAIL",
                   f"{seed_detail}; checkpoint {Path(checkpoint).name}")
     if not seed_ok:
+        return False
+
+    runner.record("gitlab-sso", "RUNNING", "verifying live GitLab OmniAuth SSO and repo/file flow")
+    runner.record("vault-oidc", "RUNNING", "verifying live Vault port-443 OIDC default-role flow")
+    attempt_id = secrets.token_hex(16)
+    sso_command = (
+        f"cd {dev.GUEST_ROOT} && .venv/bin/python scripts/test-gitops-guest-sso.py"
+        " --source-fingerprint " + shlex.quote(runner.state["source"])
+        + " --attempt-id " + shlex.quote(attempt_id)
+    )
+    if not runner.guest("sso-test", sso_command, 300):
+        for name in ("gitlab-sso", "vault-oidc"):
+            runner.record(name, "FAIL", "SSO verification command failed")
+        return False
+    sso_value = guest_json(runner, "sso-evidence", SSO_EVIDENCE_READER)
+    sso_results = verify_sso_evidence(sso_value, runner.state["source"], fixture, attempt_id)
+    for name, (passed, detail) in sso_results.items():
+        runner.record(name, "PASS" if passed else "FAIL", detail)
+    if not all(passed for passed, _ in sso_results.values()):
         return False
 
     command = (f"cd {dev.GUEST_ROOT} && .venv/bin/python scripts/test-gitops-guest-merge.py"

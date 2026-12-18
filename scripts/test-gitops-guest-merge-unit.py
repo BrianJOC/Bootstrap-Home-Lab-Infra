@@ -38,6 +38,38 @@ class FakeGitLab:
 
 
 class PlanTests(unittest.TestCase):
+    def test_rerun_can_replace_failed_plan_without_reusing_older_success(self):
+        for status in ("failed", "canceled"):
+            with self.subTest(status=status):
+                gitlab = FakeGitLab(responses={
+                    ("GET", "/merge_requests/12/pipelines"): [
+                        {"id": 389, "sha": "head-sha", "status": "success"},
+                        {"id": 390, "sha": "head-sha", "status": status},
+                    ],
+                    ("POST", "/merge_requests/12/pipelines"): {"id": 391},
+                    ("GET", "/pipelines/391"): {"sha": "head-sha", "status": "success"},
+                    ("GET", "/pipelines/391/jobs"): [{"name": "plan", "status": "success"}],
+                })
+                self.assertEqual(fixture.ensure_mr_plan(gitlab, 12), "head-sha")
+                self.assertIn(("GET", "/pipelines/391/jobs", None), gitlab.calls)
+
+    @mock.patch.object(fixture.time, "sleep")
+    def test_reuses_automatic_plan_even_if_it_appears_late(self, sleep):
+        pending = {"id": 390, "sha": "head-sha", "status": "pending"}
+        success = dict(pending, status="success")
+        older = dict(success, id=389)
+        for snapshots in ([[older, pending]], [[], [pending]]):
+            with self.subTest(snapshots=snapshots):
+                gitlab = FakeGitLab(responses={
+                    ("GET", "/merge_requests/12/pipelines"): mock.Mock(side_effect=snapshots),
+                    ("GET", "/pipelines/390"): success,
+                    ("GET", "/pipelines/390/jobs"): [{"name": "plan", "status": "success"}],
+                })
+                gitlab.mr_value["head_pipeline"] = None
+                self.assertEqual(fixture.ensure_mr_plan(gitlab, 12), "head-sha")
+                self.assertIn(("GET", "/pipelines/390/jobs", None), gitlab.calls)
+                self.assertFalse(any(method == "POST" for method, _, _ in gitlab.calls))
+
     def test_current_success_requires_successful_plan_job(self):
         gitlab = FakeGitLab(responses={
             ("GET", "/merge_requests/12/pipelines"): [
@@ -73,6 +105,91 @@ class PlanTests(unittest.TestCase):
 
 
 class CheckpointAndApplyTests(unittest.TestCase):
+    def test_rerun_rechecks_open_mrs_even_after_checkpointing_plan(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".bootstrap").mkdir()
+            (home / ".bootstrap/gitlab-api-token").write_text("synthetic-token")
+            args = mock.Mock(checkpoint=home / "checkpoint.json", resume_mr=None)
+            fixture.save(args.checkpoint, {
+                "version": 1, "deploy_mr": 12, "deploy_head_sha": "head-sha",
+                "deploy_plan": True, "deploy_plan_sha": "head-sha", "deploy_verified": True,
+                "no_change_verified": True, "removal_mr": 13, "removal_head_sha": "head-sha",
+                "removal_plan": True, "removal_plan_sha": "head-sha", "removal_verified": True,
+                "removal_rerun_verified": True,
+            })
+            gitlab = FakeGitLab()
+            with (mock.patch.object(Path, "home", return_value=home),
+                  mock.patch.object(fixture, "require_guest"),
+                  mock.patch.object(fixture, "GitLab", return_value=gitlab),
+                  mock.patch.object(fixture, "ensure_mr_plan", return_value="head-sha") as plan,
+                  mock.patch.object(fixture, "merge_and_apply", return_value=(397, "merged")),
+                  mock.patch.object(fixture, "verify_installed_authentik"),
+                  mock.patch.object(fixture, "verify_full_resume")):
+                fixture.run(args)
+            self.assertEqual(plan.call_args_list, [mock.call(gitlab, 12), mock.call(gitlab, 13)])
+
+    @mock.patch.object(fixture.time, "sleep")
+    def test_late_head_after_405_waits_for_current_plan_before_merge(self, sleep):
+        gitlab = FakeGitLab(responses={
+            ("GET", "/pipelines/395/jobs"): [{"name": "plan", "status": "success"}],
+            ("GET", "/pipelines/396/jobs"): [{"name": "plan", "status": "success"}],
+            ("PUT", "/merge_requests/12/merge"): mock.Mock(side_effect=[
+                fixture.APIError("PUT", "/merge_requests/12/merge", 405), {"merge_commit_sha": "merged"},
+            ]),
+            ("GET", "/pipelines?ref=main&sha=merged"): [
+                {"id": 397, "ref": "main", "sha": "merged", "status": "success"},
+            ],
+            ("GET", "/pipelines/397"): {"status": "success"},
+            ("GET", "/pipelines/397/jobs"): [{"name": "reconcile", "status": "success"}],
+        })
+        plan = {"id": 395, "sha": "head-sha", "status": "success"}
+        running = dict(gitlab.mr_value, head_pipeline=dict(plan, id=396, status="running"),
+                       detailed_merge_status="ci_still_running")
+        gitlab.mr = mock.Mock(side_effect=[
+            dict(gitlab.mr_value, head_pipeline=plan), *([running] * 15),
+            dict(gitlab.mr_value, head_pipeline=dict(plan, id=396), detailed_merge_status="mergeable"),
+        ])
+        self.assertEqual(fixture.merge_and_apply(gitlab, 12, "head-sha"), (397, "merged"))
+        merges = [call for call in gitlab.calls if call[0] == "PUT"]
+        self.assertEqual(merges, [("PUT", "/merge_requests/12/merge", {"sha": "head-sha"})] * 2)
+        self.assertEqual(gitlab.calls[gitlab.calls.index(("GET", "/pipelines/396/jobs", None)) + 1], merges[1])
+
+    @mock.patch.object(fixture.time, "sleep")
+    def test_merge_retry_rechecks_target_and_planned_sha(self, sleep):
+        for change, message in [({"sha": "new"}, "changed after"), ({"target_branch": "other"}, "expected main")]:
+            with self.subTest(change=change):
+                gitlab = FakeGitLab(responses={
+                    ("GET", "/pipelines/395/jobs"): [{"name": "plan", "status": "success"}],
+                    ("PUT", "/merge_requests/12/merge"): mock.Mock(side_effect=fixture.APIError("PUT", "", 422)),
+                })
+                gitlab.mr_value["head_pipeline"] = {"id": 395, "sha": "head-sha", "status": "success"}
+                gitlab.mr = mock.Mock(side_effect=[gitlab.mr_value, dict(gitlab.mr_value, **change)])
+                with self.assertRaisesRegex(RuntimeError, message):
+                    fixture.merge_and_apply(gitlab, 12, "head-sha")
+                self.assertEqual(sum(method == "PUT" for method, _, _ in gitlab.calls), 1)
+
+    def test_merge_refuses_failed_stale_or_unplanned_head(self):
+        for status, sha, message in [("failed", "head-sha", "failed"), ("success", "old", "stale"),
+                                     ("success", "head-sha", "without a successful plan job")]:
+            with self.subTest(status=status, sha=sha):
+                gitlab = FakeGitLab(responses={
+                    ("GET", "/pipelines/396/jobs"): [{"name": "validate", "status": "success"}],
+                })
+                gitlab.mr_value["head_pipeline"] = {"id": 396, "sha": sha, "status": status}
+                with self.assertRaisesRegex(RuntimeError, message):
+                    fixture.merge_and_apply(gitlab, 12, "head-sha")
+                self.assertFalse(any(method == "PUT" for method, _, _ in gitlab.calls))
+
+    @mock.patch.object(fixture.time, "sleep")
+    def test_running_head_has_finite_budget(self, sleep):
+        gitlab = FakeGitLab()
+        gitlab.mr_value["head_pipeline"] = {"id": 396, "sha": "head-sha", "status": "running"}
+        with mock.patch.object(fixture.time, "monotonic", side_effect=[0, 1, 3601]):
+            with self.assertRaisesRegex(RuntimeError, "budget"):
+                fixture.merge_and_apply(gitlab, 12, "head-sha")
+        self.assertFalse(any(method == "PUT" for method, _, _ in gitlab.calls))
+
     def test_sha_change_invalidates_bound_progress(self):
         state = {"deploy_head_sha": "old", "deploy_plan": True, "deploy_apply": True, "deploy_verified": True}
         with mock.patch.object(fixture, "save") as save:
@@ -391,10 +508,13 @@ class RemovalProbeTests(unittest.TestCase):
         class FlakyMergeGitLab(FakeGitLab):
             def __init__(self):
                 super().__init__()
+                self.mr_value["head_pipeline"] = {"id": 76, "sha": "head-sha", "status": "success"}
                 self.merge_attempts = 0
 
             def api(self, method, path, body=None, raw=False):
                 self.calls.append((method, path, body))
+                if method == "GET" and path == "/pipelines/76/jobs":
+                    return [{"name": "plan", "status": "success"}]
                 if method == "PUT" and path == "/merge_requests/12/merge":
                     self.merge_attempts += 1
                     if self.merge_attempts < 3:

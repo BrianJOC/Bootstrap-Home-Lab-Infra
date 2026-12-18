@@ -20,6 +20,8 @@ spec.loader.exec_module(release)
 
 
 class ReleaseTests(unittest.TestCase):
+    SSO_ATTEMPT = "a" * 32
+
     def test_measured_experimental_gates_and_physical_gate_are_separate(self):
         state = {"source": "abc", "gates": {name: {"status": "PASS"} for name in release.GATES}}
         report = release.verdict(state)
@@ -230,17 +232,59 @@ class ReleaseTests(unittest.TestCase):
         seed = {"evidence": {"schema": 1, "status": "PASS", "source_fingerprint": source,
                              "main_sha": "a" * 40, "matched_files": 25},
                 "manifest_source": source, "fixture": "vm:boot"}
+        sso_ev = self.valid_sso_evidence(source, "vm:boot")
         runner = FakeRunner()
         with (patch.object(release, "probe", return_value=True),
+              patch("secrets.token_hex", return_value=self.SSO_ATTEMPT),
               patch.object(release, "sync_source", return_value=True),
-              patch.object(release, "guest_json", return_value=seed),
+              patch.object(release, "guest_json", side_effect=(seed, sso_ev)),
               patch.object(release, "write_json"),
               patch.object(release, "OUT", Path("/tmp/release-check-test"))):
             self.assertFalse(release.verify(runner))
         merge = next(command for name, command in runner.commands if name == "merge-lifecycle")
+        sso_cmd = next(command for name, command in runner.commands if name == "sso-test")
+        self.assertIn("--source-fingerprint " + source, sso_cmd)
+        self.assertIn("--attempt-id " + self.SSO_ATTEMPT, sso_cmd)
         self.assertIn("--source-fingerprint " + source, merge)
+        self.assertEqual(runner.state["gates"]["gitlab-sso"]["status"], "PASS")
+        self.assertEqual(runner.state["gates"]["vault-oidc"]["status"], "PASS")
         self.assertEqual(runner.state["gates"]["authentik-login"]["status"], "FAIL")
         self.assertEqual(runner.state["gates"]["full-resume"]["status"], "FAIL")
+
+    def test_failed_sso_command_and_replayed_proof_stop_before_merge(self):
+        source = "c" * 64
+        seed = {"evidence": {"schema": 1, "status": "PASS", "source_fingerprint": source,
+                             "main_sha": "a" * 40, "matched_files": 25},
+                "manifest_source": source, "fixture": "vm:boot"}
+
+        class Runner:
+            def __init__(self):
+                self.state = {"source": source, "fixture": "vm:boot",
+                              "acceptance_checkpoint": "logs/resume.json", "gates": {}}
+                self.commands = {}
+
+            def guest(self, name, command, timeout):
+                self.commands[name] = command
+                return name == "seed-source-test" or (name == "sso-test" and self.sso_success)
+
+            def record(self, name, status, detail):
+                self.state["gates"][name] = {"status": status}
+
+        runner = Runner()
+        for succeeded, attempt in ((False, self.SSO_ATTEMPT), (True, "b" * 32)):
+            runner.sso_success = succeeded
+            with (self.subTest(succeeded=succeeded),
+                  patch.object(release, "probe", return_value=True),
+                  patch.object(release, "sync_source", return_value=True),
+                  patch.object(release, "source_paths", return_value=[]),
+                  patch("secrets.token_hex", return_value=attempt),
+                  patch.object(release, "guest_json", side_effect=(seed, self.valid_sso_evidence())) as reader):
+                self.assertFalse(release.verify(runner))
+                for gate in ("gitlab-sso", "vault-oidc"):
+                    self.assertEqual(runner.state["gates"][gate]["status"], "FAIL")
+                self.assertNotIn("merge-lifecycle", runner.commands)
+                self.assertIn("--attempt-id " + attempt, runner.commands["sso-test"])
+                self.assertEqual(reader.call_count, 2 if succeeded else 1)
 
     def test_successful_merge_without_bound_evidence_cannot_leave_ready_yes(self):
         source = "c" * 64
@@ -268,7 +312,8 @@ class ReleaseTests(unittest.TestCase):
                     lifecycle["authentik"]["source_fingerprint"] = "d" * 64
                 with (patch.object(release, "probe", return_value=True),
                       patch.object(release, "sync_source", return_value=True),
-                      patch.object(release, "guest_json", side_effect=(seed, lifecycle)),
+                      patch.object(release, "guest_json", side_effect=(seed, self.valid_sso_evidence(source, "vm:boot"), lifecycle)),
+                      patch("secrets.token_hex", return_value=self.SSO_ATTEMPT),
                       patch.object(release, "write_json"),
                       patch.object(release, "OUT", Path("/tmp/release-check-test"))):
                     self.assertFalse(release.verify(runner))
@@ -793,6 +838,79 @@ class ReleaseTests(unittest.TestCase):
         for bad_arch, bad_fp in (("../x", "a" * 64), ("aarch64", "not-a-sha256"), ("a/b", "a" * 64)):
             with self.assertRaises(ValueError):
                 release.toolchain_cache_paths(bad_arch, bad_fp)
+
+    def valid_sso_evidence(self, source="c" * 64, fixture="vm:boot"):
+        return {
+            "fixture": fixture,
+            "sso": {
+                "schema": 1,
+                "status": "PASS",
+                "source_fingerprint": source,
+                "attempt_id": self.SSO_ATTEMPT,
+                "fixture": fixture,
+                "identities_cleaned": True,
+                "gitlab_sso": {
+                    "allowed_logged_in": True,
+                    "repo_created": True,
+                    "file_committed": True,
+                    "file_verified": True,
+                    "denied_blocked": True,
+                    "denied_unauthenticated": True,
+                    "project_cleaned": True,
+                },
+                "vault_oidc": {
+                    "default_role_used": True,
+                    "port_443_callback_used": True,
+                    "token_issued": True,
+                    "policies": ["default"],
+                    "lookup_self_status": 200,
+                    "token_revoked": True,
+                    "denied_blocked": True,
+                },
+            },
+        }
+
+    def test_gitlab_sso_and_vault_oidc_gates_are_required_and_fail_closed(self):
+        self.assertIn("gitlab-sso", release.GATES)
+        self.assertIn("vault-oidc", release.GATES)
+        fp = "f" * 64
+        fixture = "machine-id:boot-id"
+        valid = self.valid_sso_evidence(fp, fixture)
+        res = release.verify_sso_evidence(valid, fp, fixture, self.SSO_ATTEMPT)
+        self.assertTrue(res["gitlab-sso"][0])
+        self.assertTrue(res["vault-oidc"][0])
+
+        # Wrong fixture or source fingerprint must fail closed.
+        self.assertFalse(release.verify_sso_evidence(valid, "e" * 64, fixture, self.SSO_ATTEMPT)["gitlab-sso"][0])
+        self.assertFalse(release.verify_sso_evidence(valid, fp, "other:boot", self.SSO_ATTEMPT)["vault-oidc"][0])
+        rebooted = {**valid, "fixture": "machine-id:new-boot"}
+        results = release.verify_sso_evidence(rebooted, fp, fixture, self.SSO_ATTEMPT)
+        self.assertFalse(results["gitlab-sso"][0])
+        self.assertFalse(results["vault-oidc"][0])
+
+        for field, wrong in (("status", "FAIL"), ("fixture", "machine-id:old-boot"),
+                             ("source_fingerprint", "e" * 64), ("attempt_id", "b" * 32)):
+            for missing in (True, False):
+                with self.subTest(field=field, missing=missing):
+                    stale = self.valid_sso_evidence(fp, fixture)
+                    if missing:
+                        del stale["sso"][field]
+                    else:
+                        stale["sso"][field] = wrong
+                    results = release.verify_sso_evidence(stale, fp, fixture, self.SSO_ATTEMPT)
+                    self.assertFalse(results["gitlab-sso"][0])
+                    self.assertFalse(results["vault-oidc"][0])
+
+        # Non-default Vault policy or failed GitLab file verification must fail closed.
+        bad_vault = json.loads(json.dumps(valid))
+        bad_vault["sso"]["vault_oidc"]["policies"] = ["default", "root"]
+        self.assertFalse(release.verify_sso_evidence(bad_vault, fp, fixture, self.SSO_ATTEMPT)["vault-oidc"][0])
+        self.assertTrue(release.verify_sso_evidence(bad_vault, fp, fixture, self.SSO_ATTEMPT)["gitlab-sso"][0])
+
+        bad_gitlab = json.loads(json.dumps(valid))
+        bad_gitlab["sso"]["gitlab_sso"]["file_verified"] = False
+        self.assertFalse(release.verify_sso_evidence(bad_gitlab, fp, fixture, self.SSO_ATTEMPT)["gitlab-sso"][0])
+        self.assertTrue(release.verify_sso_evidence(bad_gitlab, fp, fixture, self.SSO_ATTEMPT)["vault-oidc"][0])
 
 
 if __name__ == "__main__":

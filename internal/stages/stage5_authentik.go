@@ -99,18 +99,7 @@ func (s *AuthentikStage) Run(_ context.Context, cfg *config.Config, sec *config.
 	if err != nil {
 		return fmt.Errorf("reading Authentik bootstrap token: %w", err)
 	}
-	services, err := json.Marshal([]map[string]any{
-		{
-			"name":         "vault",
-			"redirect_uri": "https://vault." + cfg.InternalDomain + ":8200/ui/vault/auth/oidc/oidc/callback",
-			"groups":       []string{"adults"},
-		},
-		{
-			"name":         "gitlab",
-			"redirect_uri": "https://gitlab." + cfg.InternalDomain + "/users/auth/openid_connect/callback",
-			"groups":       []string{"adults"},
-		},
-	})
+	services, err := json.Marshal(authentikBootstrapServices(cfg.InternalDomain))
 	if err != nil {
 		return err
 	}
@@ -190,6 +179,21 @@ func (s *AuthentikStage) Run(_ context.Context, cfg *config.Config, sec *config.
 		vaultOIDCSecrets,
 	)
 	return err
+}
+
+func authentikBootstrapServices(domain string) []map[string]any {
+	return []map[string]any{
+		{
+			"name":         "vault",
+			"redirect_uri": "https://vault." + domain + "/ui/vault/auth/oidc/oidc/callback",
+			"groups":       []string{"adults"},
+		},
+		{
+			"name":         "gitlab",
+			"redirect_uri": "https://gitlab." + domain + "/users/auth/openid_connect/callback",
+			"groups":       []string{"adults"},
+		},
+	}
 }
 
 func writeProtectedControllerFile(path, value string) error {
