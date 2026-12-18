@@ -106,7 +106,9 @@ func TestOverviewGatewayAndKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := filepath.Join(dir, "id_rsa")
-	writeTestKey(t, key)
+	if err := os.WriteFile(key, testKeyPEM(t), 0600); err != nil {
+		t.Fatal(err)
+	}
 	m := newWizardModel(InitialModeWizard, emptyRC(), nil)
 	if m.values["ssh_key_path"] != key || strings.Count(m.view(), "id_rsa") != 1 {
 		t.Fatal("key detection")

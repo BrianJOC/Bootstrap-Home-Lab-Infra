@@ -27,30 +27,30 @@ func TestMain(m *testing.M) {
 	m.Run()
 }
 
-func writeTestKey(t *testing.T, path string) {
+func testKeyPEM(t *testing.T) []byte {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writePrivateKey(t, path, key)
+	return privateKeyPEM(t, key)
 }
 
-func writePrivateKey(t *testing.T, path string, key any) {
+func privateKeyPEM(t *testing.T, key any) []byte {
 	t.Helper()
 	block, err := ssh.MarshalPrivateKey(key, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0600); err != nil {
-		t.Fatal(err)
-	}
+	return pem.EncodeToMemory(block)
 }
 
 func TestDetectSSHKey_Ed25519Found(t *testing.T) {
 	dir := t.TempDir()
 	keyPath := filepath.Join(dir, "id_ed25519")
-	writeTestKey(t, keyPath)
+	if err := os.WriteFile(keyPath, testKeyPEM(t), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if got := detectSSHKey(dir); got != keyPath {
 		t.Errorf("detectSSHKey = %q, want %q", got, keyPath)
 	}
@@ -63,7 +63,9 @@ func TestDetectSSHKey_RsaFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writePrivateKey(t, rsaPath, key)
+	if err := os.WriteFile(rsaPath, privateKeyPEM(t, key), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if got := detectSSHKey(dir); got != rsaPath {
 		t.Errorf("detectSSHKey = %q, want %q", got, rsaPath)
 	}
@@ -84,7 +86,9 @@ func TestDetectSSHKeyRejectsInvalidAndOversized(t *testing.T) {
 	if detectSSHKey(dir) != "" {
 		t.Error("suggested invalid key")
 	}
-	writeTestKey(t, path)
+	if err := os.WriteFile(path, testKeyPEM(t), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Truncate(path, (64<<10)+1); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +115,9 @@ func TestKeyRecheckedOnSubmissionAndEdit(t *testing.T) {
 	if !m.editing || !strings.Contains(m.errMsg, "private key") {
 		t.Fatal("invalid key accepted on edit")
 	}
-	writeTestKey(t, rc.SSHKeyPath)
+	if err := os.WriteFile(rc.SSHKeyPath, testKeyPEM(t), 0600); err != nil {
+		t.Fatal(err)
+	}
 	m.update(pressEnter())
 	if m.editing || m.state != review {
 		t.Fatal("key repair at same path ignored")
