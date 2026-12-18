@@ -119,7 +119,7 @@ class GuestSSOUnitTests(unittest.TestCase):
 
     def check_denied(self, client, *, status=200, page=b"<title>\nPermission denied - authentik\n</title>",
                      target=None, initial_denial=False, interrupted=False, api=401, dashboard=302,
-                     login_query="", final_location=""):
+                     login_query="", final_location="", executor_redirect=None, loop=False):
         callback = sso.VAULT_CALLBACK if client == "vault" else sso.GITLAB + "/users/auth/openid_connect/callback"
         authorize = sso.AUTHENTIK + "/application/o/authorize/?" + sso.urllib.parse.urlencode({
             "state": "test-state", "client_id": client, "redirect_uri": callback,
@@ -132,9 +132,10 @@ class GuestSSOUnitTests(unittest.TestCase):
             {"component": "xak-flow-redirect", "to": target or authorize},
         ])
         started = False
+        continuation = None
 
         def respond(request, *args, **kwargs):
-            nonlocal started
+            nonlocal started, continuation
             url = request.full_url
 
             def reply(code, body=b"", location=""):
@@ -146,6 +147,13 @@ class GuestSSOUnitTests(unittest.TestCase):
                 response.geturl = lambda: url
                 return response
 
+            if continuation is not None:
+                self.assertEqual(url, continuation)
+                self.assertEqual(request.get_method(), "GET")
+                self.assertIsNone(request.data)
+                continuation = None
+                if loop:
+                    return reply(302, location=url)
             if url == sso.GITLAB + "/users/sign_in":
                 return reply(200, b'<meta name="csrf-token" content="sample">/users/auth/openid_connect')
             if url == sso.GITLAB + "/users/auth/openid_connect":
@@ -158,6 +166,9 @@ class GuestSSOUnitTests(unittest.TestCase):
             if url == sso.AUTHENTIK + "/flows/-/default/authentication/":
                 return reply(302, location=flow + login_query)
             if url.startswith(sso.AUTHENTIK + "/api/v3/flows/executor/"):
+                if executor_redirect is not None and request.data and "password" in json.loads(request.data):
+                    continuation = url
+                    return reply(302, location=executor_redirect(url))
                 return reply(200, json.dumps(next(challenges)).encode())
             if url == sso.GITLAB + "/":
                 return reply(dashboard, location="/users/sign_in")
@@ -176,6 +187,23 @@ class GuestSSOUnitTests(unittest.TestCase):
             if target:
                 self.assertNotIn(target, [call.args[0].full_url for call in requests.call_args_list])
             return blocked
+
+    def test_executor_allows_one_get_only_after_identical_post_redirect(self):
+        for client in ("gitlab", "vault"):
+            for name, location, loop, expected in (
+                ("absolute", lambda url: url, False, True),
+                ("relative", lambda url: url.removeprefix(sso.AUTHENTIK), False, True),
+                ("changed-query", lambda url: url + "&other=value", False, False),
+                ("changed-origin", lambda url: url.replace("authentik.", "other."), False, False),
+                ("downgrade", lambda url: url.replace("https:", "http:"), False, False),
+                ("callback", lambda url: sso.VAULT_CALLBACK + "?code=unexpected", False, False),
+                ("empty", lambda url: "", False, False),
+                ("loop", lambda url: url, True, False),
+            ):
+                with self.subTest(client=client, case=name):
+                    self.assertEqual(self.check_denied(
+                        client, login_query="?next=authorize", executor_redirect=location, loop=loop,
+                    ), expected)
 
     def test_policy_denial_requires_completed_login_and_explicit_authentik_page(self):
         for client in ("gitlab", "vault"):

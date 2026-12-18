@@ -262,7 +262,7 @@ def verify_gitlab_unauthenticated(jar):
         raise CheckFailure("could not verify that denied user remains unauthenticated at GitLab") from None
 
 
-def authentik_flow_step(opener, login_url, username, password):
+def authentik_flow_step(jar, login_url, username, password):
     parsed = urllib.parse.urlsplit(login_url)
     flow_match = re.fullmatch(r"/if/flow/([A-Za-z0-9_-]+)/?", parsed.path)
     if parsed.scheme != "https" or parsed.netloc != "authentik.lab.test" or not flow_match:
@@ -270,7 +270,8 @@ def authentik_flow_step(opener, login_url, username, password):
     slug = flow_match.group(1)
     query = urllib.parse.urlencode({"query": parsed.query})
     endpoint = f"{AUTHENTIK}/api/v3/flows/executor/{slug}/?{query}"
-    status, _, body = open_response(opener, endpoint, headers={"Accept": "application/json"})
+    accept = {"Accept": "application/json"}
+    status, _, _, body = open_no_redirect(jar, endpoint, headers=accept)
     if status != 200:
         raise CheckFailure("Authentik did not start the authentication flow")
     challenge = decode_challenge(body)
@@ -292,10 +293,12 @@ def authentik_flow_step(opener, login_url, username, password):
             return urllib.parse.urljoin(f"{AUTHENTIK}/", target), password_submitted
         else:
             raise CheckFailure(f"Authentik presented unsupported step: {component}")
-        status, _, body = open_response(
-            opener, endpoint, json.dumps(payload).encode(),
-            {"Accept": "application/json", "Content-Type": "application/json"},
+        status, _, location, body = open_no_redirect(
+            jar, endpoint, json.dumps(payload).encode(), {**accept, "Content-Type": "application/json"},
         )
+        if status == 302 and location in (endpoint, endpoint.removeprefix(AUTHENTIK)):
+            # Authentik may advance a submitted stage with one GET on the same executor.
+            status, _, _, body = open_no_redirect(jar, endpoint, headers=accept)
         if status != 200 or not body:
             raise CheckFailure("Authentik rejected or aborted the flow step")
         challenge = decode_challenge(body)
@@ -308,14 +311,13 @@ def complete_authentik_oidc(jar, start_url, username, password, stop_on_host=Non
     If stop_on_host is set, stop before following a redirect onto that host and
     return ("stopped", target_url, b"").
     """
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     current_url = start_url
     for _ in range(12):
         parsed = urllib.parse.urlsplit(current_url)
         if stop_on_host and parsed.hostname == stop_on_host:
             return "stopped", current_url, b""
         if parsed.hostname == "authentik.lab.test" and re.fullmatch(r"/if/flow/[A-Za-z0-9_-]+/?", parsed.path):
-            current_url, _ = authentik_flow_step(opener, current_url, username, password)
+            current_url, _ = authentik_flow_step(jar, current_url, username, password)
             continue
         code, _, loc, body = open_no_redirect(jar, current_url)
         if code in (301, 302, 303, 307, 308) and loc:
@@ -435,8 +437,7 @@ def verify_authentik_policy_denial(jar, auth_url, username, password, client, ca
         login = redirect(login)
     if login.partition("?")[0] != AUTHENTIK + "/if/flow/default-authentication-flow/":
         raise CheckFailure("Unexpected Authentik login flow for denied user")
-    opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(jar))
-    target, password_submitted = authentik_flow_step(opener, login, username, password)
+    target, password_submitted = authentik_flow_step(jar, login, username, password)
     resumed = urllib.parse.urlsplit(target)
     if (
         not password_submitted
