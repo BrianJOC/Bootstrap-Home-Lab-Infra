@@ -696,9 +696,7 @@ func overrideTarget(rc *config.RunConfig, target string, headless bool) {
 	if target == "" || target == rc.TargetHost {
 		return
 	}
-	// Let setup derive a fresh address, preserving a distinct guest IP behind NAT.
-	next, _ := config.WizardHost(target)
-	if host, err := config.WizardHost(rc.TargetHost); !headless && err == nil && host != next && host == rc.BootstrapServerIP {
+	if !headless && config.WizardTargetNeedsIP(rc.TargetHost, target, rc.BootstrapServerIP) {
 		rc.BootstrapServerIP = ""
 	}
 	rc.TargetHost = target

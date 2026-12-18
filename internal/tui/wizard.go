@@ -426,7 +426,7 @@ func (m *wizardModel) commit() tea.Cmd {
 		m.values[f.key] = v
 		switch f.key {
 		case "target_host":
-			if old != v {
+			if config.WizardTargetNeedsIP(old, v, m.values["bootstrap_server_ip"]) {
 				cmd = m.resolve()
 			}
 		case "bootstrap_server_ip":

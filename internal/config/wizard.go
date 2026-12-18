@@ -39,6 +39,18 @@ func WizardHost(target string) (string, error) {
 	return host, nil
 }
 
+// WizardTargetNeedsIP reports whether setup should derive a fresh server IP.
+// Changing the SSH port leaves the address intact. Between numeric targets,
+// a distinct server IP is an explicit guest address behind NAT.
+func WizardTargetNeedsIP(previous, target, serverIP string) bool {
+	oldHost, _ := WizardHost(previous)
+	newHost, _ := WizardHost(target)
+	if oldHost == newHost {
+		return false
+	}
+	return serverIP == "" || serverIP == oldHost || net.ParseIP(oldHost) == nil || net.ParseIP(newHost) == nil
+}
+
 // DeriveBootstrapServerIP is the synchronous entry point for noninteractive callers.
 func DeriveBootstrapServerIP(target string) (string, bool) {
 	return ResolveBootstrapIP(context.Background(), target, net.DefaultResolver.LookupHost)
