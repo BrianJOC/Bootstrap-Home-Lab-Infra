@@ -29,6 +29,9 @@ resource "maas_boot_source_selection" "noble" {
   arches      = ["amd64"]
   subarches   = ["*"]
   labels      = ["*"]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "maas_ssh_keys" "deployment" {

@@ -9,6 +9,7 @@ import (
 
 	"github.com/homelab/bootstrap-home-infra/internal/ansible"
 	"github.com/homelab/bootstrap-home-infra/internal/config"
+	"github.com/homelab/bootstrap-home-infra/internal/gitops"
 	"github.com/homelab/bootstrap-home-infra/internal/runcontext"
 	"github.com/homelab/bootstrap-home-infra/internal/ssh"
 	"github.com/homelab/bootstrap-home-infra/internal/stage"
@@ -48,7 +49,7 @@ func (s *MAASStage) Check(_ context.Context, cfg *config.Config, rc *runcontext.
 }
 
 // Run deploys MAAS and configures the lab VLAN via Ansible.
-func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secrets, rc *runcontext.RunContext, sink stage.Sink) error {
+func (s *MAASStage) Run(ctx context.Context, cfg *config.Config, sec *config.Secrets, rc *runcontext.RunContext, sink stage.Sink) error {
 	handoffComplete, err := terraformHandoffStatus("bootstrap-maas")
 	if err != nil {
 		return err
@@ -111,6 +112,18 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 	if err != nil {
 		return fmt.Errorf("reading MAAS API key: %w", err)
 	}
+	statePath, err := terraformrunner.StatePath("bootstrap-maas")
+	if err != nil {
+		return err
+	}
+	state, err := maasBootstrapState(statePath, "terraform/environments/bootstrap/maas/terraform.tfstate")
+	if err != nil {
+		return err
+	}
+	trimmedMAASKey := strings.TrimSpace(string(maasKey))
+	if err := gitops.VerifyMAASBootstrap(ctx, maasAPIURL(cfg), trimmedMAASKey, bootSource, cfg.MAASDeploymentPublicKey, state); err != nil {
+		return fmt.Errorf("MAAS preflight: %w", err)
+	}
 	terraformRunner := terraformrunner.New(sink, rc)
 	if _, err = terraformRunner.ApplyModule(
 		"bootstrap-maas",
@@ -128,7 +141,7 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 			"maas_dhcp_enabled":   fmt.Sprintf("%t", cfg.MAASDHCPEnabled),
 			"maas_ssh_public_key": cfg.MAASDeploymentPublicKey,
 		},
-		map[string]string{"maas_api_key": strings.TrimSpace(string(maasKey))},
+		map[string]string{"maas_api_key": trimmedMAASKey},
 	); err != nil {
 		return err
 	}
@@ -139,7 +152,6 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 	if err != nil {
 		return err
 	}
-	trimmedMAASKey := strings.TrimSpace(string(maasKey))
 	if err = storeMAASCredentialInVault(client, rootToken, trimmedMAASKey); err != nil {
 		return err
 	}
@@ -166,4 +178,19 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 		trimmedGitLabToken,
 		cfg.APIInsecure,
 	)
+}
+
+func maasBootstrapState(current, legacy string) ([]byte, error) {
+	var state []byte
+	for _, path := range []string{current, legacy} {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || state != nil || len(data)==0 {
+			return nil, fmt.Errorf("cannot verify unique bootstrap-maas state, inspect protected and legacy paths")
+		}
+		state=data
+	}
+	return state,nil
 }

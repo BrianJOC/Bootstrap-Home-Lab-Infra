@@ -256,6 +256,8 @@ func (r *Runner) variables(root Root) (map[string]any, error) {
 		return nil, err
 	}
 	switch root.State {
+	case "bootstrap-maas":
+		v["maas_api_url"] = localMAAS
 	case "bootstrap-gitlab":
 		v["iac_source_dir"] = r.Project
 	case "bootstrap-dns":
@@ -382,14 +384,27 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	}
 	var summary struct {
 		ResourceChanges []resourceChange `json:"resource_changes"`
+		Drift []resourceChange `json:"resource_drift"`
 	}
 	if err = json.Unmarshal(output, &summary); err != nil {
 		return fmt.Errorf("invalid saved-plan JSON")
 	}
-	if root.State == "maas-machines" {
-		if err = r.checkMachines(ctx, summary.ResourceChanges); err != nil {
-			return fmt.Errorf("MAAS preflight: %w", err)
+	checkMAAS := func() error {
+		switch root.State {
+		case "maas-machines":
+			return r.checkMachineMigration(ctx, summary.ResourceChanges, summary.Drift)
+		case "bootstrap-maas":
+			for _, drift := range summary.Drift {
+				if drift.Type=="maas_boot_source_selection" || drift.Type=="maas_ssh_keys" {
+					return fmt.Errorf("MAAS selection or key drift detected, review ownership before resuming")
+				}
+			}
+			return r.checkMAASPlan(ctx, variables, summary.ResourceChanges)
 		}
+		return nil
+	}
+	if err = checkMAAS(); err != nil {
+		return fmt.Errorf("MAAS preflight: %w", err)
 	}
 	for _, change := range summary.ResourceChanges {
 		if len(change.Change.Actions) == 1 && change.Change.Actions[0] == "no-op" {
@@ -401,10 +416,8 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 		if _, err = r.Executor.Run(ctx, r.Project, []string{"sudo", "-n", "/usr/local/sbin/bootstrap-gitlab-freeze-guard"}, nil, nil); err != nil {
 			return err
 		}
-		if root.State == "maas-machines" {
-			if err = r.checkMachines(ctx, summary.ResourceChanges); err != nil {
-				return fmt.Errorf("MAAS pre-apply: %w", err)
-			}
+		if err = checkMAAS(); err != nil {
+			return fmt.Errorf("MAAS pre-apply: %w", err)
 		}
 		_, err = r.command(ctx, root, []string{"apply", "-input=false", "-no-color", plan}, nil)
 		if err == nil && root.State == "bootstrap-authentik" && len(r.services) > 0 {
