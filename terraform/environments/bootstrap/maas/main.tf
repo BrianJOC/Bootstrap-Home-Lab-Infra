@@ -15,15 +15,21 @@ provider "maas" {
 }
 
 module "maas" {
-  source            = "../../../modules/maas-config"
-  internal_domain   = var.internal_domain
-  lab_subnet        = var.lab_subnet
-  lab_vlan_id       = var.lab_vlan_id
-  dns_server        = var.dns_server
-  lab_gateway       = var.lab_gateway
-  dhcp_range_low    = var.dhcp_range_low
-  dhcp_range_high   = var.dhcp_range_high
-  maas_dhcp_enabled = var.maas_dhcp_enabled
+  source              = "../../../modules/maas-config"
+  internal_domain     = var.internal_domain
+  lab_subnet          = var.lab_subnet
+  lab_vlan_id         = var.lab_vlan_id
+  dns_server          = var.dns_server
+  lab_gateway         = var.lab_gateway
+  dhcp_range_low      = var.dhcp_range_low
+  dhcp_range_high     = var.dhcp_range_high
+  maas_dhcp_enabled   = var.maas_dhcp_enabled
+  maas_ssh_public_key = var.maas_ssh_public_key
+}
+
+variable "maas_ssh_public_key" {
+  type    = string
+  default = ""
 }
 
 variable "maas_api_url" { type = string }

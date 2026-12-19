@@ -1,0 +1,10 @@
+# Keep in infrastructure/proxmox/, outside infrastructure/nodes/.
+version: pve/1
+system_id: abc123
+fqdn: pve01.lab.example.com
+mac: "52:54:00:aa:19:02"
+disk_serial: EXAMPLE-001
+address: 192.0.2.72/24
+gateway: 192.0.2.1
+technitium: 192.0.2.10
+email: operator@example.com

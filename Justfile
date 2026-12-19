@@ -18,6 +18,9 @@ release-standup:
 release-verify:
     bin/python scripts/release-check.py verify
 
+test-proxmox:
+    .venv/bin/python -B scripts/test-build-proxmox.py
+
 test-release-check:
     bin/python scripts/test-release-check.py
     bin/python scripts/test-dev-authorized.py
@@ -112,7 +115,7 @@ syntax-check-all:
       -e internal_domain=home.example.com
 
 # Run all inexpensive source gates.
-lint-all: conflict-check fmt-check test-go syntax-check-all
+lint-all: conflict-check fmt-check test-go syntax-check-all test-proxmox
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go build ./cmd/... ./internal/...
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go vet ./cmd/... ./internal/...
     LINTER=.venv/bin/ansible-lint; [ -x "$LINTER" ] || LINTER="$(command -v ansible-lint)"; \

@@ -20,6 +20,25 @@ resource "maas_configuration" "site_name" {
   value = "maas.${var.internal_domain}"
 }
 
+# A fresh 3.4 snap selects Focal for commissioning. Keep that selection
+# intact and explicitly select the day-two Ubuntu deployment image too.
+resource "maas_boot_source_selection" "noble" {
+  boot_source = 1
+  os          = "ubuntu"
+  release     = "noble"
+  arches      = ["amd64"]
+  subarches   = ["*"]
+  labels      = ["*"]
+}
+
+resource "maas_ssh_keys" "deployment" {
+  count = var.maas_ssh_public_key == "" ? 0 : 1
+  keys  = [var.maas_ssh_public_key]
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 resource "maas_space" "homelab" {
   name = "homelab"
 }
@@ -58,6 +77,9 @@ resource "maas_subnet" "lab" {
   name        = "lab-subnet"
   gateway_ip  = var.lab_gateway
   dns_servers = [var.dns_server]
+  allow_dns   = false
+  rdns_mode   = 0
+  allow_proxy = true
 
   dynamic "ip_ranges" {
     for_each = var.maas_dhcp_enabled ? [1] : []
@@ -71,8 +93,8 @@ resource "maas_subnet" "lab" {
 }
 
 # ── DHCP ──────────────────────────────────────────────────────────────────────
-# MAAS owns DHCP on the lab VLAN; Unifi must be configured to NOT serve DHCP
-# on this segment and to trunk the VLAN to the MAAS server's network interface.
+# The optional range above does not switch DHCP authority. Activation
+# requires a separate lab cutover with the existing DHCP service stopped.
 
 resource "maas_subnet_ip_range" "reserved" {
   subnet   = maas_subnet.lab.id

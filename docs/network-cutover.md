@@ -76,6 +76,22 @@ instance from an unrelated process occupying a required port.
 
 ## Phase 2: Optional MAAS DHCP cutover
 
+**Implementation boundary.** This section describes the target cutover.
+The current Stage 7 flag prepares a dynamic range. It does not enable a
+VLAN DHCP service, run the full conflict drill or roll back a router.
+Keep the flag off until that separate procedure has been verified.
+
+The lab subnet specifies Technitium alone, disables MAAS DNS and reverse
+zones, and permits the MAAS package proxy. The 3.4 snap supervises BIND
+even in this configuration. Its startup guard checks that Docker publishes
+Technitium on both DNS transports before the supervisor starts. The
+additional systemd bind restriction requires BPF support and cannot be
+assumed on Ubuntu. BIND may show BACKOFF or FATAL and retry. Verify
+Technitium directly over both transports and check MAAS API, rack and
+TFTP separately. If Technitium loses port 53, stop MAAS during the repair,
+restore Technitium first and verify the startup check before restarting MAAS.
+Do not advertise a MAAS resolver or expose a second DHCP server as a workaround.
+
 `maas_dhcp_enabled` defaults to `false`. With that default, Stage 7 installs MAAS,
 creates its durable network objects, imports images, and verifies the API without
 changing DHCP authority.

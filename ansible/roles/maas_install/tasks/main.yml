@@ -58,6 +58,9 @@
   ansible.builtin.set_fact:
     maas_already_installed: "{{ maas_snap_check.rc == 0 }}"
 
+- name: Reserve DNS for Technitium before MAAS can start
+  ansible.builtin.include_tasks: dns.yml
+
 - name: Install MAAS
   ansible.builtin.include_tasks: install.yml
   when: not maas_already_installed

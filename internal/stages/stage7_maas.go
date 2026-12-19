@@ -112,19 +112,23 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 		"bootstrap-maas",
 		"terraform/environments/bootstrap/maas",
 		map[string]string{
-			"maas_api_url":      maasAPIURL(cfg),
-			"internal_domain":   cfg.InternalDomain,
-			"lab_subnet":        cfg.LabVLANSubnet,
-			"lab_vlan_id":       intToStr(cfg.LabVLANID),
-			"dns_server":        cfg.BootstrapServerIP,
-			"lab_gateway":       cfg.LabGateway,
-			"dhcp_range_low":    cfg.DHCPRangeLow,
-			"dhcp_range_high":   cfg.DHCPRangeHigh,
-			"maas_dhcp_enabled": fmt.Sprintf("%t", cfg.MAASDHCPEnabled),
+			"maas_api_url":        maasAPIURL(cfg),
+			"internal_domain":     cfg.InternalDomain,
+			"lab_subnet":          cfg.LabVLANSubnet,
+			"lab_vlan_id":         intToStr(cfg.LabVLANID),
+			"dns_server":          cfg.BootstrapServerIP,
+			"lab_gateway":         cfg.LabGateway,
+			"dhcp_range_low":      cfg.DHCPRangeLow,
+			"dhcp_range_high":     cfg.DHCPRangeHigh,
+			"maas_dhcp_enabled":   fmt.Sprintf("%t", cfg.MAASDHCPEnabled),
+			"maas_ssh_public_key": cfg.MAASDeploymentPublicKey,
 		},
 		map[string]string{"maas_api_key": strings.TrimSpace(string(maasKey))},
 	); err != nil {
 		return err
+	}
+	if err = runner.RunPlaybook("ansible/playbooks/stage-7-images.yml", cfg.TargetHost+",", map[string]string{}); err != nil {
+		return fmt.Errorf("checking selected MAAS images: %w", err)
 	}
 	rootToken, err := readVaultRootToken(cfg)
 	if err != nil {

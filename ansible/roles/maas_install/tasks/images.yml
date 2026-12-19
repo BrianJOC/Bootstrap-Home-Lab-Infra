@@ -1,0 +1,42 @@
+---
+- name: Inspect selected boot resources
+  ansible.builtin.command: "maas {{ maas_admin_user }} boot-resources read"
+  changed_when: false
+  register: maas_images
+
+- name: Locate the AMD64 Noble GA image
+  ansible.builtin.set_fact:
+    maas_noble_images: >-
+      {{ maas_images.stdout | from_json
+         | selectattr('name', 'equalto', 'ubuntu/noble')
+         | selectattr('architecture', 'equalto', 'amd64/ga-24.04') | list }}
+
+- name: Inspect the actual image sets
+  ansible.builtin.command: "maas {{ maas_admin_user }} boot-resource read {{ maas_noble_images[0].id }}"
+  when: maas_noble_images | length > 0
+  register: maas_noble_detail
+  changed_when: false
+
+- name: Check for a completed image set
+  ansible.builtin.set_fact:
+    maas_image_ready: >-
+      {{ maas_noble_images | length > 0 and
+         (maas_noble_detail.stdout | from_json).sets | dict2items
+         | selectattr('value.complete', 'equalto', true) | list | length > 0 }}
+
+- name: Check for an active sync before starting another
+  ansible.builtin.command: "maas {{ maas_admin_user }} boot-resources is-importing"
+  when: not maas_image_ready
+  register: maas_sync
+  changed_when: false
+
+- name: Request image import after selection
+  ansible.builtin.command: "maas {{ maas_admin_user }} boot-resources import"
+  when: not maas_image_ready and not (maas_sync.stdout | from_json)
+  changed_when: true
+
+- name: Report image status independently of API availability
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Ubuntu Noble AMD64 GA is available.' if maas_image_ready else
+         'MAAS image sync pending. GitOps will block Ubuntu deployment until the image is complete.' }}

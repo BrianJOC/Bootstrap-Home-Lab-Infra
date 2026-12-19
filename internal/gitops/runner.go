@@ -381,15 +381,15 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 		return err
 	}
 	var summary struct {
-		ResourceChanges []struct {
-			Address string `json:"address"`
-			Change  struct {
-				Actions []string `json:"actions"`
-			} `json:"change"`
-		} `json:"resource_changes"`
+		ResourceChanges []resourceChange `json:"resource_changes"`
 	}
 	if err = json.Unmarshal(output, &summary); err != nil {
 		return fmt.Errorf("invalid saved-plan JSON")
+	}
+	if root.State == "maas-machines" {
+		if err = r.checkMachines(ctx, summary.ResourceChanges); err != nil {
+			return fmt.Errorf("MAAS preflight: %w", err)
+		}
 	}
 	for _, change := range summary.ResourceChanges {
 		if len(change.Change.Actions) == 1 && change.Change.Actions[0] == "no-op" {

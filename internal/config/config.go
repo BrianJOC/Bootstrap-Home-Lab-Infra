@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/joho/godotenv"
+	gossh "golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 )
 
@@ -46,14 +47,15 @@ type Config struct {
 	CertificateRenewBeforeDays        int    `yaml:"certificate_renew_before_days"`
 	CertificateRenewalRandomizedDelay string `yaml:"certificate_renewal_randomized_delay"`
 
-	BootstrapServerIP string `yaml:"bootstrap_server_ip"`
-	LabVLANSubnet     string `yaml:"lab_vlan_subnet"`
-	LabGateway        string `yaml:"lab_gateway"`
-	LabVLANID         int    `yaml:"lab_vlan_id"`
-	LabVLANInterface  string `yaml:"lab_vlan_interface,omitempty"`
-	DHCPRangeLow      string `yaml:"dhcp_range_low,omitempty"`
-	DHCPRangeHigh     string `yaml:"dhcp_range_high,omitempty"`
-	MAASDHCPEnabled   bool   `yaml:"maas_dhcp_enabled"`
+	BootstrapServerIP       string `yaml:"bootstrap_server_ip"`
+	LabVLANSubnet           string `yaml:"lab_vlan_subnet"`
+	LabGateway              string `yaml:"lab_gateway"`
+	LabVLANID               int    `yaml:"lab_vlan_id"`
+	LabVLANInterface        string `yaml:"lab_vlan_interface,omitempty"`
+	DHCPRangeLow            string `yaml:"dhcp_range_low,omitempty"`
+	DHCPRangeHigh           string `yaml:"dhcp_range_high,omitempty"`
+	MAASDHCPEnabled         bool   `yaml:"maas_dhcp_enabled"`
+	MAASDeploymentPublicKey string `yaml:"maas_ssh_public_key,omitempty"`
 
 	BackupEnabled               bool   `yaml:"backup_enabled"`
 	BackupRepository            string `yaml:"backup_repository,omitempty"`
@@ -362,6 +364,12 @@ func Validate(rc *RunConfig) error {
 	gateway := net.ParseIP(rc.LabGateway)
 	if gateway == nil || !labNet.Contains(gateway) {
 		return fmt.Errorf("lab_gateway %q must be an IP inside lab_vlan_subnet", rc.LabGateway)
+	}
+	if rc.MAASDeploymentPublicKey != "" {
+		key, _, _, _, err := gossh.ParseAuthorizedKey([]byte(rc.MAASDeploymentPublicKey))
+		if err != nil || key.Type() != gossh.KeyAlgoED25519 || strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))) != rc.MAASDeploymentPublicKey {
+			return fmt.Errorf("maas_ssh_public_key must be a single Ed25519 public key without a comment")
+		}
 	}
 	if rc.MAASDHCPEnabled {
 		if strings.TrimSpace(rc.LabVLANInterface) == "" {

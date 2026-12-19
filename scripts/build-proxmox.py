@@ -1,0 +1,159 @@
+"""Build single-machine installation media from a reviewed MAAS allocation.
+
+Run with the locked development venv. The installer erases the selected disk.
+The builder does not allocate, power on, change DHCP, or write to block devices.
+"""
+import argparse
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+import yaml
+
+# https://download.proxmox.com/iso/
+IMAGE = "proxmox-ve_9.3-1.iso"
+SHA256 = "cc4fc97b9ac3a5712ad5b665195753571923a18e11f5c2ebb113fdc29a50bd36"
+FIELDS = {"version", "system_id", "fqdn", "mac", "disk_serial", "address",
+          "gateway", "technitium", "email"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def profile(path):
+    # A flat string map keeps implicit YAML types and duplicate keys out.
+    doc = yaml.compose(path.read_text(), Loader=yaml.BaseLoader)
+    require(isinstance(doc, yaml.MappingNode), "expected a flat profile")
+    result = {}
+    for k, v in doc.value:
+        require(isinstance(k, yaml.ScalarNode) and isinstance(v, yaml.ScalarNode)
+                and k.value not in result, "duplicate or non-scalar profile field")
+        result[k.value] = v.value
+    require(set(result) == FIELDS and result["version"] == "pve/1",
+            "expected pve/1 profile with exactly " + ", ".join(sorted(FIELDS)))
+    return result
+
+
+def check(p, machine):
+    require(machine["system_id"] == p["system_id"] and machine["status_name"] == "Allocated"
+            and machine["architecture"] == "amd64/generic"
+            and machine["commissioning_status_name"] == "Passed",
+            "require the exact commissioned, allocated amd64 machine")
+    labels = p["fqdn"].split(".")
+    require(len(labels) >= 3 and len(p["fqdn"]) <= 253 and labels[0] == machine["hostname"]
+            and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels),
+            "FQDN must match the MAAS hostname")
+    require(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", p["email"]), "invalid contact address")
+    nic = machine["boot_interface"]
+    require(re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", p["mac"])
+            and nic["mac_address"] == p["mac"], "PXE MAC mismatch")
+    serial = p["disk_serial"]
+    require(re.fullmatch(r"[A-Za-z0-9_.:-]+", serial)
+            and sum(d.get("type") == "physical" and d.get("serial") == serial
+                    for d in machine["blockdevice_set"]) == 1,
+            "expected one physical disk with the exact reviewed serial")
+    ip = ipaddress.IPv4Interface(p["address"])
+    gw = ipaddress.IPv4Address(p["gateway"])
+    dns = ipaddress.IPv4Address(p["technitium"])
+    require(ip.ip != gw and ip.ip != dns and gw in ip.network
+            and not {ip.ip, gw, dns} & {ip.network.network_address, ip.network.broadcast_address}
+            and all(not (a.is_unspecified or a.is_loopback or a.is_multicast) for a in (ip.ip, gw, dns)),
+            "invalid management IP, gateway or resolver")
+    require(any(link.get("mode") == "static" and link.get("ip_address") == str(ip.ip)
+                and (link.get("subnet") or {}).get("cidr") == str(ip.network)
+                for link in nic["links"]), "management IP and subnet must match the MAAS boot NIC")
+
+
+def answer(p, pubkey, password_hash):
+    require(re.fullmatch(r"\$6\$[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}", password_hash),
+            "supply a SHA-512 crypt root hash via stdin")
+    require(re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]+=*", pubkey), "expected one Ed25519 public key")
+    q = json.dumps
+    result = f"""[global]
+country = "us"
+keyboard = "en-us"
+timezone = "UTC"
+fqdn = {q(p['fqdn'])}
+mailto = {q(p['email'])}
+root-password-hashed = {q(password_hash)}
+root-ssh-keys = [{q(pubkey)}]
+reboot-on-error = false
+reboot-mode = "power-off"
+
+[network]
+source = "from-answer"
+cidr = {q(p['address'])}
+gateway = {q(p['gateway'])}
+dns = {q(p['technitium'])}
+filter.ID_NET_NAME_MAC = {q('*' + p['mac'].replace(':', ''))}
+
+[disk-setup]
+filesystem = "ext4"
+filter.ID_SERIAL_SHORT = {q(p['disk_serial'])}
+"""
+    tomllib.loads(result)
+    return result
+
+
+def build(source, destination, content, console):
+    # Follow the upstream assistant's ISO mode on ARM64, where the amd64
+    # assistant binary is unavailable. Keep the hybrid boot metadata and UUID.
+    require(destination.is_absolute() and not destination.exists(), "choose a new absolute ISO path")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+        tmp = Path(work)
+        iso = tmp / IMAGE
+        shutil.copyfile(source, iso)
+        with iso.open("rb") as f:
+            require(hashlib.file_digest(f, "sha256").hexdigest() == SHA256, "unexpected ISO digest")
+        report = subprocess.check_output(["xorriso", "-indev", iso, "-report_system_area", "cmd"],
+                                         text=True, stderr=subprocess.DEVNULL)
+        uuid = re.search(r"^-volume_date uuid '?(\d+)'?", report, re.M)
+        require(uuid, "missing ISO volume UUID")
+        files = {"auto-installer-mode.toml": 'mode = "iso"\n', "answer.toml": content}
+        if console:
+            files["answer.toml"] += '\n[first-boot]\nsource = "from-iso"\n'
+            files["proxmox-first-boot"] = (
+                "#!/bin/sh\ncat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0\n")
+        cmd = ["xorriso", "-boot_image", "any", "keep", "-volume_date", "uuid", uuid[1], "-dev", iso]
+        for name, data in files.items():
+            path = tmp / name
+            path.write_text(data)
+            cmd += ["-map", path, "/" + name]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        os.link(iso, destination)  # Never overwrite a prior artifact.
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("profile", "machine", "public_key", "iso", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--lab-serial", action="store_true", help="emit public host key to VM serial console")
+    args = parser.parse_args()
+    os.umask(0o077)
+    p = profile(args.profile)
+    check(p, json.loads(args.machine.read_text()))
+    lines = args.public_key.read_text().strip().splitlines()
+    require(len(lines) == 1, "expected one public key")
+    pubkey = " ".join(lines[0].split()[:2])
+    subprocess.run(["ssh-keygen", "-lf", "-"], input=pubkey + "\n", text=True, check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    content = answer(p, pubkey, sys.stdin.read().strip())
+    build(args.iso, args.output, content, args.lab_serial)
+    print(f"Prepared {IMAGE} for {p['system_id']} on {p['disk_serial']}. Keep output private.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
+        sys.exit(str(exc) if type(exc) is ValueError else f"media build failed ({type(exc).__name__})")

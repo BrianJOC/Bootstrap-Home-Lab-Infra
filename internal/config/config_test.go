@@ -1,11 +1,37 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestMAASDeploymentPublicKey(t *testing.T) {
+	rc := validRunConfig()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	rc.MAASDeploymentPublicKey = value
+	if err := Validate(rc); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"ssh-ed25519 bad", value + " extra", "not a public key", value + "\n" + value} {
+		rc.MAASDeploymentPublicKey = invalid
+		if err := Validate(rc); err == nil {
+			t.Fatal("accepted invalid deployment key")
+		}
+	}
+}
 
 // validRunConfig returns a RunConfig with all required fields populated.
 func validRunConfig() *RunConfig {

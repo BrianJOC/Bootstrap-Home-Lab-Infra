@@ -63,9 +63,12 @@ vault_init_output_path: "/home/user/.local/share/bootstrap-home-infra/recovery/v
 # dhcp_range_low: "10.0.0.100"
 # dhcp_range_high: "10.0.0.199"
 #
-# MAAS is installed with DHCP disabled by default. Enabling this initiates an
-# interactive cutover for the dedicated lab VLAN; it never changes UniFi.
+# MAAS DHCP stays off. This flag prepares a dynamic range only.
 # maas_dhcp_enabled: false
+#
+# Optional deployment key for the MAAS user. Supply the first two fields
+# of a dedicated Ed25519 .pub file, without a comment. Never use a private key.
+# maas_ssh_public_key: "ssh-ed25519 ..."
 
 # ── Backup and recovery ─────────────────────────────────────────────────────
 #

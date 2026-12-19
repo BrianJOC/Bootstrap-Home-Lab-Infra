@@ -122,7 +122,7 @@ func SeedProject(source, destination string, cfg *config.Config) error {
 	if err = add("gitlab", map[string]any{"internal_domain": cfg.InternalDomain, "gitlab_url": "https://gitlab." + cfg.InternalDomain + "/api/v4/", "vault_address": p.VaultAddress, "maas_api_url": "http://" + cfg.BootstrapServerIP + ":5240/MAAS"}, map[string]string{"gitlab_token": "gitlab_token"}); err != nil {
 		return err
 	}
-	if err = add("maas", map[string]any{"internal_domain": cfg.InternalDomain, "maas_api_url": "http://" + cfg.BootstrapServerIP + ":5240/MAAS", "lab_subnet": cfg.LabVLANSubnet, "lab_vlan_id": cfg.LabVLANID, "dns_server": cfg.BootstrapServerIP, "lab_gateway": cfg.LabGateway, "dhcp_range_low": cfg.DHCPRangeLow, "dhcp_range_high": cfg.DHCPRangeHigh, "maas_dhcp_enabled": cfg.MAASDHCPEnabled}, map[string]string{"maas_api_key": "maas_api_key"}); err != nil {
+	if err = add("maas", map[string]any{"internal_domain": cfg.InternalDomain, "maas_api_url": "http://" + cfg.BootstrapServerIP + ":5240/MAAS", "lab_subnet": cfg.LabVLANSubnet, "lab_vlan_id": cfg.LabVLANID, "dns_server": cfg.BootstrapServerIP, "lab_gateway": cfg.LabGateway, "dhcp_range_low": cfg.DHCPRangeLow, "dhcp_range_high": cfg.DHCPRangeHigh, "maas_dhcp_enabled": cfg.MAASDHCPEnabled, "maas_ssh_public_key": cfg.MAASDeploymentPublicKey}, map[string]string{"maas_api_key": "maas_api_key"}); err != nil {
 		return err
 	}
 	if cfg.K3sEnabled {

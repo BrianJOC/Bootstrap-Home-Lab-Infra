@@ -1,0 +1,60 @@
+---
+- name: Install the DNS ownership check for MAAS startup
+  ansible.builtin.copy:
+    src: maas-dns-ready.sh
+    dest: /usr/local/sbin/maas-dns-ready
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Verify the DNS listeners before changing MAAS
+  ansible.builtin.command: /usr/local/sbin/maas-dns-ready 1
+  changed_when: false
+
+- name: Create MAAS supervisor override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/snap.maas.supervisor.service.d
+    state: directory
+    mode: "0755"
+
+# SocketBindDeny adds defense on systems with systemd BPF support. The
+# required startup check also operates on the stock Ubuntu 24.04 arm64 VM.
+- name: Order MAAS after Technitium and protect DNS listeners
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/snap.maas.supervisor.service.d/technitium.conf
+    mode: "0644"
+    content: |
+      [Unit]
+      Requires=docker.service
+      After=docker.service
+
+      [Service]
+      ExecStartPre=/usr/local/sbin/maas-dns-ready
+      SocketBindDeny=53
+  notify: Apply MAAS DNS boundary
+
+- name: Apply the DNS boundary before configuring MAAS
+  ansible.builtin.meta: flush_handlers
+
+- name: Ensure the DNS probe is installed
+  ansible.builtin.apt:
+    name: bind9-dnsutils
+    state: present
+
+- name: Verify private resolution at Technitium over UDP and TCP
+  ansible.builtin.command:
+    argv:
+      - dig
+      - "@{{ bootstrap_server_ip }}"
+      - "maas.{{ internal_domain }}."
+      - A
+      - "+short"
+      - "+tries=1"
+      - "+time=3"
+      - "{{ item }}"
+  loop:
+    - "+notcp"
+    - "+tcp"
+  register: maas_dns_probe
+  changed_when: false
+  failed_when: maas_dns_probe.rc != 0 or maas_dns_probe.stdout_lines != [bootstrap_server_ip]

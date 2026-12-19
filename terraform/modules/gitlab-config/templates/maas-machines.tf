@@ -6,12 +6,20 @@ locals {
   }
   deploy_nodes = {
     for name, node in local.nodes : name => node
-    if try(node.deploy, true)
+    if try(node.deploy == true, false)
   }
 }
 
 resource "maas_machine" "adopted" {
   for_each = local.nodes
+
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition     = try(each.value.deploy == true || each.value.deploy == false, false)
+      error_message = "Set deploy explicitly to true or false. Never toggle an installed node to false to power it off."
+    }
+  }
 
   hostname         = each.value.hostname
   architecture     = each.value.architecture
@@ -25,6 +33,10 @@ resource "maas_machine" "adopted" {
 # resources prevents a merged adoption definition from stopping at Ready.
 resource "maas_instance" "adopted" {
   for_each = local.deploy_nodes
+
+  lifecycle {
+    prevent_destroy = true
+  }
 
   allocate_params {
     hostname     = maas_machine.adopted[each.key].hostname

@@ -118,9 +118,9 @@ break-glass interface. Normal changes are driven by GitLab.
 
 MAAS (Metal as a Service) handles bare-metal server provisioning. When you add a new physical server to your lab, MAAS PXE-boots it, enumerates its hardware, and deploys the reviewed Ubuntu series. `just adopt-server <ip>` performs a pinned-SSH read-only audit, displays the exact node definition and OS-replacement warning, requires approval, and opens a draft GitLab MR. It refreshes its short-lived GitLab credential over the pinned bootstrap-host connection when needed and refuses duplicate definitions or open adoption drafts. After merge, Terraform registers/commissions the machine and uses the separate MAAS instance lifecycle to deploy it; k3s join waits for deliberate confirmation of the replacement OS SSH fingerprint.
 
-MAAS can take over DHCP for one dedicated lab VLAN, ensuring new servers get consistent IP assignments. This is disabled by default and requires an explicit cutover after the tool verifies the VLAN, range, Technitium, and absence of another DHCP authority. UniFi continues to provide DHCP to ordinary home networks.
+Technitium owns DNS. The MAAS DHCP flag only prepares a dynamic range. Keep it off until a separate, verified lab VLAN cutover. UniFi serves ordinary home networks.
 
-For a single-server setup, MAAS may feel like overkill. It earns its place when you start adding physical machines — it turns "SSH in and reinstall Ubuntu by hand" into "merge a pull request."
+For a **blank server**, use [the MAAS commissioning and Proxmox installation guide](docs/runbooks/proxmox-server.md). PXE commissioning works before an OS exists. A Proxmox host uses a separate, operator-booted installer. Keep it out of the Ubuntu deployment path.
 
 #### k3s and Terraform (post-bootstrap)
 
@@ -223,7 +223,8 @@ Copy `config.yaml.example` to `config.yaml` and fill in your values. Secrets go 
 | `lab_vlan_id` | *(optional)* Dedicated lab VLAN tag; `0` means untagged |
 | `lab_vlan_interface` | *(required for MAAS DHCP)* Target interface that receives the lab VLAN |
 | `dhcp_range_low`, `dhcp_range_high` | *(required for MAAS DHCP)* Dynamic range contained by the lab subnet |
-| `maas_dhcp_enabled` | *(optional, default `false`)* Start the explicit MAAS DHCP cutover |
+| `maas_dhcp_enabled` | *(optional, default `false`)* Prepare the dynamic range only |
+| `maas_ssh_public_key` | Ed25519 public key without a comment, required before a GitOps Ubuntu deployment |
 | `backup_enabled` | *(optional)* Configure automated encrypted Restic backups; wizard recommends enabling |
 | `backup_repository` | Restic repository path or URI, such as a mounted TrueNAS dataset |
 | `backup_on_calendar` | Backup schedule; default is daily at 02:30 local time |

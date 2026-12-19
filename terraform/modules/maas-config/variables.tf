@@ -18,6 +18,16 @@ variable "dns_server" {
   description = "IP address of the Technitium DNS server to configure as MAAS upstream"
 }
 
+variable "maas_ssh_public_key" {
+  type        = string
+  default     = ""
+  description = "Optional operator public key for machines deployed by this MAAS user."
+  validation {
+    condition     = var.maas_ssh_public_key == "" || can(regex("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$", var.maas_ssh_public_key))
+    error_message = "Use one Ed25519 public key without a comment."
+  }
+}
+
 variable "lab_gateway" {
   type        = string
   description = "Default gateway IP for the lab subnet"
