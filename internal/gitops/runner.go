@@ -384,7 +384,7 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	}
 	var summary struct {
 		ResourceChanges []resourceChange `json:"resource_changes"`
-		Drift []resourceChange `json:"resource_drift"`
+		Drift           []resourceChange `json:"resource_drift"`
 	}
 	if err = json.Unmarshal(output, &summary); err != nil {
 		return fmt.Errorf("invalid saved-plan JSON")
@@ -395,7 +395,7 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 			return r.checkMachineMigration(ctx, summary.ResourceChanges, summary.Drift)
 		case "bootstrap-maas":
 			for _, drift := range summary.Drift {
-				if drift.Type=="maas_boot_source_selection" || drift.Type=="maas_ssh_keys" {
+				if drift.Type == "maas_boot_source_selection" || drift.Type == "maas_ssh_keys" {
 					return fmt.Errorf("MAAS selection or key drift detected, review ownership before resuming")
 				}
 			}

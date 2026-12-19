@@ -187,10 +187,10 @@ func maasBootstrapState(current, legacy string) ([]byte, error) {
 		if os.IsNotExist(err) {
 			continue
 		}
-		if err != nil || state != nil || len(data)==0 {
+		if err != nil || state != nil || len(data) == 0 {
 			return nil, fmt.Errorf("cannot verify unique bootstrap-maas state, inspect protected and legacy paths")
 		}
-		state=data
+		state = data
 	}
-	return state,nil
+	return state, nil
 }
