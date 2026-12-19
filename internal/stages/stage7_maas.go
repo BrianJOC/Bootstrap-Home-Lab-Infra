@@ -56,18 +56,24 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 	if handoffComplete {
 		return fmt.Errorf("MAAS bootstrap is closed after GitLab handoff, use host reconciliation")
 	}
+	bootSource, err := cfg.MAASBootSource()
+	if err != nil {
+		return err
+	}
 	if cfg.MAASDHCPEnabled && !rc.Headless {
 		approved, err := sink.Confirm(fmt.Sprintf(
-			"MAAS DHCP is enabled only for lab VLAN %d (%s) on %s. Continue with preflight?",
+			"Prepare only the dynamic range %s–%s for lab VLAN %d (%s) on %s? DHCP authority stays unchanged.",
+			cfg.DHCPRangeLow,
+			cfg.DHCPRangeHigh,
 			cfg.LabVLANID,
 			cfg.LabVLANSubnet,
 			cfg.LabVLANInterface,
 		))
 		if err != nil {
-			return fmt.Errorf("confirming MAAS DHCP preflight: %w", err)
+			return fmt.Errorf("confirming MAAS dynamic range preparation: %w", err)
 		}
 		if !approved {
-			return fmt.Errorf("MAAS DHCP preflight was not approved")
+			return fmt.Errorf("MAAS dynamic range preparation was not approved")
 		}
 	}
 
@@ -111,6 +117,7 @@ func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secre
 		"terraform/environments/bootstrap/maas",
 		map[string]string{
 			"maas_api_url":        maasAPIURL(cfg),
+			"maas_boot_source_id": intToStr(bootSource),
 			"internal_domain":     cfg.InternalDomain,
 			"lab_subnet":          cfg.LabVLANSubnet,
 			"lab_vlan_id":         intToStr(cfg.LabVLANID),

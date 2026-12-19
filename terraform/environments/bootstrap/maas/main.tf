@@ -24,6 +24,7 @@ module "maas" {
   dhcp_range_low      = var.dhcp_range_low
   dhcp_range_high     = var.dhcp_range_high
   maas_dhcp_enabled   = var.maas_dhcp_enabled
+  maas_boot_source_id = var.maas_boot_source_id
   maas_ssh_public_key = var.maas_ssh_public_key
 }
 
@@ -44,6 +45,14 @@ variable "dns_server" { type = string }
 variable "lab_gateway" { type = string }
 variable "dhcp_range_low" { type = string }
 variable "dhcp_range_high" { type = string }
-variable "maas_dhcp_enabled" { type = bool }
+variable "maas_dhcp_enabled" {
+  type    = bool
+  default = false
+}
+variable "maas_boot_source_id" {
+  type        = number
+  nullable    = false
+  description = "Ubuntu boot source ID verified on this controller before apply."
+}
 
 output "space_name" { value = module.maas.space_name }

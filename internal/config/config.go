@@ -29,6 +29,20 @@ var (
 	}
 )
 
+// BootSourceID keeps YAML floating-point values from being truncated to an integer.
+type BootSourceID int
+
+const defaultBootSourceID = 1
+
+func (id *BootSourceID) UnmarshalYAML(node *yaml.Node) error {
+	var n int
+	if node.ShortTag() != "!!int" || node.Decode(&n) != nil || n <= 0 {
+		return fmt.Errorf("maas_boot_source_id must be a positive integer")
+	}
+	*id = BootSourceID(n)
+	return nil
+}
+
 // Config is the strict, non-sensitive structural configuration from
 // config.yaml. Defaults are applied before YAML decoding so an explicitly
 // configured false value overrides a default true value.
@@ -47,15 +61,16 @@ type Config struct {
 	CertificateRenewBeforeDays        int    `yaml:"certificate_renew_before_days"`
 	CertificateRenewalRandomizedDelay string `yaml:"certificate_renewal_randomized_delay"`
 
-	BootstrapServerIP       string `yaml:"bootstrap_server_ip"`
-	LabVLANSubnet           string `yaml:"lab_vlan_subnet"`
-	LabGateway              string `yaml:"lab_gateway"`
-	LabVLANID               int    `yaml:"lab_vlan_id"`
-	LabVLANInterface        string `yaml:"lab_vlan_interface,omitempty"`
-	DHCPRangeLow            string `yaml:"dhcp_range_low,omitempty"`
-	DHCPRangeHigh           string `yaml:"dhcp_range_high,omitempty"`
-	MAASDHCPEnabled         bool   `yaml:"maas_dhcp_enabled"`
-	MAASDeploymentPublicKey string `yaml:"maas_ssh_public_key,omitempty"`
+	BootstrapServerIP       string        `yaml:"bootstrap_server_ip"`
+	LabVLANSubnet           string        `yaml:"lab_vlan_subnet"`
+	LabGateway              string        `yaml:"lab_gateway"`
+	LabVLANID               int           `yaml:"lab_vlan_id"`
+	LabVLANInterface        string        `yaml:"lab_vlan_interface,omitempty"`
+	DHCPRangeLow            string        `yaml:"dhcp_range_low,omitempty"`
+	DHCPRangeHigh           string        `yaml:"dhcp_range_high,omitempty"`
+	MAASDHCPEnabled         bool          `yaml:"maas_dhcp_enabled"`
+	MAASBootSourceID        *BootSourceID `yaml:"maas_boot_source_id,omitempty"`
+	MAASDeploymentPublicKey string        `yaml:"maas_ssh_public_key,omitempty"`
 
 	BackupEnabled               bool   `yaml:"backup_enabled"`
 	BackupRepository            string `yaml:"backup_repository,omitempty"`
@@ -132,11 +147,24 @@ type Config struct {
 	APIInsecure          bool   `yaml:"-"`
 }
 
+// MAASBootSource returns the candidate ID. The controller must verify the source
+// before applying a selection, including when using the default.
+func (c *Config) MAASBootSource() (int, error) {
+	if c.MAASBootSourceID == nil {
+		return defaultBootSourceID, nil
+	}
+	if *c.MAASBootSourceID <= 0 {
+		return 0, fmt.Errorf("maas_boot_source_id must be a positive integer")
+	}
+	return int(*c.MAASBootSourceID), nil
+}
+
 // DefaultConfig returns the accepted defaults before operator-specific values
 // are applied.
 func DefaultConfig() *Config {
 	return &Config{
 		SSHUser:                           "ubuntu",
+		MAASBootSourceID:                  new(BootSourceID(defaultBootSourceID)),
 		CertificateRenewalEnabled:         true,
 		CertificateRenewalOnCalendar:      "daily",
 		CertificateRenewBeforeDays:        30,
@@ -270,6 +298,10 @@ func Load(configPath, envPath string) (*RunConfig, error) {
 		if decodeErr := decoder.Decode(cfg); decodeErr != nil {
 			return nil, fmt.Errorf("parsing config file %q: %w", configPath, decodeErr)
 		}
+		// An explicit YAML null clears the default without calling UnmarshalYAML.
+		if cfg.MAASBootSourceID == nil {
+			return nil, fmt.Errorf("maas_boot_source_id must be a positive integer")
+		}
 		var extra any
 		if decodeErr := decoder.Decode(&extra); decodeErr != io.EOF {
 			if decodeErr == nil {
@@ -364,6 +396,9 @@ func Validate(rc *RunConfig) error {
 	gateway := net.ParseIP(rc.LabGateway)
 	if gateway == nil || !labNet.Contains(gateway) {
 		return fmt.Errorf("lab_gateway %q must be an IP inside lab_vlan_subnet", rc.LabGateway)
+	}
+	if _, err := rc.MAASBootSource(); err != nil {
+		return err
 	}
 	if rc.MAASDeploymentPublicKey != "" {
 		key, _, _, _, err := gossh.ParseAuthorizedKey([]byte(rc.MAASDeploymentPublicKey))

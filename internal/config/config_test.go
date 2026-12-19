@@ -10,6 +10,35 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestLoadMAASBootSourceID(t *testing.T) {
+	for _, value := range []string{"1", "17", "0", "-1", "2.5", "2.0", "null", "", "true", `"2"`, "[]", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("maas_boot_source_id: "+value+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path, "")
+			if value == "1" || value == "17" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "maas_boot_source_id") {
+				t.Fatalf("expected boot source diagnostic, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateMAASBootSource(t *testing.T) {
+	rc := validRunConfig()
+	for _, id := range []BootSourceID{0, -1} {
+		rc.MAASBootSourceID = &id
+		if err := Validate(rc); err == nil || !strings.Contains(err.Error(), "maas_boot_source_id") {
+			t.Fatalf("expected boot source diagnostic for %d, got %v", id, err)
+		}
+	}
+}
+
 func TestMAASDeploymentPublicKey(t *testing.T) {
 	rc := validRunConfig()
 	pub, _, err := ed25519.GenerateKey(nil)

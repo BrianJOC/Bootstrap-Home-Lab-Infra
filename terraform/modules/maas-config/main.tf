@@ -23,7 +23,7 @@ resource "maas_configuration" "site_name" {
 # A fresh 3.4 snap selects Focal for commissioning. Keep that selection
 # intact and explicitly select the day-two Ubuntu deployment image too.
 resource "maas_boot_source_selection" "noble" {
-  boot_source = 1
+  boot_source = var.maas_boot_source_id
   os          = "ubuntu"
   release     = "noble"
   arches      = ["amd64"]

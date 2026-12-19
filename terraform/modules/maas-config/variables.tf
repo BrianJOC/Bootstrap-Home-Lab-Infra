@@ -18,6 +18,15 @@ variable "dns_server" {
   description = "IP address of the Technitium DNS server to configure as MAAS upstream"
 }
 
+variable "maas_boot_source_id" {
+  type     = number
+  nullable = false
+  validation {
+    condition     = var.maas_boot_source_id > 0 && floor(var.maas_boot_source_id) == var.maas_boot_source_id
+    error_message = "maas_boot_source_id must be a positive integer."
+  }
+}
+
 variable "maas_ssh_public_key" {
   type        = string
   default     = ""
@@ -52,6 +61,6 @@ variable "maas_dhcp_enabled" {
     condition = !var.maas_dhcp_enabled || (
       var.dhcp_range_low != "" && var.dhcp_range_high != ""
     )
-    error_message = "Enabling MAAS DHCP requires both range endpoints."
+    error_message = "Preparing a MAAS dynamic range requires both endpoints."
   }
 }
