@@ -19,33 +19,59 @@
     ansible_python_interpreter: "{{ ansible_playbook_python }}"
   become: false
 
-- name: Validate the opt-in MAAS DHCP boundary
-  ansible.builtin.assert:
-    that:
-      - lab_vlan_interface | length > 0
-      - dhcp_range_low | length > 0
-      - dhcp_range_high | length > 0
-    fail_msg: "MAAS DHCP requires one explicit interface and dynamic range."
+- name: Check the lab network before preparing a MAAS dynamic range
   when: maas_dhcp_enabled | bool
+  block:
+    - name: Require a single lab interface and both endpoints
+      ansible.builtin.assert:
+        that:
+          - lab_vlan_interface is match('^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$')
+          - lab_vlan_interface != 'lo'
+          - dhcp_range_low | length > 0
+          - dhcp_range_high | length > 0
 
-- name: Confirm the selected lab interface exists
-  ansible.builtin.command:
-    cmd: "ip link show dev {{ lab_vlan_interface }}"
-  changed_when: false
-  when: maas_dhcp_enabled | bool
+    - name: Read IPv4 addresses on the selected lab interface
+      ansible.builtin.command:
+        argv: [ip, -j, "-4", address, show, dev, "{{ lab_vlan_interface }}"]
+      register: maas_lab_addresses
+      changed_when: false
 
-- name: Confirm the lab gateway is reachable before any Terraform cutover
-  ansible.builtin.command:
-    cmd: "ping -c 1 -W 2 {{ lab_gateway }}"
-  changed_when: false
-  when: maas_dhcp_enabled | bool
+    - name: Require the exact connected subnet and exclude local addresses from the pool
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import ipaddress
+            import json
+            import sys
 
-- name: Record that Ansible does not mutate DHCP ownership
-  ansible.builtin.debug:
-    msg: >-
-      MAAS DHCP preflight passed for {{ lab_vlan_subnet }} on
-      {{ lab_vlan_interface }}. Terraform owns any later MAAS API cutover.
-  when: maas_dhcp_enabled | bool
+            subnet = ipaddress.IPv4Network(sys.argv[1])
+            low, high = map(ipaddress.IPv4Address, sys.argv[2:])
+            addresses = [
+                ipaddress.IPv4Interface(f"{row['local']}/{row['prefixlen']}")
+                for link in json.load(sys.stdin) for row in link["addr_info"]
+            ]
+            if not any(addr.network == subnet for addr in addresses):
+                sys.exit("Selected interface has no address on the specified lab subnet")
+            if any(low <= addr.ip <= high for addr in addresses):
+                sys.exit("Dynamic range includes a lab interface address")
+          - "{{ lab_vlan_subnet }}"
+          - "{{ dhcp_range_low }}"
+          - "{{ dhcp_range_high }}"
+        stdin: "{{ maas_lab_addresses.stdout }}"
+      changed_when: false
+
+    - name: Confirm the lab gateway is reachable over the selected interface
+      ansible.builtin.command:
+        argv: [ping, "-4", -I, "{{ lab_vlan_interface }}", -c, "1", -W, "2", "{{ lab_gateway }}"]
+      changed_when: false
+
+    - name: Report the range preparation boundary
+      ansible.builtin.debug:
+        msg: >-
+          Lab network verified for {{ lab_vlan_subnet }} on {{ lab_vlan_interface }}.
+          Terraform prepares a dynamic range only. DHCP authority stays unchanged.
 
 # Idempotency gate: check if MAAS snap is already installed
 - name: Check if MAAS snap is installed

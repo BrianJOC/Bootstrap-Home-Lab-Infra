@@ -484,3 +484,63 @@ func TestLoad_SecretsFromEnv(t *testing.T) {
 		t.Errorf("AdminPassword = %q", rc.Secrets.AdminPassword)
 	}
 }
+
+func TestMAASDHCPBoolean(t *testing.T) {
+	for _, value := range []string{"true", "false", "null", "yes", "1", `"true"`} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("maas_dhcp_enabled: "+value+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rc, err := Load(path, "")
+			if value == "true" || value == "false" {
+				if err != nil || rc.MAASDHCPEnabled != (value == "true") {
+					t.Fatalf("boolean flag failed to round-trip: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted a non-boolean DHCP flag")
+			}
+		})
+	}
+}
+
+func TestMAASDHCPRange(t *testing.T) {
+	for name, edit := range map[string]func(*RunConfig){
+		"interface argument": func(c *RunConfig) { c.LabVLANInterface = "eth0 up" },
+		"loopback":           func(c *RunConfig) { c.LabVLANInterface = "lo" },
+		"invalid VLAN":       func(c *RunConfig) { c.LabVLANID = 4095 },
+		"host bits":          func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.2/24" },
+		"IPv6":               func(c *RunConfig) { c.LabVLANSubnet, c.LabGateway = "fd00::/64", "fd00::1" },
+		"mapped":             func(c *RunConfig) { c.DHCPRangeLow = "::ffff:10.0.0.100" },
+		"empty low":          func(c *RunConfig) { c.DHCPRangeLow = "" },
+		"outside":            func(c *RunConfig) { c.DHCPRangeHigh = "10.0.1.1" },
+		"network":            func(c *RunConfig) { c.DHCPRangeLow, c.LabGateway = "10.0.0.0", "10.0.0.220" },
+		"broadcast":          func(c *RunConfig) { c.DHCPRangeHigh = "10.0.0.255" },
+		"reversed":           func(c *RunConfig) { c.DHCPRangeLow = "10.0.0.200" },
+		"equal":              func(c *RunConfig) { c.DHCPRangeLow = c.DHCPRangeHigh },
+		"gateway network":    func(c *RunConfig) { c.LabGateway = "10.0.0.0" },
+		"gateway broadcast":  func(c *RunConfig) { c.LabGateway = "10.0.0.255" },
+		"gateway inside":     func(c *RunConfig) { c.LabGateway = "10.0.0.157" },
+		"gateway endpoint":   func(c *RunConfig) { c.LabGateway = c.DHCPRangeLow },
+		"DNS endpoint":       func(c *RunConfig) { c.BootstrapServerIP = c.DHCPRangeHigh },
+		"DNS inside":         func(c *RunConfig) { c.BootstrapServerIP = "10.0.0.151" },
+		"shared address":     func(c *RunConfig) { c.BootstrapServerIP = c.LabGateway },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rc := validRunConfig()
+			rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "enp1s0.37"
+			rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			edit(rc)
+			if err := Validate(rc); err == nil {
+				t.Fatal("unsafe MAAS range accepted")
+			}
+		})
+	}
+	rc := validRunConfig()
+	rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "enp1s0.37"
+	rc.LabVLANSubnet, rc.BootstrapServerIP = "10.0.0.0/23", "10.0.1.2"
+	rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.254", "10.0.1.1"
+	if err := Validate(rc); err != nil {
+		t.Fatalf("rejected valid range across octets: %v", err)
+	}
+}

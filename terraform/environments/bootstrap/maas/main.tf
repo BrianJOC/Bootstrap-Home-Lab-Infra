@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.6"
+  required_version = ">= 1.9"
   required_providers {
     maas = {
       source  = "canonical/maas"
@@ -43,8 +43,14 @@ variable "lab_subnet" { type = string }
 variable "lab_vlan_id" { type = number }
 variable "dns_server" { type = string }
 variable "lab_gateway" { type = string }
-variable "dhcp_range_low" { type = string }
-variable "dhcp_range_high" { type = string }
+variable "dhcp_range_low" {
+  type    = string
+  default = ""
+}
+variable "dhcp_range_high" {
+  type    = string
+  default = ""
+}
 variable "maas_dhcp_enabled" {
   type    = bool
   default = false

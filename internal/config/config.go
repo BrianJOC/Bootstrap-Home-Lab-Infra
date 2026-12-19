@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 )
 
 var (
+	labInterfaceRE    = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
 	internalDomainRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$`)
 	validDataDiskRE   = regexp.MustCompile(`^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+|vd[a-z]+)$`)
 	sshFingerprintRE  = regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}=?$`)
@@ -293,6 +295,18 @@ func Load(configPath, envPath string) (*RunConfig, error) {
 		return nil, fmt.Errorf("reading config file %q: %w", configPath, err)
 	}
 	if err == nil {
+		// A bool field alone also accepts YAML 1.1 aliases such as "yes"
+		// and treats an explicit null like an omitted value.
+		var flags struct {
+			DHCP any `yaml:"maas_dhcp_enabled"`
+		}
+		flags.DHCP = false
+		if err := yaml.Unmarshal(data, &flags); err != nil {
+			return nil, fmt.Errorf("parsing config file %q: %w", configPath, err)
+		}
+		if _, ok := flags.DHCP.(bool); !ok {
+			return nil, fmt.Errorf("maas_dhcp_enabled must be a boolean")
+		}
 		decoder := yaml.NewDecoder(bytes.NewReader(data))
 		decoder.KnownFields(true)
 		if decodeErr := decoder.Decode(cfg); decodeErr != nil {
@@ -407,10 +421,7 @@ func Validate(rc *RunConfig) error {
 		}
 	}
 	if rc.MAASDHCPEnabled {
-		if strings.TrimSpace(rc.LabVLANInterface) == "" {
-			return fmt.Errorf("lab_vlan_interface is required when maas_dhcp_enabled is true")
-		}
-		if err := validateDHCPRange(labNet, rc.DHCPRangeLow, rc.DHCPRangeHigh); err != nil {
+		if err := validateDHCPRange(rc.Config); err != nil {
 			return err
 		}
 	}
@@ -519,25 +530,37 @@ func Validate(rc *RunConfig) error {
 	return nil
 }
 
-func validateDHCPRange(network *net.IPNet, lowValue, highValue string) error {
-	low := net.ParseIP(lowValue)
-	high := net.ParseIP(highValue)
-	if low == nil || high == nil || !network.Contains(low) || !network.Contains(high) {
-		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be IPs inside lab_vlan_subnet")
+func validateDHCPRange(c *Config) error {
+	if !labInterfaceRE.MatchString(c.LabVLANInterface) || c.LabVLANInterface == "lo" {
+		return fmt.Errorf("lab_vlan_interface must name one non-loopback lab interface")
 	}
-	low4, high4 := low.To4(), high.To4()
-	if low4 == nil || high4 == nil {
-		return fmt.Errorf("v1 MAAS DHCP range must use IPv4")
+	if c.LabVLANID < 0 || c.LabVLANID > 4094 {
+		return fmt.Errorf("lab_vlan_id must be 0 (untagged) or 1 through 4094")
 	}
-	for i := range low4 {
-		if low4[i] < high4[i] {
-			return nil
+	network, err := netip.ParsePrefix(c.LabVLANSubnet)
+	if err != nil || !network.Addr().Is4() || network != network.Masked() {
+		return fmt.Errorf("lab_vlan_subnet must be an IPv4 network CIDR")
+	}
+	// Both neighbours must be in the subnet, excluding network and broadcast.
+	usable := func(ip netip.Addr) bool {
+		return ip.Is4() && network.Contains(ip.Prev()) && network.Contains(ip.Next())
+	}
+	low, _ := netip.ParseAddr(c.DHCPRangeLow)
+	high, _ := netip.ParseAddr(c.DHCPRangeHigh)
+	if !usable(low) || !usable(high) || !low.Less(high) {
+		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be increasing usable IPv4 addresses inside lab_vlan_subnet")
+	}
+	gateway, _ := netip.ParseAddr(c.LabGateway)
+	server, _ := netip.ParseAddr(c.BootstrapServerIP)
+	if !usable(gateway) || !server.Is4() || gateway == server || (network.Contains(server) && !usable(server)) {
+		return fmt.Errorf("lab_gateway and bootstrap_server_ip must be distinct usable IPv4 addresses with the gateway on the lab subnet")
+	}
+	for _, reserved := range []netip.Addr{gateway, server} {
+		if !reserved.Less(low) && !high.Less(reserved) {
+			return fmt.Errorf("DHCP range must exclude lab_gateway and bootstrap_server_ip")
 		}
-		if low4[i] > high4[i] {
-			return fmt.Errorf("dhcp_range_low must be less than dhcp_range_high")
-		}
 	}
-	return fmt.Errorf("dhcp_range_low must be less than dhcp_range_high")
+	return nil
 }
 
 func validateSimpleInterval(name, value string) error {

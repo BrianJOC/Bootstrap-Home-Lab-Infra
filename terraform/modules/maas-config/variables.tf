@@ -44,12 +44,33 @@ variable "lab_gateway" {
 
 variable "dhcp_range_low" {
   type        = string
+  default     = ""
   description = "Start IP of the DHCP dynamic range within the lab subnet"
 }
 
 variable "dhcp_range_high" {
   type        = string
+  default     = ""
   description = "End IP of the DHCP dynamic range within the lab subnet"
+}
+
+locals {
+  # Compare unsigned IPv4 values, including ranges crossing octet boundaries.
+  lab_addresses = {
+    network   = try(cidrhost(var.lab_subnet, 0), "")
+    broadcast = try(cidrhost(var.lab_subnet, -1), "")
+    gateway   = var.lab_gateway
+    server    = var.dns_server
+    low       = var.dhcp_range_low
+    high      = var.dhcp_range_high
+  }
+  ipv4 = {
+    for name, ip in local.lab_addresses : name => try(
+      cidrhost("${ip}/32", 0) == ip && can(cidrnetmask("${ip}/32")) ?
+      sum([for i, octet in split(".", ip) : tonumber(octet) * pow(256, 3 - i)]) : null,
+      null
+    )
+  }
 }
 
 variable "maas_dhcp_enabled" {
@@ -58,9 +79,15 @@ variable "maas_dhcp_enabled" {
   description = "Opt in to a MAAS dynamic range on the single validated lab VLAN."
 
   validation {
-    condition = !var.maas_dhcp_enabled || (
-      var.dhcp_range_low != "" && var.dhcp_range_high != ""
+    condition = !var.maas_dhcp_enabled || try(
+      var.lab_vlan_id >= 0 && var.lab_vlan_id <= 4094 && floor(var.lab_vlan_id) == var.lab_vlan_id &&
+      split("/", var.lab_subnet)[0] == local.lab_addresses.network &&
+      local.ipv4.network < local.ipv4.low && local.ipv4.low < local.ipv4.high && local.ipv4.high < local.ipv4.broadcast &&
+      local.ipv4.network < local.ipv4.gateway && local.ipv4.gateway < local.ipv4.broadcast &&
+      !contains([local.ipv4.network, local.ipv4.broadcast, local.ipv4.gateway], local.ipv4.server) &&
+      alltrue([for ip in [local.ipv4.gateway, local.ipv4.server] : ip < local.ipv4.low || ip > local.ipv4.high]),
+      false
     )
-    error_message = "Preparing a MAAS dynamic range requires both endpoints."
+    error_message = "maas_dhcp_enabled requires VLAN 0–4094, an IPv4 network, a usable lab gateway and increasing usable in-subnet endpoints excluding the gateway and Technitium."
   }
 }

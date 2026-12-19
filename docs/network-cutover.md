@@ -27,7 +27,7 @@ flowchart LR
     C[Home clients] -->|DNS from UniFi DHCP| T[Technitium DNS]
     L[Lab clients and PXE nodes] -->|DNS| T
     U[UniFi gateway] -->|Routes networks and supplies DHCP<br/>except dedicated MAAS VLAN| C
-    M[MAAS DHCP<br/>explicit opt-in] -->|DHCP only on dedicated lab VLAN| L
+    M[MAAS DHCP<br/>future manual cutover] -->|DHCP only on dedicated lab VLAN| L
     T -->|Private zone answers| S[Homelab services]
     T -->|Recursive or forwarded queries| X[Configured upstream resolvers]
 ```
@@ -38,21 +38,25 @@ There must never be two active DHCP authorities on that VLAN.
 
 ## Required network inputs
 
-The wizard and structural configuration must collect:
+Review these fields in `config.yaml` before Stage 7.
 
 | Field | Purpose |
 |---|---|
 | `bootstrap_server_ip` | Stable address used by Technitium and service records |
-| `lab_vlan_id` | Dedicated lab/provisioning VLAN tag |
-| `lab_vlan_interface` | Target interface that can receive the lab VLAN |
+| `lab_vlan_id` | Dedicated lab VLAN tag (1–4094) or 0 for an untagged segment |
+| `lab_vlan_interface` | For range preparation, the target interface addressed on the lab subnet |
 | `lab_vlan_subnet` | Lab network CIDR |
 | `lab_gateway` | UniFi gateway address on the lab network |
-| `dhcp_range_low` / `dhcp_range_high` | MAAS dynamic range, contained by the lab subnet |
-| `maas_dhcp_enabled` | Explicit opt-in; defaults to `false` |
+| `dhcp_range_low` / `dhcp_range_high` | Inclusive first and last dynamic addresses. Required only for range preparation |
+| `maas_dhcp_enabled` | Boolean, defaults to `false`. Only `true` prepares a range |
+| `maas_boot_source_id` | Positive integer for the Ubuntu source on this MAAS controller. Verify 1 before accepting the default |
+| `maas_ssh_public_key` | Optional for bootstrap, required for Ubuntu deployment. One Ed25519 public key without a comment |
 
-The stable Technitium address must be outside every dynamic pool or protected by
-an equivalent reservation. The wizard rejects a gateway, server address, or
-DHCP range that is outside the subnet or overlaps another configured role.
+Keep Technitium reachable from the lab. Its stable address may be on a
+separate network. Exclude it from dynamic pools. Preserve existing boot
+selections and account keys. Stop on a conflicting source, unmanaged
+selection or proposed key replacement or removal. Keep the private key
+outside configuration and Git.
 
 ## Phase 1: Technitium for the homelab
 
@@ -74,49 +78,76 @@ restores the captured resolver configuration and leaves existing home networks
 untouched. A Stage 1 retry must distinguish a healthy existing Technitium
 instance from an unrelated process occupying a required port.
 
-## Phase 2: Optional MAAS DHCP cutover
+## Phase 2: Guard MAAS and prepare the lab
 
-**Implementation boundary.** This section describes the target cutover.
-The current Stage 7 flag prepares a dynamic range. It does not enable a
-VLAN DHCP service, run the full conflict drill or roll back a router.
-Keep the flag off until that separate procedure has been verified.
+### Keep TCP and UDP 53 with Technitium
 
-The lab subnet specifies Technitium alone, disables MAAS DNS and reverse
-zones, and permits the MAAS package proxy. The 3.4 snap supervises BIND
-even in this configuration. Its startup guard checks that Docker publishes
-Technitium on both DNS transports before the supervisor starts. The
-additional systemd bind restriction requires BPF support and cannot be
-assumed on Ubuntu. BIND may show BACKOFF or FATAL and retry. Verify
-Technitium directly over both transports and check MAAS API, rack and
-TFTP separately. If Technitium loses port 53, stop MAAS during the repair,
-restore Technitium first and verify the startup check before restarting MAAS.
-Do not advertise a MAAS resolver or expose a second DHCP server as a workaround.
+The MAAS subnet uses Technitium alone with `allow_dns = false`,
+`rdns_mode = 0` and `allow_proxy = true`. The snap can still start BIND and
+retry after a failure. Before starting the supervisor, the root-owned
+pre-start guard attaches cgroup BPF bind restrictions to its service tree
+and tests denial on port 53. This protects DNS during a Technitium outage.
+A busy socket, a startup dependency or `SocketBindDeny` alone cannot prove
+that protection. BIND can show BACKOFF or FATAL while the other services run.
 
-`maas_dhcp_enabled` defaults to `false`. With that default, Stage 7 installs MAAS,
-creates its durable network objects, imports images, and verifies the API without
-changing DHCP authority.
+For an authorized check on the controller, substitute the configured server
+address and domain. Expect `healthy` and exit zero.
 
-When the operator explicitly opts in, the TUI displays a cutover plan containing:
+```sh
+sudo /usr/local/sbin/maas-dns-guard health 192.168.1.100 home.example.com 5240
+```
 
-- interface, VLAN, subnet, gateway, and dynamic range;
-- the currently observed DHCP authority;
-- the proposed MAAS rack controller and DNS server;
-- the manual UniFi step and rollback instructions.
+Check each result independently when diagnosing a failure.
 
-The operator must disable UniFi DHCP on only the dedicated lab VLAN and confirm
-that action in the TUI. Bootstrap then repeats its conflict probe. It enables
-MAAS DHCP only when:
+- Match the loaded unit, startup receipt and active supervisor invocation.
+  Verify effective bind hooks for the running process tree.
+- Confirm Technitium owns both TCP and UDP 53 on IPv4 and enabled IPv6.
+  Query `maas.<internal_domain>.` directly at Technitium over UDP and TCP.
+  Each response must have exactly one A record equal to `bootstrap_server_ip`.
+- Require HTTP 200 from `GET /MAAS/api/2.0/version/` on loopback port 5240,
+  a running rackd and its TFTP listener on UDP 69. Check lease and PXE
+  traffic separately on an isolated fixture.
 
-1. the VLAN is present on the configured interface;
-2. the subnet, gateway, server address, and range validate;
-3. no other DHCP offer is observed during the bounded probe;
-4. the MAAS rack controller is healthy on that VLAN; and
-5. Technitium answers private and external queries from the VLAN.
+**Blocked or interrupted startup.** Freeze provisioning. If protection is
+unsupported, stale or ineffective, keep the supervisor stopped. Restore
+Technitium and check listeners and answers first. Repair kernel or cgroup
+support as needed. Resume the host reconciliation so it compares the reviewed
+files, loaded unit and running guard even if the override was already copied.
+Leave the startup inhibitor in place for reconciliation to release after
+loading the guard. Never bypass a failed check or restore an unprotected
+unit. After GitLab handoff use day-two host reconciliation. Do not replay
+bootstrap initialization or create new credentials. Repeat the independent
+checks after recovery and reboot.
 
-If MAAS activation or its verification fails, bootstrap disables any partially
-enabled MAAS DHCP configuration and tells the operator to re-enable UniFi DHCP
-on that lab network. Because v1 has no UniFi API integration, restoring UniFi
-DHCP remains an explicit operator action.
+### Range preparation
+
+An omitted or false `maas_dhcp_enabled` needs no range. With `true`, verify
+the exact IPv4 network CIDR, gateway and lab interface. The host checks that
+the interface has an address on that network and reaches the gateway over
+that interface. Use strictly increasing endpoints inside the subnet. Exclude
+the network, broadcast, gateway, local interface and Technitium addresses.
+Check all other reservations, static addresses and existing pools manually.
+
+Review the generated `bootstrap-maas` plan. Expect only the intended dynamic
+range in addition to the existing network objects and gateway reservation.
+Neither flag value changes DHCP authority. The interactive prompt approves
+range preparation only. There is no automated DHCP offer probe or router
+rollback. Before apply, discard a rejected plan and restore reviewed inputs.
+After apply, inspect the actual ranges, leases and saved state before
+replanning. Setting the flag back to false may remove the range. Review
+that change separately and verify a no-change plan before resuming.
+
+### Future manual DHCP cutover
+
+Keep the existing DHCP authority in service throughout bootstrap. A separate
+authorized maintenance window and isolated rehearsal are required before
+a real cutover. Record the original settings and leases, verify rack and
+Technitium health, and restrict the change to the dedicated lab segment.
+The operator must stop the old service and confirm no offers before starting
+another. Verify a single intended offer, renewal, PXE and DNS from the lab.
+If verification fails, stop the new service, confirm its offers have ceased,
+restore the original service manually and check renewals and DNS again.
+Never run both servers together. A source revert cannot restore network state.
 
 ## Phase 3: Whole-home DNS through UniFi
 
@@ -159,8 +190,8 @@ Implementation is not complete until tests demonstrate:
 
 - port-conflict detection for TCP and UDP DNS;
 - target resolver rollback after a forced Technitium failure;
-- no DHCP changes when `maas_dhcp_enabled: false`;
-- refusal to enable MAAS when another DHCP offer is observed;
-- successful PXE lease and DNS resolution after an approved lab cutover;
+- no transfer of DHCP authority for any flag value and exactly one intended
+  dynamic range when requested;
+- on an isolated network, offers only from the designated fixture server;
 - a second run that produces no unintended network changes; and
 - a documented UniFi network-by-network rollout and rollback drill.
