@@ -25,12 +25,11 @@ resource "maas_machine" "adopted" {
   architecture     = each.value.architecture
   pxe_mac_address  = each.value.pxe_mac_address
   power_type       = each.value.power_type
-  power_parameters = jsonencode(each.value.power_parameters)
+  power_parameters = each.value.power_type == "manual" && each.value.power_parameters == null ? "" : jsonencode(each.value.power_parameters)
 }
 
-# maas_machine registers and commissions the reviewed hardware. maas_instance
-# is the provider's separate allocation/deployment lifecycle, so retaining both
-# resources prevents a merged adoption definition from stopping at Ready.
+# Keep the selector unset only for existing legacy instances. The runner
+# rejects creates without a reviewed ID and any change to a managed selector.
 resource "maas_instance" "adopted" {
   for_each = local.deploy_nodes
 
@@ -39,6 +38,7 @@ resource "maas_instance" "adopted" {
   }
 
   allocate_params {
+    system_id    = try(each.value.system_id, null)
     hostname     = maas_machine.adopted[each.key].hostname
     architecture = each.value.architecture
   }

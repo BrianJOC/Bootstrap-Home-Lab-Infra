@@ -40,7 +40,7 @@ func TestParseAndRenderNode(t *testing.T) {
 		"architecture: arm64/generic",
 		`pxe_mac_address: "52:54:00:11:22:33"`,
 		"power_type: manual",
-		"deploy: true",
+		"deploy: false",
 		"distro_series: noble",
 	} {
 		if !strings.Contains(text, expected) {
@@ -51,7 +51,7 @@ func TestParseAndRenderNode(t *testing.T) {
 		t.Fatalf("unconfirmed cluster assignment must be omitted:\n%s", text)
 	}
 	description := MergeRequestDescription(audit)
-	for _, expected := range []string{"replace its current operating system", "SSH fingerprint"} {
+	for _, expected := range []string{"deploy: false", "manual", "noble", "system_id", "replace its current operating system", "SSH fingerprint"} {
 		if !strings.Contains(description, expected) {
 			t.Fatalf("merge request description missing %q:\n%s", expected, description)
 		}
@@ -62,4 +62,14 @@ func TestParseRejectsIncompleteAudit(t *testing.T) {
 	if _, err := Parse("192.0.2.10", "hostname=node1\narchitecture=x86_64\n"); err == nil {
 		t.Fatal("expected incomplete audit to fail")
 	}
+}
+
+// TestMAASRegistrationFixture supplies the real rendered YAML to the provider
+// integration test without a cross-package dependency from GitOps to adoption.
+func TestMAASRegistrationFixture(t *testing.T) {
+	rendered, err := RenderNode(Audit{Hostname: "node", Architecture: "x86_64", Interfaces: []Interface{{MAC: "52:54:00:ab:cd:01"}}})
+	if err != nil || !strings.Contains(string(rendered), "deploy: false") {
+		t.Fatalf("expected registration only: %v", err)
+	}
+	t.Logf("registration YAML %q", rendered)
 }

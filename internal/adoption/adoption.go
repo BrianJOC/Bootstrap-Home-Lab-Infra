@@ -155,7 +155,7 @@ func RenderNode(audit Audit) ([]byte, error) {
 		PXEMACAddress:   pxeMAC,
 		PowerType:       "manual",
 		PowerParameters: map[string]any{},
-		Deploy:          true,
+		Deploy:          false,
 		DistroSeries:    "noble",
 		Audit:           audit,
 	}
@@ -180,11 +180,14 @@ func MergeRequestDescription(audit Audit) string {
 | Interfaces | %d |
 | BMC | %s |
 
-The generated machine definition defaults to manual power control and Ubuntu
-24.04 (noble) deployment. Add reviewed BMC credentials through Vault before
-changing the power type. **Merging this MR authorizes MAAS to commission the
-machine and replace its current operating system.** Cluster join remains empty
-until the newly deployed SSH fingerprint has been deliberately confirmed.
+This review authorizes registration and commissioning with manual power and
+deploy: false. Verify the PXE NIC first. Commissioning can change hardware
+state. Add reviewed BMC credentials through Vault before changing power type.
+
+Only a separate review of the Ready system_id and boot MAC may set deploy: true
+to replace its current operating system with Ubuntu 24.04 (noble). Verify the
+installed OS and SSH fingerprint at the console before strict SSH access.
+Stop on a mismatch. This workflow does not join a cluster.
 `, audit.Target, audit.Hostname, audit.Architecture, audit.CPUModel, audit.CPUCount, audit.MemoryBytes, len(audit.Disks), len(audit.Interfaces), bmc)
 }
 

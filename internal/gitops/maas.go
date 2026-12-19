@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -9,17 +10,30 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
+	"gopkg.in/yaml.v3"
 )
 
+const localMAAS = "http://127.0.0.1:5240/MAAS"
+
 type resourceChange struct {
-	Address string `json:"address"`
-	Type    string `json:"type"`
-	Change  struct {
-		Actions []string        `json:"actions"`
-		After   json.RawMessage `json:"after"`
+	Address  string `json:"address"`
+	Index    any    `json:"index"`
+	Previous string `json:"previous_address"`
+	Type     string `json:"type"`
+	Change   struct {
+		Actions   []string        `json:"actions"`
+		Before    json.RawMessage `json:"before"`
+		Importing any             `json:"importing"`
+		Unknown   map[string]any  `json:"after_unknown"`
+		After     json.RawMessage `json:"after"`
 	} `json:"change"`
 }
 
@@ -30,13 +44,13 @@ func (r *Runner) maasRead(ctx context.Context, path string, dest any) error {
 	if len(parts) != 3 || slices.Contains(parts, "") {
 		return fmt.Errorf("invalid MAAS credential format")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:5240/MAAS/api/2.0/"+path+"/", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", localMAAS+"/api/2.0/"+path+"/", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", fmt.Sprintf(`OAuth oauth_version="1.0", oauth_signature_method="PLAINTEXT", oauth_consumer_key="%s", oauth_token="%s", oauth_signature="%%26%s", oauth_nonce="%s", oauth_timestamp="%d"`, url.QueryEscape(parts[0]), url.QueryEscape(parts[1]), url.QueryEscape(parts[2]), rand.Text(), time.Now().Unix()))
 	client := http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if r.HTTP != nil {
+	if r.HTTP != nil && r.HTTP.Transport != nil {
 		client.Transport = r.HTTP.Transport
 	}
 	resp, err := client.Do(req)
@@ -44,7 +58,9 @@ func (r *Runner) maasRead(ctx context.Context, path string, dest any) error {
 		return fmt.Errorf("cannot read local MAAS %s", path)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(dest) != nil {
+	const limit = 16 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if resp.StatusCode != 200 || err != nil || len(body) > limit || json.Unmarshal(body, dest) != nil {
 		return fmt.Errorf("unavailable MAAS %s (HTTP %d)", path, resp.StatusCode)
 	}
 	return nil
@@ -55,55 +71,209 @@ type machineIdentity struct {
 	MAC          string `json:"pxe_mac_address"`
 	Architecture string
 	ID           string
+	series       string
+}
+
+type reviewedNode struct {
+	Hostname     string
+	Architecture string
+	MAC          string `yaml:"pxe_mac_address"`
+	Deploy       any
+	ID           any    `yaml:"system_id"`
+	Series       string `yaml:"distro_series"`
+}
+
+func (r *Runner) reviewedNodes() (map[string]reviewedNode, error) {
+	dir := filepath.Join(r.Project, "infrastructure/nodes")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	nodes := map[string]reviewedNode{}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		var n reviewedNode
+		dec := yaml.NewDecoder(bytes.NewReader(data))
+		if dec.Decode(&n) != nil || dec.Decode(new(any)) != io.EOF {
+			return nil, fmt.Errorf("expected a single node YAML document")
+		}
+		if _, ok := n.Deploy.(bool); !ok {
+			return nil, fmt.Errorf("set deploy explicitly to true or false after reviewing existing state")
+		}
+		if n.ID != nil {
+			id, ok := n.ID.(string)
+			if !ok || id == "" || strings.TrimSpace(id) != id {
+				return nil, fmt.Errorf("system_id must be a nonempty string")
+			}
+		}
+		if n.Series == "" {
+			n.Series = "noble"
+		}
+		nodes[strings.TrimSuffix(entry.Name(), ".yaml")] = n
+	}
+	return nodes, nil
+}
+
+type instanceState struct {
+	ID       string
+	Allocate []struct {
+		Hostname, Architecture string
+		ID                     string `json:"system_id"`
+	} `json:"allocate_params"`
+	Deploy []struct {
+		Series string `json:"distro_series"`
+	} `json:"deploy_params"`
+}
+
+func checkInstance(c resourceChange, n reviewedNode, m machineIdentity) error {
+	var v instanceState
+	if json.Unmarshal(c.Change.After, &v) != nil || len(v.Allocate) != 1 || len(v.Deploy) != 1 || v.Deploy[0].Series != n.Series {
+		return fmt.Errorf("expected an explicit allocation and deployment image")
+	}
+	a := v.Allocate[0]
+	id, _ := n.ID.(string)
+	if a.Hostname != m.Hostname || a.Architecture != m.Architecture || a.ID != id || c.Change.Actions[0] == "create" && id == "" {
+		return fmt.Errorf("allocation requires the reviewed machine identity and system_id")
+	}
+	if c.Change.Actions[0] == "no-op" {
+		// Legacy instances cannot gain a selector without replacement. Verify
+		// their actual state ID even when the allocation selector was unset.
+		var prior instanceState
+		if v.ID != m.ID || json.Unmarshal(c.Change.Before, &prior) != nil || !reflect.DeepEqual(prior, v) {
+			return fmt.Errorf("installed identity changed")
+		}
+	}
+	return nil
+}
+
+// Terraform marks unknown fields recursively, including fields in nested blocks.
+func containsUnknown(mask any) bool {
+	switch v := mask.(type) {
+	case []any:
+		return slices.ContainsFunc(v, containsUnknown)
+	case map[string]any:
+		for _, field := range v {
+			if containsUnknown(field) {
+				return true
+			}
+		}
+	case bool:
+		return v
+	}
+	return false
 }
 
 func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) error {
-	machines := map[string]machineIdentity{}
-	var registrations []machineIdentity
-	installs := map[string]string{}
+	nodes, err := r.reviewedNodes()
+	if err != nil {
+		return err
+	}
+	machines, instances := map[string]resourceChange{}, map[string]resourceChange{}
 	for _, c := range changes {
-		if slices.Contains(c.Change.Actions, "delete") || slices.Contains(c.Change.Actions, "forget") {
-			return fmt.Errorf("refusing release, removal or replacement of %s", c.Address)
+		actions := c.Change.Actions
+		if len(actions) != 1 || actions[0] == "delete" || actions[0] == "forget" || c.Change.Importing != nil || c.Previous != "" {
+			return fmt.Errorf("refusing release, removal, import or replacement of %s", c.Address)
 		}
+		target := machines
 		switch c.Type {
 		case "maas_machine":
-			var m machineIdentity
-			if json.Unmarshal(c.Change.After, &m) != nil || m.Hostname == "" || m.MAC == "" {
-				return fmt.Errorf("missing machine identity")
-			}
-			if _, dup := machines[m.Hostname]; dup {
-				return fmt.Errorf("ambiguous machine hostname %s", m.Hostname)
-			}
-			machines[m.Hostname] = m
-			if slices.Contains(c.Change.Actions, "create") {
-				registrations = append(registrations, m)
-			}
 		case "maas_instance":
-			if !slices.Contains(c.Change.Actions, "create") {
-				continue
+			target = instances
+		default:
+			continue
+		}
+		if actions[0] != "create" && actions[0] != "no-op" {
+			return fmt.Errorf("refusing changes to managed %s", c.Address)
+		}
+		// A new object's ID is computed. Existing identities and the allocation
+		// request must already be known before the provider can act.
+		unknown := c.Change.Unknown
+		if actions[0] == "no-op" && containsUnknown(unknown) ||
+			containsUnknown(unknown["allocate_params"]) || containsUnknown(unknown["deploy_params"]) ||
+			c.Type == "maas_machine" && (unknown["hostname"] == true || unknown["architecture"] == true || unknown["pxe_mac_address"] == true) {
+			return fmt.Errorf("unknown MAAS identity or deployment parameters")
+		}
+		key, ok := c.Index.(string)
+		if _, known := nodes[key]; !ok || !known || key == "" || c.Address != fmt.Sprintf("%s.adopted[%q]", c.Type, key) {
+			return fmt.Errorf("unexpected machine node key")
+		}
+		if _, dup := target[key]; dup {
+			return fmt.Errorf("duplicate MAAS resource")
+		}
+		target[key] = c
+	}
+	var registrations, installs []machineIdentity
+	names, macs, ids := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for key, n := range nodes {
+		c, ok := machines[key]
+		var m machineIdentity
+		mac, err := net.ParseMAC(n.MAC)
+		arch, variant, _ := strings.Cut(n.Architecture, "/")
+		if !ok || json.Unmarshal(c.Change.After, &m) != nil ||
+			m.Hostname == "" || m.Hostname != n.Hostname ||
+			m.Architecture != n.Architecture || arch == "" || variant == "" ||
+			err != nil || len(mac) != 6 || !strings.EqualFold(m.MAC, mac.String()) {
+			return fmt.Errorf("missing or conflicting machine identity")
+		}
+		host := strings.ToLower(m.Hostname)
+		if names[host] || macs[mac.String()] || m.ID != "" && ids[m.ID] {
+			return fmt.Errorf("duplicate machine identity")
+		}
+		names[host], macs[mac.String()], ids[m.ID] = true, true, true
+		instance, deploy := instances[key]
+		if deploy != n.Deploy {
+			return fmt.Errorf("deploy flag disagrees with plan")
+		}
+		if c.Change.Actions[0] == "create" {
+			if deploy || n.ID != nil || m.ID != "" {
+				return fmt.Errorf("registration requires separate identity review")
 			}
-			var v struct {
-				Allocate []struct{ Hostname string } `json:"allocate_params"`
-				Deploy   []struct {
-					Series string `json:"distro_series"`
-				} `json:"deploy_params"`
+			registrations = append(registrations, m)
+			continue
+		}
+		var prior machineIdentity
+		if json.Unmarshal(c.Change.Before, &prior) != nil || prior != m || strings.TrimSpace(m.ID) == "" || n.ID != nil && n.ID != m.ID {
+			return fmt.Errorf("unknown or changed machine identity")
+		}
+		if deploy {
+			if err := checkInstance(instance, n, m); err != nil {
+				return err
 			}
-			if json.Unmarshal(c.Change.After, &v) != nil || len(v.Allocate) != 1 || len(v.Deploy) != 1 || v.Deploy[0].Series == "" {
-				return fmt.Errorf("expected an explicit allocation and deployment image")
+			if instance.Change.Actions[0] == "create" {
+				m.series = n.Series
+				installs = append(installs, m)
 			}
-			installs[v.Allocate[0].Hostname] = v.Deploy[0].Series
 		}
 	}
-	if len(installs)+len(registrations) == 0 {
+	if len(registrations)+len(installs) == 0 {
 		return nil
 	}
+	if err := r.verifyInventory(ctx, registrations, installs); err != nil {
+		return err
+	}
+	if len(installs) == 0 {
+		return nil
+	}
+	return r.verifyDeployment(ctx, installs)
+}
+
+type maasNIC struct {
+	MAC string `json:"mac_address"`
+}
+
+func (r *Runner) verifyInventory(ctx context.Context, registrations, installs []machineIdentity) error {
 	var inventory []struct {
-		Hostname   string
-		ID         string `json:"system_id"`
-		Status     string `json:"status_name"`
-		Interfaces []struct {
-			MAC string `json:"mac_address"`
-		} `json:"interface_set"`
+		Hostname, Architecture string
+		ID                     string    `json:"system_id"`
+		Status                 string    `json:"status_name"`
+		Boot                   maasNIC   `json:"boot_interface"`
+		Interfaces             []maasNIC `json:"interface_set"`
 	}
 	if err := r.maasRead(ctx, "machines", &inventory); err != nil {
 		return err
@@ -111,20 +281,40 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 	if inventory == nil {
 		return fmt.Errorf("invalid MAAS inventory")
 	}
-	for _, m := range registrations {
+	for _, m := range append(registrations, installs...) {
+		matches := 0
+		ready := false
 		for _, found := range inventory {
-			conflict := found.Hostname == m.Hostname
+			if found.Hostname == "" || found.ID == "" || found.Interfaces == nil {
+				return fmt.Errorf("incomplete MAAS inventory")
+			}
+			conflict := strings.EqualFold(found.Hostname, m.Hostname) || strings.EqualFold(found.Boot.MAC, m.MAC) || found.ID == m.ID
 			for _, nic := range found.Interfaces {
+				if nic.MAC == "" {
+					return fmt.Errorf("incomplete MAAS inventory")
+				}
 				conflict = conflict || strings.EqualFold(nic.MAC, m.MAC)
 			}
-			if conflict {
-				return fmt.Errorf("%s conflicts with MAAS %s; verify the MAC and review import before planning again", m.Hostname, found.ID)
+			if !conflict {
+				continue
 			}
+			if m.ID == "" {
+				return fmt.Errorf("%s conflicts with MAAS inventory; verify the MAC and review import before planning again", m.Hostname)
+			}
+			matches++
+			ready = found.ID == m.ID && found.Hostname == m.Hostname && found.Architecture == m.Architecture && found.Status == "Ready" && strings.EqualFold(found.Boot.MAC, m.MAC)
+		}
+		if matches > 1 {
+			return fmt.Errorf("ambiguous MAAS inventory")
+		}
+		if m.ID != "" && !ready {
+			return fmt.Errorf("%s must be Ready and match the planned MAAS ID, architecture and boot MAC", m.Hostname)
 		}
 	}
-	if len(installs) == 0 {
-		return nil
-	}
+	return nil
+}
+
+func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentity) error {
 	var vars map[string]any
 	for _, root := range r.platform.Roots {
 		if root.State == "bootstrap-maas" {
@@ -167,55 +357,45 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 		return err
 	}
 	expected, _ := vars["maas_ssh_public_key"].(string)
-	if expected == "" || !slices.ContainsFunc(keys, func(k struct{ Key string }) bool { return k.Key == expected || strings.HasPrefix(k.Key, expected+" ") }) {
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(expected))
+	if err != nil || key.Type() != ssh.KeyAlgoED25519 || strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) != expected || !slices.ContainsFunc(keys, func(k struct{ Key string }) bool { return k.Key == expected || strings.HasPrefix(k.Key, expected+" ") }) {
 		return fmt.Errorf("set maas_ssh_public_key and register it in bootstrap-maas before deployment")
 	}
-	var images []struct {
+	type imageInfo struct {
 		ID                 int
 		Name, Architecture string
 	}
+	var images []imageInfo
 	if err := r.maasRead(ctx, "boot-resources", &images); err != nil {
 		return err
 	}
-	for name, series := range installs {
-		m, ok := machines[name]
-		if !ok {
-			return fmt.Errorf("deployment requires a known machine identity")
-		}
-		if m.ID != "" {
-			matched := false
-			for _, existing := range inventory {
-				if existing.ID == m.ID && existing.Hostname == name && existing.Status == "Ready" {
-					for _, nic := range existing.Interfaces {
-						matched = matched || strings.EqualFold(nic.MAC, m.MAC)
-					}
-				}
-			}
-			if !matched {
-				return fmt.Errorf("%s must be Ready and match the planned MAAS ID and MAC", name)
-			}
-		}
+	for _, m := range installs {
+		series := m.series
 		arch, _, _ := strings.Cut(m.Architecture, "/")
 		complete := false
 		for _, image := range images {
-			if image.Name != "ubuntu/"+series || !strings.HasPrefix(image.Architecture, arch+"/") {
+			if image.Name != "ubuntu/"+series || !strings.HasPrefix(image.Architecture, arch+"/") || series == "noble" && image.Architecture != arch+"/ga-24.04" {
 				continue
 			}
-			if series == "noble" && image.Architecture != arch+"/ga-24.04" {
-				continue
+			if image.ID <= 0 {
+				return fmt.Errorf("incomplete image identity")
 			}
 			var detail struct {
+				imageInfo
 				Sets map[string]struct{ Complete bool }
 			}
 			if err := r.maasRead(ctx, fmt.Sprintf("boot-resources/%d", image.ID), &detail); err != nil {
 				return err
 			}
+			if detail.imageInfo != image || len(detail.Sets) == 0 {
+				return fmt.Errorf("incomplete boot resource details")
+			}
 			for _, set := range detail.Sets {
-				complete = complete || set.Complete
+				if !set.Complete {
+					return fmt.Errorf("wait for complete image import")
+				}
 			}
-			if complete {
-				break
-			}
+			complete = true
 		}
 		if !complete {
 			return fmt.Errorf("wait for a complete Ubuntu %s image for %s", series, arch)

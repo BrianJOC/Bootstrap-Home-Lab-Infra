@@ -319,7 +319,7 @@ func (r *Runner) command(ctx context.Context, root Root, args []string, extra ma
 			env["TF_VAR_"+variable] = value
 		}
 	}
-	env["MAAS_API_URL"] = "http://" + r.platform.Address + ":5240/MAAS"
+	env["MAAS_API_URL"] = localMAAS
 	for key, value := range extra {
 		env[key] = value
 	}
@@ -400,6 +400,11 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	if mode == "apply" {
 		if _, err = r.Executor.Run(ctx, r.Project, []string{"sudo", "-n", "/usr/local/sbin/bootstrap-gitlab-freeze-guard"}, nil, nil); err != nil {
 			return err
+		}
+		if root.State == "maas-machines" {
+			if err = r.checkMachines(ctx, summary.ResourceChanges); err != nil {
+				return fmt.Errorf("MAAS pre-apply: %w", err)
+			}
 		}
 		_, err = r.command(ctx, root, []string{"apply", "-input=false", "-no-color", plan}, nil)
 		if err == nil && root.State == "bootstrap-authentik" && len(r.services) > 0 {

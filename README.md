@@ -116,7 +116,13 @@ break-glass interface. Normal changes are driven by GitLab.
 
 #### MAAS — Stage 7
 
-MAAS (Metal as a Service) handles bare-metal server provisioning. When you add a new physical server to your lab, MAAS PXE-boots it, enumerates its hardware, and deploys the reviewed Ubuntu series. `just adopt-server <ip>` performs a pinned-SSH read-only audit, displays the exact node definition and OS-replacement warning, requires approval, and opens a draft GitLab MR. It refreshes its short-lived GitLab credential over the pinned bootstrap-host connection when needed and refuses duplicate definitions or open adoption drafts. After merge, Terraform registers/commissions the machine and uses the separate MAAS instance lifecycle to deploy it; k3s join waits for deliberate confirmation of the replacement OS SSH fingerprint.
+`just adopt-server <ip>` audits a server over pinned SSH and proposes a registration-only draft MR. Verify the PXE NIC, hostname, architecture and manual power settings. Merging with `deploy: false` authorizes MAAS commissioning, which can reboot the machine and change hardware state. Resolve conflicts through explicit ownership review. Never import by name.
+
+Once commissioning finishes, compare the console and boot NIC with exactly one Ready MAAS machine. In a separate MR set `deploy: true` and add its quoted `system_id` to the same node YAML. Confirm the account SSH key and Ubuntu 24.04 (`noble`) image before authorizing OS replacement and possible disk erasure. Verify the installed OS, machine identity and new SSH fingerprint at the console. Use strict SSH verification and stop on any mismatch. No cluster creation or join follows.
+
+For existing projects, freeze provisioning and rehearse on copies of the generated project and state. Reconcile missing deploy flags with state and inventory, retaining true on installed nodes. A legacy instance with no selector must keep it unset for a verified no-op. Adding it can force replacement. Stop on conflict or any proposed removal or replacement. After interruption preserve state and allocation, inspect the console and disk, and resume only from a verified checkpoint. A source revert cannot restore erased data.
+
+A separately authorized ownership review may find an existing manual machine whose imported state has an empty power-parameters string. Compare its exact system ID, architecture, hostname and boot MAC against the console and inventory. Rehearse import into isolated state at the intended node key, keeping `power_type: manual`, `power_parameters: null` and `deploy: false`. Require a no-change registration plan before any later deployment review. Keep `power_parameters: {}` for registrations that already use it. Never apply an update to reconcile these representations.
 
 Technitium owns DNS. The MAAS DHCP flag only prepares a dynamic range. Keep it off until a separate, verified lab VLAN cutover. UniFi serves ordinary home networks.
 
@@ -138,7 +144,7 @@ Bootstrap runs → GitLab comes up → Terraform state migrates to GitLab → Gi
 
 After that handoff, the day-to-day workflow is:
 - Define a service in code → open a merge request → merge → pipeline deploys it
-- Add a server → `just adopt-server <ip>` → review the displayed definition and OS replacement → merge → the pipeline registers, commissions, and deploys it in MAAS → confirm the replacement SSH fingerprint before cluster join
+- Add a server → `just adopt-server <ip>` → review registration and commissioning → verify the Ready system ID and boot MAC → separately review Ubuntu deployment → verify OS and SSH identity
 - Rotate a secret → update in Vault → services pick it up on restart
 
 The bootstrap tool is explicitly designed not to be needed in the normal
