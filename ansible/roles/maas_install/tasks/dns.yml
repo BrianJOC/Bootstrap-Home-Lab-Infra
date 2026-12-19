@@ -17,7 +17,7 @@
         maas-dns-guard.py inspect {{ maas_dns_ready_sha }} {{ maas_dns_override | hash('sha256') }}
       register: maas_dns_state
       changed_when: false
-      failed_when: false
+      failed_when: maas_dns_state.rc not in [0, 1]
 
     - name: Repair only an absent or stale MAAS guard
       when: maas_dns_state.rc != 0
