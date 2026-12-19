@@ -100,6 +100,22 @@ class GuardTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     guard.effective("/unit", ids)
 
+    def test_systemd_keeps_each_mandatory_pre_start_command(self):
+        common = f"NeedDaemonReload=no\nDropInPaths={guard.OVERRIDE}\n"
+        attach = (f"ExecStartPre={{ path={guard.GUARD} ; argv[]={guard.GUARD} attach ; "
+                  "ignore_errors=no ; start_time=[n/a] ; status=0/0 }\n")
+        ready = (f"ExecStartPre={{ path={guard.READY} ; argv[]={guard.READY} ; "
+                 "ignore_errors=no ; start_time=[n/a] ; status=0/0 }\n")
+        with patch.object(guard, "output") as show:
+            for commands in (attach, attach + ready, ready + attach):
+                show.return_value = common + commands
+                guard.loaded(guard.properties())
+            for commands in (ready, attach.replace("errors=no", "errors=yes") + ready,
+                             attach.replace(" attach ", " verify ") + ready):
+                show.return_value = common + commands
+                with self.assertRaises(RuntimeError):
+                    guard.loaded(guard.properties())
+
     def test_stale_supervisor_cannot_pass_after_interruption(self):
         unit = {"ActiveState": "active", "MainPID": "12", "NeedDaemonReload": "no",
                 "InvocationID": "current", "ControlGroup": "/system.slice/" + guard.UNIT,

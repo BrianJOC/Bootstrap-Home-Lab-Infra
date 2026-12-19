@@ -201,7 +201,14 @@ def running(unit, receipt):
 
 def properties():
     names = "ActiveState,MainPID,NeedDaemonReload,InvocationID,ControlGroup,DropInPaths,ExecStartPre"
-    return dict(line.split("=", 1) for line in output("systemctl", "show", "-p", names, UNIT).splitlines())
+    values = {}
+    for line in output("systemctl", "show", "-p", names, UNIT).splitlines():
+        key, value = line.split("=", 1)
+        # systemctl show prints a separate property for each ExecStartPre.
+        if key == "ExecStartPre" and key in values:
+            value = values[key] + "\n" + value
+        values[key] = value
+    return values
 
 
 def proxy_matches(command, proto, host, ips):
