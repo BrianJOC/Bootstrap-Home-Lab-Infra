@@ -1,28 +1,33 @@
 ---
 - name: Assert MAAS snap is installed
   ansible.builtin.command: snap list maas
-  register: maas_snap_verify
   changed_when: false
-  failed_when: maas_snap_verify.rc != 0
 
-- name: Assert MAAS API responds
-  ansible.builtin.uri:
-    url: "http://localhost:{{ maas_port }}/MAAS/"
-    method: GET
-    status_code: [200, 301, 302]
-    validate_certs: false
-  register: maas_api_verify
-  failed_when: maas_api_verify.status not in [200, 301, 302]
+- name: Require effective MAAS DNS protection
+  block:
+    - name: Check the running supervisor and all descendants
+      ansible.builtin.command: /usr/local/sbin/maas-dns-guard verify
+      changed_when: false
+  rescue:
+    - name: Stop the unprotected supervisor
+      ansible.builtin.systemd_service:
+        name: snap.maas.supervisor.service
+        state: stopped
 
-- name: Assert MAAS API v2.0 responds
-  ansible.builtin.uri:
-    url: "http://localhost:{{ maas_port }}/MAAS/api/2.0/version/"
-    method: GET
-    status_code: [200]
-    validate_certs: false
-  register: maas_api2_verify
-  failed_when: maas_api2_verify.status != 200
+    - name: Block MAAS when protection is ineffective
+      ansible.builtin.fail:
+        msg: MAAS DNS guard verification failed. Keep MAAS stopped and reconcile the host.
 
-- name: Log MAAS verification result
-  ansible.builtin.debug:
-    msg: "MAAS snap installed and API is responsive at http://localhost:{{ maas_port }}/MAAS/"
+- name: Wait for Technitium ownership, both A answers, MAAS API, rackd and TFTP
+  ansible.builtin.command:
+    argv:
+      - /usr/local/sbin/maas-dns-guard
+      - health
+      - "{{ bootstrap_server_ip }}"
+      - "{{ internal_domain }}"
+      - "{{ maas_port }}"
+  register: maas_runtime_ready
+  changed_when: false
+  retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
+  delay: "{{ maas_health_interval }}"
+  until: maas_runtime_ready.rc == 0 and maas_runtime_ready.stdout == 'healthy'

@@ -1,60 +1,115 @@
 ---
-- name: Install the DNS ownership check for MAAS startup
-  ansible.builtin.copy:
-    src: maas-dns-ready.sh
-    dest: /usr/local/sbin/maas-dns-ready
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Verify the DNS listeners before changing MAAS
-  ansible.builtin.command: /usr/local/sbin/maas-dns-ready 1
-  changed_when: false
-
-- name: Create MAAS supervisor override directory
-  ansible.builtin.file:
-    path: /etc/systemd/system/snap.maas.supervisor.service.d
-    state: directory
-    mode: "0755"
-
-# SocketBindDeny adds defense on systems with systemd BPF support. The
-# required startup check also operates on the stock Ubuntu 24.04 arm64 VM.
-- name: Order MAAS after Technitium and protect DNS listeners
-  ansible.builtin.copy:
-    dest: /etc/systemd/system/snap.maas.supervisor.service.d/technitium.conf
-    mode: "0644"
-    content: |
+# Run the reviewed helper even if the installed one is stale or absent.
+- name: Reconcile MAAS startup before snap installation or runtime repair
+  vars:
+    maas_dns_override: |
       [Unit]
       Requires=docker.service
       After=docker.service
 
       [Service]
+      ExecStartPre=/usr/local/sbin/maas-dns-guard attach
       ExecStartPre=/usr/local/sbin/maas-dns-ready
-      SocketBindDeny=53
-  notify: Apply MAAS DNS boundary
+    maas_dns_ready_sha: "{{ lookup('file', role_path + '/files/maas-dns-ready.sh', rstrip=false) | hash('sha256') }}"
+  block:
+    - name: Compare reviewed files, loaded unit and effective MAAS process protection
+      ansible.builtin.script: >-
+        maas-dns-guard.py inspect {{ maas_dns_ready_sha }} {{ maas_dns_override | hash('sha256') }}
+      register: maas_dns_state
+      changed_when: false
+      failed_when: false
 
-- name: Apply the DNS boundary before configuring MAAS
-  ansible.builtin.meta: flush_handlers
+    - name: Repair only an absent or stale MAAS guard
+      when: maas_dns_state.rc != 0
+      block:
+        - name: Create MAAS supervisor override directory
+          ansible.builtin.file:
+            path: /etc/systemd/system/snap.maas.supervisor.service.d
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Inhibit automatic starts across interruption and reboot
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+            owner: root
+            group: root
+            mode: "0644"
+            content: |
+              [Unit]
+              ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+
+        - name: Load the inhibitor and stop the old MAAS supervisor
+          ansible.builtin.systemd_service:
+            name: snap.maas.supervisor.service
+            daemon_reload: true
+            state: stopped
+          when: maas_already_installed
+
+        - name: Install MAAS DNS guard
+          ansible.builtin.copy:
+            src: maas-dns-guard.py
+            dest: /usr/local/sbin/maas-dns-guard
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Install Technitium startup check
+          ansible.builtin.copy:
+            src: maas-dns-ready.sh
+            dest: /usr/local/sbin/maas-dns-ready
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Guard every supervisor start
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/snap.maas.supervisor.service.d/technitium.conf
+            content: "{{ maas_dns_override }}"
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Load the new guard while starts are inhibited
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+        - name: Confirm systemd loaded the mandatory pre-start guard
+          ansible.builtin.command: /usr/local/sbin/maas-dns-guard loaded
+          changed_when: false
+          when: maas_already_installed
+
+        - name: Release the startup inhibitor
+          ansible.builtin.file:
+            path: /etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+            state: absent
+
+        - name: Reload the protected unit before enabling the snap
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+
+- name: Check Technitium listeners before starting MAAS
+  ansible.builtin.command: /usr/local/sbin/maas-dns-ready 1
+  changed_when: false
 
 - name: Ensure the DNS probe is installed
   ansible.builtin.apt:
     name: bind9-dnsutils
     state: present
 
-- name: Verify private resolution at Technitium over UDP and TCP
+- name: Check both MAAS A answers at Technitium
   ansible.builtin.command:
     argv:
-      - dig
-      - "@{{ bootstrap_server_ip }}"
-      - "maas.{{ internal_domain }}."
-      - A
-      - "+short"
-      - "+tries=1"
-      - "+time=3"
-      - "{{ item }}"
-  loop:
-    - "+notcp"
-    - "+tcp"
-  register: maas_dns_probe
+      - /usr/local/sbin/maas-dns-guard
+      - answers
+      - "{{ bootstrap_server_ip }}"
+      - "{{ internal_domain }}"
   changed_when: false
-  failed_when: maas_dns_probe.rc != 0 or maas_dns_probe.stdout_lines != [bootstrap_server_ip]
+
+- name: Enable and start the guarded supervisor if installed
+  ansible.builtin.systemd_service:
+    name: snap.maas.supervisor.service
+    state: started
+    enabled: true
+  when: maas_already_installed

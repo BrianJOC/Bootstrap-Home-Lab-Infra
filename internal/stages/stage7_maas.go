@@ -23,41 +23,39 @@ func (s *MAASStage) Name() string { return "maas" }
 
 // Check verifies MAAS is running and the API is accessible.
 func (s *MAASStage) Check(_ context.Context, cfg *config.Config, rc *runcontext.RunContext) (bool, error) {
+	handoffComplete, err := terraformHandoffStatus("bootstrap-maas")
+	if err != nil || !handoffComplete {
+		return false, err
+	}
 	client, err := ssh.New(cfg.TargetHost, cfg.SSHUser, cfg.SSHKeyPath, rc.KnownHostsPath)
 	if err != nil {
 		return false, err
 	}
 	defer client.Close()
 
-	stdout, _, err := client.Run(
-		`snap list maas >/dev/null 2>&1 || { echo not-running; exit 0; }
-for attempt in 1 2 3; do
-  if curl --fail --silent http://127.0.0.1:5240/MAAS/api/2.0/version/ >/dev/null; then
-    echo running
-    exit 0
-  fi
-  sleep 2
-done
-echo not-running`,
-	)
-	if err != nil {
-		return false, nil
-	}
-	handoffComplete, err := terraformHandoffStatus("bootstrap-maas")
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(stdout) != "running" {
-		if handoffComplete {
-			return false, fmt.Errorf("MAAS API is unavailable after its GitLab state handoff; inspect the MAAS service instead of replaying bootstrap")
+	stdout, _, err := client.Run("sudo -n /usr/local/sbin/maas-dns-guard health " +
+		shellSingleQuote(cfg.BootstrapServerIP) + " " + shellSingleQuote(cfg.InternalDomain) + " 5240")
+	check := strings.TrimSpace(stdout)
+	if err != nil || check != "healthy" {
+		switch check {
+		case "DNS guard", "Technitium listeners", "Technitium A answers", "MAAS API", "rackd", "TFTP":
+		default:
+			check = "MAAS runtime or missing DNS guard"
 		}
-		return false, nil
+		return false, fmt.Errorf("%s check failed after GitLab handoff, use host reconciliation to repair the existing service", check)
 	}
-	return handoffComplete, nil
+	return true, nil
 }
 
 // Run deploys MAAS and configures the lab VLAN via Ansible.
 func (s *MAASStage) Run(_ context.Context, cfg *config.Config, sec *config.Secrets, rc *runcontext.RunContext, sink stage.Sink) error {
+	handoffComplete, err := terraformHandoffStatus("bootstrap-maas")
+	if err != nil {
+		return err
+	}
+	if handoffComplete {
+		return fmt.Errorf("MAAS bootstrap is closed after GitLab handoff, use host reconciliation")
+	}
 	if cfg.MAASDHCPEnabled && !rc.Headless {
 		approved, err := sink.Confirm(fmt.Sprintf(
 			"MAAS DHCP is enabled only for lab VLAN %d (%s) on %s. Continue with preflight?",

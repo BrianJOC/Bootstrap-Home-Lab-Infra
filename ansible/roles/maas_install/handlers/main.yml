@@ -1,7 +1,0 @@
----
-- name: Apply MAAS DNS boundary
-  ansible.builtin.systemd_service:
-    name: snap.maas.supervisor.service
-    daemon_reload: true
-    state: restarted
-  when: maas_already_installed | default(true)

@@ -1,0 +1,229 @@
+"""DEC-001/006. Exercise the shipped guard without host privileges or networking."""
+import errno
+import importlib.util
+import json
+from pathlib import Path
+import socket
+import struct
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+ROLE = Path(__file__).resolve().parents[2] / "ansible/roles/maas_install"
+SPEC = importlib.util.spec_from_file_location("guard", ROLE / "files/maas-dns-guard.py")
+guard = importlib.util.module_from_spec(SPEC)
+
+
+class WiringTests(unittest.TestCase):
+    def test_supervisor_gets_enforcement_before_snap_install(self):
+        tasks = (ROLE / "tasks/main.yml").read_text()
+        self.assertLess(tasks.index("dns.yml"), tasks.index("install.yml"))
+        dns = (ROLE / "tasks/dns.yml").read_text()
+        self.assertIn("maas-dns-guard.py", dns)
+        self.assertIn("ExecStartPre=/usr/local/sbin/maas-dns-guard attach", dns)
+
+    def test_day_two_verifies_existing_snap_without_initialization(self):
+        day_two = (ROLE / "tasks/reconcile.yml").read_text()
+        self.assertIn("dns.yml", day_two)
+        self.assertIn("verify.yml", day_two)
+        self.assertNotIn("configure.yml", day_two)
+
+
+    def test_stop_and_inhibit_before_install_until_loaded(self):
+        tasks = yaml.safe_load((ROLE / "tasks/dns.yml").read_text())
+        repair = next(t for t in tasks[0]["block"] if "block" in t and "maas_dns_state.rc" in t.get("when", ""))
+        sequence = repair["block"]
+        actions = []
+        for task in sequence:
+            if "ansible.builtin.copy" in task:
+                actions.append(task["ansible.builtin.copy"]["dest"].split("/")[-1])
+            if "ansible.builtin.systemd_service" in task:
+                service = task["ansible.builtin.systemd_service"]
+                if service.get("daemon_reload"):
+                    actions.append("reload")
+                if "state" in service:
+                    actions.append(service["state"])
+            if task.get("ansible.builtin.file", {}).get("state") == "absent":
+                actions.append("unblock")
+            if "maas-dns-guard loaded" in str(task.get("ansible.builtin.command", "")):
+                actions.append("verify")
+        self.assertEqual(actions, ["inhibit.conf", "reload", "stopped", "maas-dns-guard",
+                                   "maas-dns-ready", "technitium.conf", "reload", "verify",
+                                   "unblock", "reload"])
+
+    def test_handoff_blocks_reinitialization_even_when_ssh_fails(self):
+        code = (ROLE.parents[2] / "internal/stages/stage7_maas.go").read_text()
+        check, run = code.split("func (s *MAASStage) Run(")
+        self.assertIn('terraformHandoffStatus("bootstrap-maas")', check)
+        self.assertIn("host reconciliation", check)
+        self.assertLess(run.index('terraformHandoffStatus("bootstrap-maas")'), run.index("RunPlaybook("))
+
+
+class GuardTests(unittest.TestCase):
+    def setUp(self):
+        SPEC.loader.exec_module(guard)
+
+    def test_program_denies_only_port_53(self):
+        # Interpret the actual five instructions, including the byte order.
+        ops = list(struct.iter_unpack("<BBhi", guard.PROGRAM))
+        self.assertEqual(ops[:2], [(0xb7, 0, 0, 1), (0x61, 0x12, 24, 0)])
+        self.assertEqual(ops[2][:3], (0x55, 2, 1))
+        self.assertEqual(ops[3:], [(0xb7, 0, 0, 0), (0x95, 0, 0, 0)])
+        denied = [p for p in range(65536) if socket.htons(p) == ops[2][3]]
+        self.assertEqual(denied, [53])
+
+    def test_probe_does_not_accept_a_busy_or_unprotected_port(self):
+        for failure in (None, OSError(errno.EADDRINUSE, "busy"), OSError(errno.EINVAL, "bad")):
+            with self.subTest(failure=failure), patch.object(socket, "socket") as sock:
+                sock.return_value.__enter__.return_value.bind.side_effect = failure
+                with self.assertRaises((RuntimeError, OSError)):
+                    guard.probe()
+
+    def test_probe_checks_all_transports_and_other_ports(self):
+        with patch.object(socket, "socket") as sock, patch.object(guard, "ipv6", return_value=True):
+            bind = sock.return_value.__enter__.return_value.bind
+            bind.side_effect = [OSError(errno.EPERM, "denied"), None] * 4
+            guard.probe()
+            self.assertEqual([c.args[0][1] for c in bind.call_args_list], [53, 5240] * 4)
+            self.assertEqual({c.args for c in sock.call_args_list},
+                             {(f, t) for f in (socket.AF_INET, socket.AF_INET6)
+                              for t in (socket.SOCK_DGRAM, socket.SOCK_STREAM)})
+
+    def test_both_effective_programs_required(self):
+        ids = [42, 43]
+        with patch.object(guard, "program_ids", side_effect=[[42], [43]]) as query:
+            guard.effective("/unit", ids)
+            self.assertEqual([c.args[1] for c in query.call_args_list], [8, 9])
+        for result in (([], [43]), ([42], []), ([42], [44])):
+            with patch.object(guard, "program_ids", side_effect=result):
+                with self.assertRaises(RuntimeError):
+                    guard.effective("/unit", ids)
+
+    def test_stale_supervisor_cannot_pass_after_interruption(self):
+        unit = {"ActiveState": "active", "MainPID": "12", "NeedDaemonReload": "no",
+                "InvocationID": "current", "ControlGroup": "/system.slice/" + guard.UNIT,
+                "DropInPaths": str(guard.OVERRIDE),
+                "ExecStartPre": f"argv[]={guard.GUARD} attach ; ignore_errors=no ;"}
+        receipt = {"invocation": "current", "programs": [42, 43], "files": ["a", "b", "c"]}
+        with patch.object(guard, "fingerprints", return_value=receipt["files"]), \
+             patch.object(guard, "check_tree") as tree:
+            guard.running(unit, receipt)
+            tree.assert_called_once()
+            for change, stale in [
+                ({"NeedDaemonReload": "yes"}, {}),  # copied, not reloaded
+                ({"ExecStartPre": "old"}, {}),      # stale loaded pre-start
+                ({}, {"invocation": "previous"}),    # reloaded, not restarted
+                ({}, {"files": ["a", "b", "old"]}),
+                ({"ActiveState": "inactive"}, {}),   # stopped, not restarted
+                ({"MainPID": "0"}, {}),
+                ({"DropInPaths": ""}, {}),
+            ]:
+                with self.subTest(change=change, stale=stale), self.assertRaises(RuntimeError):
+                    guard.running(unit | change, receipt | stale)
+
+    def test_unprotected_descendant_blocks_verification(self):
+        root = guard.CGROUP / "system.slice" / guard.UNIT
+        with patch.object(guard, "children", side_effect=lambda p: ["13"] if p == "12" else []), \
+             patch.object(guard, "cgroup", side_effect=[root, root.parent / "other"]), \
+             patch.object(guard, "effective"):
+            with self.assertRaises(RuntimeError):
+                guard.check_tree("12", root, [42, 43])
+
+    def test_docker_proxy_must_forward_to_this_container(self):
+        ip = "172.20.0.3"
+        command = ["docker-proxy", "-proto", "udp", "-host-ip", "::", "-host-port", "53",
+                   "-container-ip", ip, "-container-port", "53"]
+        self.assertTrue(guard.proxy_matches(command, "udp", "::", {ip}))
+        for index, bad in ((2, "tcp"), (4, "0.0.0.0"), (6, "54"), (8, "172.20.0.4"), (10, "54")):
+            altered = command.copy()
+            altered[index] = bad
+            self.assertFalse(guard.proxy_matches(altered, "udp", "::", {ip}))
+
+    def test_direct_dns_answers_must_be_unique(self):
+        ip = "192.0.2.5"
+        with patch.object(guard, "output", return_value=ip) as command:
+            guard.answers(ip, "home.test")
+            self.assertEqual(command.call_count, 2)
+            for call, mode in zip(command.call_args_list, ("+notcp", "+tcp")):
+                self.assertIn("@" + ip, call.args)
+                self.assertIn("maas.home.test.", call.args)
+                self.assertIn(mode, call.args)
+            for answer in ("", "192.0.2.6", ip + "\n" + ip):
+                with self.subTest(answer=answer), self.assertRaises(RuntimeError):
+                    command.return_value = answer
+                    guard.answers(ip, "home.test")
+
+    def test_actual_listeners_required_for_both_families_and_transports(self):
+        info = json.dumps([{"State": {"Running": True},
+                            "NetworkSettings": {"Networks": {"default": {"IPAddress": "172.20.0.3"}}}}])
+        v4 = 'LISTEN 0 10 0.0.0.0:53 0.0.0.0:* users:(("docker-proxy",pid=5,fd=4))'
+        v6 = 'LISTEN 0 10 [::]:53 [::]:* users:(("docker-proxy",pid=6,fd=4))'
+        good = v4 + "\n" + v6
+        with patch.object(guard, "output") as output, patch.object(guard, "ipv6", return_value=True), \
+             patch.object(Path, "read_text", return_value=""), patch.object(guard, "proxy_matches", return_value=True):
+            output.side_effect = [info, good, good]
+            guard.listeners()
+            for tcp, udp in ((good, v4), (v6, good), (good.replace("docker-proxy", "named"), good)):
+                output.side_effect = [info, tcp, udp]
+                with self.assertRaises(RuntimeError):
+                    guard.listeners()
+            output.side_effect = [info, good, good]
+            with patch.object(guard, "proxy_matches", return_value=False), self.assertRaises(RuntimeError):
+                guard.listeners()
+
+    def test_rack_and_tftp_have_independent_checks(self):
+        with patch.object(guard.subprocess, "run") as status:
+            status.return_value.returncode = 3
+            status.return_value.stdout = "bind9 FATAL\nrackd RUNNING pid 123, uptime 0:01:02"
+            self.assertEqual(guard.rack(), "123")
+            status.return_value.stdout = "rackd EXITED"
+            with self.assertRaises(RuntimeError):
+                guard.rack()
+        with patch.object(guard, "output") as output:
+            output.return_value = 'UNCONN 0 0 192.0.2.1:69 0.0.0.0:* users:(("python3",pid=123,fd=14))'
+            guard.tftp("123")
+            with self.assertRaises(RuntimeError):
+                guard.tftp("12")
+            output.return_value = ""
+            with self.assertRaises(RuntimeError):
+                guard.tftp("123")
+
+    def test_only_http_200_is_healthy(self):
+        with patch.object(guard.http.client, "HTTPConnection") as connection:
+            client = connection.return_value
+            client.getresponse.return_value.status = 200
+            guard.api(5240)
+            client.request.assert_called_with("GET", "/MAAS/api/2.0/version/")
+            for status in (301, 302, 403, 500):
+                client.getresponse.return_value.status = status
+                with self.assertRaises(RuntimeError):
+                    guard.api(5240)
+
+
+    def test_protected_files_must_match_the_reviewed_source(self):
+        expected = ["guard", "ready", "override"]
+        with patch.object(guard, "digest", return_value="guard"), \
+             patch.object(guard, "fingerprints", return_value=expected) as actual:
+            guard.reviewed("ready", "override")
+            for index in range(len(expected)):
+                stale = expected.copy()
+                stale[index] = "stale"
+                actual.return_value = stale
+                with self.assertRaises(RuntimeError):
+                    guard.reviewed("ready", "override")
+
+    def test_guard_failure_prevents_startup_receipt(self):
+        group = guard.CGROUP / "system.slice" / guard.UNIT
+        with patch.object(guard, "cgroup", return_value=group), \
+             patch.object(guard, "install", return_value=[42, 43]), \
+             patch.object(guard.subprocess, "run", side_effect=RuntimeError("ineffective")) as run, \
+             patch.object(Path, "write_text") as write:
+            with self.assertRaisesRegex(RuntimeError, "ineffective"):
+                guard.attach()
+            run.assert_called_once_with(["unshare", "--net", "--", guard.GUARD, "probe"], check=True)
+            write.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
