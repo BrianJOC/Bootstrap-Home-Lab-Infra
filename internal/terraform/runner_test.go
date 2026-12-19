@@ -27,10 +27,13 @@ func (s *runnerSink) StageFailed(string, string, string, int) {}
 func (s *runnerSink) Prompt(string, bool) (string, error)     { return "", nil }
 func (s *runnerSink) Confirm(string) (bool, error)            { return true, nil }
 func (s *runnerSink) ShowWarningBox([]string)                 {}
-func (s *runnerSink) Log(_ string, _ string, message string, _ map[string]string) {
+func (s *runnerSink) Log(_ string, _ string, message string, fields map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.messages = append(s.messages, message)
+	if reason := fields["error"]; reason != "" {
+		s.messages = append(s.messages, reason)
+	}
 }
 
 func (s *runnerSink) contains(message string) bool {
@@ -60,7 +63,8 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 		return
 	}
 
-	switch os.Getenv("TERRAFORM_HELPER_SCENARIO") {
+	scenario := os.Getenv("TERRAFORM_HELPER_SCENARIO")
+	switch scenario {
 	case "saved-plan", "failed-plan":
 		for i, arg := range os.Args {
 			if path, ok := strings.CutPrefix(arg, "-out="); ok {
@@ -95,12 +99,15 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 		if raw, err := os.ReadFile(countFile); err == nil {
 			count, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
 		}
+		// Model a slow first process startup before the helper records its attempt.
+		if count == 0 && scenario == "init-hang-then-succeed" {
+			time.Sleep(300 * time.Millisecond)
+		}
 		count++
 		if err := os.WriteFile(countFile, []byte(strconv.Itoa(count)), 0600); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(2)
 		}
-		scenario := os.Getenv("TERRAFORM_HELPER_SCENARIO")
 		switch scenario {
 		case "init-flaky":
 			if count < 3 {
@@ -571,7 +578,9 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 		terraformInitMaxAttempts = origAttempts
 		terraformInitRetryDelays = origDelays
 	})
-	terraformInitTimeout = 250 * time.Millisecond
+	// The deadline includes starting the test binary. Reserve half of the
+	// four-second recovery budget for the successful retry.
+	terraformInitTimeout = 2 * time.Second
 	terraformInitMaxAttempts = 3
 	terraformInitRetryDelays = []time.Duration{0, 0}
 
@@ -586,6 +595,7 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 			t.Fatalf("expected init retry recovery, got %v", err)
 		}
 		raw, err := os.ReadFile(countFile)
+		t.Logf("transient init attempts=%s", raw)
 		if err != nil || strings.TrimSpace(string(raw)) != "3" {
 			t.Fatalf("expected 3 attempts, got %q (err=%v)", string(raw), err)
 		}
@@ -596,7 +606,8 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 		countFile := filepath.Join(t.TempDir(), "count")
 		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
 		t.Setenv("HOME", t.TempDir())
-		runner := &Runner{sink: &runnerSink{}}
+		sink := &runnerSink{}
+		runner := &Runner{sink: sink}
 		env := terraformEnv(t.TempDir(), nil)
 		start := time.Now()
 		if err := runner.run(t.TempDir(), env, localInitArgs()...); err != nil {
@@ -605,7 +616,11 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 		if time.Since(start) > 4*time.Second {
 			t.Fatalf("expected timeout kill well under 4s, elapsed=%v", time.Since(start))
 		}
+		if !sink.contains("context deadline exceeded") {
+			t.Fatalf("expected retry after init timeout, got %q", sink.messages)
+		}
 		raw, err := os.ReadFile(countFile)
+		t.Logf("hung init attempts=%s elapsed=%s", raw, time.Since(start))
 		if err != nil || strings.TrimSpace(string(raw)) != "2" {
 			t.Fatalf("expected 2 attempts, got %q (err=%v)", string(raw), err)
 		}
@@ -622,6 +637,7 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 			t.Fatal("expected error after exhausting init attempts")
 		}
 		raw, err := os.ReadFile(countFile)
+		t.Logf("exhausted init attempts=%s", raw)
 		if err != nil || strings.TrimSpace(string(raw)) != "3" {
 			t.Fatalf("expected exactly 3 attempts, got %q (err=%v)", string(raw), err)
 		}
@@ -638,6 +654,7 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 			t.Fatal("expected plan failure")
 		}
 		raw, err := os.ReadFile(countFile)
+		t.Logf("plan attempts=%s", raw)
 		if err != nil || strings.TrimSpace(string(raw)) != "1" {
 			t.Fatalf("expected plan to run exactly once, got %q (err=%v)", string(raw), err)
 		}
