@@ -1,9 +1,17 @@
 """Offline checks for the reviewed allocation -> Proxmox media boundary."""
+import base64
+import hashlib
 import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("media", Path(__file__).with_name("build-proxmox.py"))
 media = importlib.util.module_from_spec(spec)
@@ -28,6 +36,8 @@ class MediaTests(unittest.TestCase):
         self.path = Path(tmp.name) / "profile.yaml"
         self.path.write_text(SAMPLE)
         self.profile = media.profile(self.path)
+        self.network = {"lab_subnet": "192.0.2.0/24", "lab_gateway": "192.0.2.1",
+                        "dns_server": "192.0.2.10", "maas_dhcp_enabled": False}
         self.machine = {
             "system_id": "abc123", "hostname": "pve01", "architecture": "amd64/generic",
             "commissioning_status_name": "Passed", "status_name": "Allocated",
@@ -37,8 +47,170 @@ class MediaTests(unittest.TestCase):
             "blockdevice_set": [{"type": "physical", "serial": "DEMO-001"}],
         }
 
+        self.inventory = self.path.with_name("machine.json")
+        self.variables = self.path.with_name("bootstrap-maas.tfvars.json")
+        self.key = self.path.with_suffix(".pub")
+        self.source = self.path.with_name("source.iso")
+        self.output = self.path.with_name("out.iso")
+        self.inventory.write_text(json.dumps(self.machine))
+        self.variables.write_text(json.dumps(self.network))
+        wire = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(range(32))
+        self.key.write_text("ssh-ed25519 " + base64.b64encode(wire).decode() + " fixture\n")
+        self.source.write_bytes(b"synthetic ISO")
+
+    def invoke(self, *options, network=True, password_hash="$6$test$" + "a"*86):
+        args = [spec.origin, self.path, self.inventory, self.key, self.source, self.output]
+        if network:
+            args.extend(["--network", self.variables])
+        args.extend(options)
+        old = os.umask(0o022)
+        try:
+            with patch.object(sys, "argv", list(map(str, args))), \
+                    patch.object(sys, "stdin", io.StringIO(password_hash + "\n")), \
+                    patch.object(sys, "stdout", io.StringIO()):
+                media.main()
+        finally:
+            os.umask(old)
+
+    def test_requires_independent_network(self):
+        with patch.object(media, "build") as build, patch.object(sys, "stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.invoke(network=False)
+            with self.assertRaisesRegex(ValueError, "independent"):
+                self.invoke("--network", self.variables)
+            with self.assertRaisesRegex(ValueError, "independent"):
+                self.invoke("--network", self.inventory, network=False)
+            build.assert_not_called()
+
+    def test_ambiguous_boot_link(self):
+        links = self.machine["boot_interface"]["links"]
+        for ip in ("192.0.2.72", "192.0.2.73"):
+            links[1:] = [links[0] | {"ip_address": ip}]
+            with self.subTest(ip=ip), self.assertRaises(ValueError):
+                media.check(self.profile, self.machine, self.network)
+
+    def test_network_mismatch_stops_before_build(self):
+        with patch.object(media, "build") as build:
+            for field, wrong in (("lab_gateway", "192.0.2.2"), ("dns_server", "192.0.2.11"),
+                                 ("lab_subnet", "192.0.2.0/25")):
+                values = self.network.copy()
+                del values[field]
+                for document in (values, values | {field: wrong}):
+                    self.variables.write_text(json.dumps(document))
+                    with self.subTest(field=field), self.assertRaises(ValueError):
+                        self.invoke()
+            build.assert_not_called()
+            self.assertFalse(self.output.exists())
+
+    def test_rejects_ambiguous_json(self):
+        for path, field in ((self.variables, "lab_gateway"), (self.inventory, "ip_address")):
+            original = path.read_text()
+            key = json.dumps(field) + ":"
+            path.write_text(original.replace(key, key + ' "wrong", ' + key))
+            with self.subTest(field=field), patch.object(media, "build") as build:
+                with self.assertRaisesRegex(ValueError, "duplicate"):
+                    self.invoke()
+                build.assert_not_called()
+            path.write_text(original)
+
+    def test_wrong_allocation_stops_before_build(self):
+        nic = self.machine["boot_interface"]
+        link = nic["links"][0]
+        wrong_links = [link | {"ip_address": "192.0.2.73"}, link | {"mode": "auto"},
+                       link | {"subnet": {"cidr": "192.0.2.0/25"}}]
+        cases = [{"boot_interface": nic | {"links": [bad]}} for bad in wrong_links]
+        cases += [{"system_id": "different"}, {"hostname": "pve02"}, {"status_name": "Ready"},
+                  {"boot_interface": nic | {"mac_address": "52:54:00:aa:19:03"}, "interface_set": [nic]},
+                  {"blockdevice_set": [{"type": "virtual", "serial": "DEMO-001"}]}]
+        with patch.object(media, "build") as build:
+            for change in cases:
+                self.inventory.write_text(json.dumps(self.machine | change))
+                with self.subTest(field=list(change)), self.assertRaises(ValueError):
+                    self.invoke()
+            build.assert_not_called()
+            self.assertFalse(self.output.exists())
+
+    def test_missing_inventory_stops_before_build(self):
+        with patch.object(media, "build") as build:
+            for field in self.machine:
+                data = self.machine.copy()
+                del data[field]
+                self.inventory.write_text(json.dumps(data))
+                with self.subTest(field=field), self.assertRaises((ValueError, KeyError)):
+                    self.invoke()
+            build.assert_not_called()
+
+    def test_malformed_link_diagnostic_is_redacted(self):
+        self.machine["boot_interface"]["links"][0]["ip_address"] = "sensitive-marker"
+        self.inventory.write_text(json.dumps(self.machine))
+        result = subprocess.run([sys.executable, "-B", spec.origin, self.path, self.inventory, self.key,
+                                 self.source, self.output, "--network", self.variables],
+                                input="", text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("sensitive-marker", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_rejects_bad_credentials(self):
+        with patch.object(media, "build") as build:
+            with self.assertRaisesRegex(ValueError, "SHA-512"):
+                self.invoke(password_hash="plaintext")
+            for invalid in ("ssh-ed25519 malformed", "ssh-rsa other", self.key.read_text() * 2):
+                self.key.write_text(invalid)
+                with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                    self.invoke()
+            build.assert_not_called()
+
+    def test_private_construction(self):
+        self.machine["blockdevice_set"].append({"type": "physical", "serial": "DEMO-002"})
+        self.inventory.write_text(json.dumps(self.machine))
+        self.assertEqual(media.IMAGE, "proxmox-ve_9.3-1.iso")
+        self.assertEqual(media.SHA256, "cc4fc97b9ac3a5712ad5b665195753571923a18e11f5c2ebb113fdc29a50bd36")
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        run = subprocess.run
+
+        def simulate_iso(command, **kwargs):
+            if command[0] != "xorriso":
+                return run(command, **kwargs)
+            iso = command[command.index("-dev") + 1]
+            self.assertEqual(iso.parent.stat().st_mode & 0o777, 0o700)
+            mapped = {command[i+2]: command[i+1] for i, opt in enumerate(command) if opt == "-map"}
+            for path in mapped.values():
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            answer = tomllib.loads(mapped["/answer.toml"].read_text())
+            self.assertEqual(answer["network"]["cidr"], self.profile["address"])
+            self.assertEqual(answer["global"]["root-ssh-keys"], [self.key.read_text().split(" fixture")[0]])
+            if serial:
+                self.assertEqual(answer["first-boot"], {"source": "from-iso"})
+                self.assertEqual(mapped["/proxmox-first-boot"].read_text(),
+                                 "#!/bin/sh\ncat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0\n")
+            else:
+                self.assertNotIn("first-boot", answer)
+                self.assertNotIn("/proxmox-first-boot", mapped)
+            iso.write_bytes(b"prepared")
+
+        with patch.object(media, "SHA256", digest), \
+                patch.object(subprocess, "check_output", return_value="-volume_date uuid 2026121900000000"), \
+                patch.object(subprocess, "run", side_effect=simulate_iso):
+            for serial in (False, True):
+                self.output = self.path.with_name(f"serial-{serial}.iso")
+                self.invoke(*(["--lab-serial"] if serial else []))
+                self.assertEqual(self.output.read_bytes(), b"prepared")
+                self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(self.source.read_bytes(), b"synthetic ISO")
+
+    def test_failed_write_publishes_nothing(self):
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        before = set(self.output.parent.iterdir())
+        with patch.object(media, "SHA256", digest), \
+                patch.object(subprocess, "check_output", return_value="-volume_date uuid 2026121900000000"), \
+                patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "xorriso")), \
+                self.assertRaises(subprocess.CalledProcessError):
+            media.build(self.source, self.output, "fixture", False)
+        self.assertEqual(set(self.output.parent.iterdir()), before)
+
     def test_answer(self):
-        media.check(self.profile, self.machine)
+        media.check(self.profile, self.machine, self.network)
         answer = tomllib.loads(media.answer(self.profile, "ssh-ed25519 fixture", "$6$test$" + "a"*86))
         self.assertEqual(answer["network"]["dns"], "192.0.2.10")
         self.assertEqual(answer["network"]["filter"], {"ID_NET_NAME_MAC": "*525400aa1902"})
@@ -52,17 +224,22 @@ class MediaTests(unittest.TestCase):
                            ("address", "192.0.2.71/24"), ("gateway", "192.0.3.1"),
                            ("technitium", "127.0.0.1"), ("fqdn", "other.lab.test")]:
             with self.subTest(field=key), self.assertRaises(ValueError):
-                media.check(self.profile | {key: value}, self.machine)
+                media.check(self.profile | {key: value}, self.machine, self.network)
 
     def test_ineligible(self):
         for key, value in [("status_name", "Ready"), ("status_name", "Deployed"),
                            ("architecture", "arm64/generic"), ("commissioning_status_name", "Pending"),
                            ("blockdevice_set", self.machine["blockdevice_set"]*2)]:
             with self.subTest(field=key), self.assertRaises(ValueError):
-                media.check(self.profile, self.machine | {key: value})
+                media.check(self.profile, self.machine | {key: value}, self.network)
 
     def test_strict_profile(self):
+        for omitted in SAMPLE.splitlines(keepends=True):
+            self.path.write_text(SAMPLE.replace(omitted, ""))
+            with self.assertRaises(ValueError):
+                media.profile(self.path)
         for body in (SAMPLE + "mac: x\n", SAMPLE + "root-password: test\n",
+                     SAMPLE.replace("abc123", "[abc123]"), SAMPLE.replace("abc123", "!!int 1"),
                      SAMPLE.replace("pve/1", "pve/2"), SAMPLE + "---\nextra: document\n"):
             self.path.write_text(body)
             with self.assertRaises((ValueError, media.yaml.YAMLError)):
@@ -73,6 +250,8 @@ class MediaTests(unittest.TestCase):
             media.answer(self.profile, "ssh-ed25519 fixture", "plaintext")
 
     def test_bad_digest_and_existing_destination(self):
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            media.build(self.source, Path("relative.iso"), "", False)
         output = self.path.with_suffix(".iso")
         with self.assertRaisesRegex(ValueError, "digest"):
             media.build(self.path, output, "", False)

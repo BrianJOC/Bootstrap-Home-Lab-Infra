@@ -65,7 +65,7 @@ sudo maas maas-admin machine commission "$id" skip_bmc_config=1 |
 
 Wait for Ready. Check the inventory against the chassis, disk label and
 intended network. Resolve any failed or missing hardware tests first.
-Set a **static** address on the boot NIC in MAAS, outside all dynamic pools.
+Reserve exactly one **static IPv4** address on the boot NIC outside all dynamic pools.
 Use the networking tab to review existing links before changing them.
 Confirm the disk serial also appears as `ID_SERIAL_SHORT` in the installer
 environment. Enclosures, RAID and NVMe can expose different identifiers.
@@ -81,11 +81,12 @@ sudo maas maas-admin machines allocate system_id="$id" |
   jq '{system_id,status_name}'
 ```
 
-## 3. Write the two reviewed inputs
+## 3. Review the profile, network and DNS record
 
 In the generated GitLab project, copy [the example](../../gitops/examples/proxmox-server.yaml)
 to `infrastructure/proxmox/pve01.yaml`. Substitute the actual ID, serial,
-address, DNS server, domain and contact.
+address, DNS server, domain and contact. Keep exactly these nine fields in
+one flat document. Use literal values without aliases, tags or duplicate keys.
 
 ```yaml
 version: pve/1
@@ -102,6 +103,12 @@ email: operator@example.com
 Keep this file out of `infrastructure/nodes/`. That folder feeds the
 Ubuntu Terraform path. The Proxmox profile is versioned input for the
 explicit media build below. Merging the file alone cannot start an install.
+
+Use the reviewed `platform/bootstrap-maas.tfvars.json` from that project
+as the independent network reference. Compare the subnet containing the
+reserved address to `lab_subnet`, the gateway to `lab_gateway` and the
+Technitium IP to `dns_server`. Stop on disagreement. Never generate this
+file from the profile or edit it just to pass the check.
 
 For the zone `lab.example.com`, append this object to the existing `records`
 array in `platform/bootstrap-dns.tfvars.json`. Keep all other records.
@@ -120,39 +127,56 @@ Check the release signatures and fingerprints with the vendor instructions.
 The builder pins the original digest and uses xorriso to preserve the volume
 UUID and boot images, following the [upstream assistant’s ISO workflow](https://github.com/proxmox/pve-installer/blob/master/proxmox-auto-install-assistant/src/main.rs).
 Allow about 4 GiB for input and output. Build outside CI. Do not upload the
-ISO, machine JSON or password hash to GitLab.
+ISO, machine JSON, keys or password hash to GitLab. Keep the working directory
+outside every checkout and use a new absolute output path.
 
 ```bash
 # Run from the repository root on the controller, in Bash.
 set -euo pipefail
 umask 077
 work=$(mktemp -d)
-profile=/path/to/iac/infrastructure/proxmox/pve01.yaml
+project=/path/to/iac
+profile="$project/infrastructure/proxmox/pve01.yaml"
+network="$project/platform/bootstrap-maas.tfvars.json"
 iso=/path/to/proxmox-ve_9.3-1.iso
 pubkey="$HOME/.ssh/pve01.pub"
 # Use the verified system ID from step 2.
 sudo maas maas-admin machine read "$id" > "$work/machine.json"
 # OpenSSL prompts without echo. Store the root password in your password manager.
 openssl passwd -6 | .venv/bin/python scripts/build-proxmox.py \
-  "$profile" "$work/machine.json" "$pubkey" "$iso" "$work/pve01-auto.iso"
+  "$profile" "$work/machine.json" "$pubkey" "$iso" "$work/pve01-auto.iso" \
+  --network "$network"
 printf 'Private installer at %s\n' "$work/pve01-auto.iso"
 ```
 
-The builder checks the allocation snapshot, MAC, hostname, architecture,
-commissioning result, disk serial and static IP. It cannot prove the absence
+The builder checks the Allocated ID, boot MAC, hostname, `amd64/generic`,
+Passed commissioning, unique physical disk serial, static IP and CIDR,
+gateway and Technitium. It requires one Ed25519 public key and a SHA-512
+crypt hash on stdin. Take a fresh snapshot for every build. The builder
+cannot tell how old a file is. It cannot prove the absence
 of data on that disk, IP availability outside MAAS or the identity of the
-machine that will boot the ISO. Re-read the allocation immediately before
-booting. Keep the ISO private because it contains a root password hash and
-an authorized public key. The optional `--lab-serial` flag is for the
+machine that will boot the ISO. Keep the ISO private because it contains
+a root password hash and an authorized public key. The optional `--lab-serial` flag is for the
 disposable VM only. It emits the installed public host key on its trusted
 serial console for the SSH check.
 
 ## 5. Boot once and verify
 
-Attach the ISO to exactly that machine via BMC virtual media or a dedicated
-USB device. Review the serial and target again before starting. The installer
-powers down on success. Eject the medium, set disk boot first, and power on.
-On failure inspect the installer console and disk status before any retry.
+Immediately before booting, re-read `sudo maas maas-admin machine read "$id"`.
+At the trusted console confirm the same chassis, Allocated ID, hostname,
+boot MAC, network settings and exactly one blank target with the literal
+`ID_SERIAL_SHORT`. Verify the other disks are excluded. Stop on any change.
+Attach the ISO to that machine via BMC virtual media or a dedicated USB
+device. Manually select it for **one boot only**. Watch the console until
+the installer powers off. Eject the medium before powering on from disk.
+
+If the build was interrupted, keep any partial workspace private and start
+with fresh inputs and a new path. If boot or installation was interrupted,
+keep the allocation, prevent another media boot, detach the ISO and inspect
+the console, disk and MAAS state. Resume at disk verification if installation
+completed. If uncertain, stop for operator review. Never replay the installer
+automatically. Reverting Git cannot restore erased data.
+
 A PXE-only server without remote media still needs a separate boot handoff.
 Never replace the shared MAAS boot file with this installer.
 
@@ -164,6 +188,7 @@ first SSH connection. Stop on any mismatch. Check these results after login.
 hostname -f
 pveversion
 ip -br address show vmbr0
+ip -4 route show default
 cat /etc/resolv.conf
 getent ahostsv4 pve01.lab.example.com
 systemctl is-active pve-cluster pvedaemon pveproxy
@@ -181,11 +206,15 @@ virtualization, Wake-on-LAN, BMC control, signed UEFI boot or physical disks.
 
 ## Ubuntu branch and recovery
 
-For an Ubuntu node, set `deploy` explicitly. Use `false` for registration only.
-Review a plan before the first `true`. Existing PXE records need an explicit
-reviewed import into the correct `maas-machines` state. Never import solely by
-hostname. The GitOps runner refuses reversed deployment flags, deletion and
-replacement. Power operations stay separate.
+Keep the Proxmox host Allocated and out of the Ubuntu path. For a separate
+Ubuntu node, first review registration with `deploy: false`, manual power
+and `distro_series: noble`. After commissioning, verify the unique Ready
+machine, architecture and boot MAC. In a later review set `deploy: true`
+and the exact string `system_id`. Check the saved allocation selector and
+machine state match that ID before deployment. Never register and deploy
+the same new target together. Existing PXE records need explicit ownership
+review before any import into `maas-machines` state. Never import by hostname.
+The GitOps runner refuses reversed deployment flags, deletion and replacement. Power operations stay separate.
 
 A new controller selects AMD64 Noble alongside the existing commissioning
 image. A GitOps deployment also requires the expected key registered to the

@@ -1,4 +1,7 @@
 # Keep in infrastructure/proxmox/, outside infrastructure/nodes/.
+# Recheck the Allocated machine, its boot MAC and its one static IPv4 link.
+# Compare CIDR, gateway and Technitium with platform/bootstrap-maas.tfvars.json.
+# Use the literal ID_SERIAL_SHORT. Keep credentials and media outside Git.
 version: pve/1
 system_id: abc123
 fqdn: pve01.lab.example.com

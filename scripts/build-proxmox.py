@@ -25,14 +25,21 @@ FIELDS = {"version", "system_id", "fqdn", "mac", "disk_serial", "address",
           "gateway", "technitium", "email"}
 
 
+class ReviewError(ValueError):
+    """A fixed diagnostic safe to show without exposing input data."""
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise ReviewError(message)
 
 
 def profile(path):
     # A flat string map keeps implicit YAML types and duplicate keys out.
-    doc = yaml.compose(path.read_text(), Loader=yaml.BaseLoader)
+    text = path.read_text()
+    require(not any(isinstance(token, (yaml.AliasToken, yaml.AnchorToken, yaml.TagToken))
+                    for token in yaml.scan(text)), "expected literal profile fields")
+    doc = yaml.compose(text, Loader=yaml.BaseLoader)
     require(isinstance(doc, yaml.MappingNode), "expected a flat profile")
     result = {}
     for k, v in doc.value:
@@ -41,11 +48,24 @@ def profile(path):
         result[k.value] = v.value
     require(set(result) == FIELDS and result["version"] == "pve/1",
             "expected pve/1 profile with exactly " + ", ".join(sorted(FIELDS)))
+    require(all(result.values()), "empty profile field")
     return result
 
 
-def check(p, machine):
-    require(machine["system_id"] == p["system_id"] and machine["status_name"] == "Allocated"
+def read_object(path):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate JSON field")
+        return result
+
+    result = json.loads(path.read_text(), object_pairs_hook=unique)
+    require(isinstance(result, dict), "expected a JSON object")
+    return result
+
+
+def check(p, machine, network):
+    require(re.fullmatch(r"[a-zA-Z0-9-]+", p["system_id"])
+            and machine["system_id"] == p["system_id"] and machine["status_name"] == "Allocated"
             and machine["architecture"] == "amd64/generic"
             and machine["commissioning_status_name"] == "Passed",
             "require the exact commissioned, allocated amd64 machine")
@@ -59,19 +79,28 @@ def check(p, machine):
             and nic["mac_address"] == p["mac"], "PXE MAC mismatch")
     serial = p["disk_serial"]
     require(re.fullmatch(r"[A-Za-z0-9_.:-]+", serial)
-            and sum(d.get("type") == "physical" and d.get("serial") == serial
+            and sum(d["type"] == "physical" and d["serial"] == serial
                     for d in machine["blockdevice_set"]) == 1,
             "expected one physical disk with the exact reviewed serial")
     ip = ipaddress.IPv4Interface(p["address"])
     gw = ipaddress.IPv4Address(p["gateway"])
     dns = ipaddress.IPv4Address(p["technitium"])
+    require(str(ip) == p["address"] and network.get("lab_subnet") == str(ip.network)
+            and network.get("lab_gateway") == str(gw) and network.get("dns_server") == str(dns),
+            "management subnet, gateway and resolver must match bootstrap-maas variables")
     require(ip.ip != gw and ip.ip != dns and gw in ip.network
             and not {ip.ip, gw, dns} & {ip.network.network_address, ip.network.broadcast_address}
             and all(not (a.is_unspecified or a.is_loopback or a.is_multicast) for a in (ip.ip, gw, dns)),
             "invalid management IP, gateway or resolver")
-    require(any(link.get("mode") == "static" and link.get("ip_address") == str(ip.ip)
-                and (link.get("subnet") or {}).get("cidr") == str(ip.network)
-                for link in nic["links"]), "management IP and subnet must match the MAAS boot NIC")
+    static = []
+    for link in nic["links"]:
+        if link["mode"] == "static":
+            address = link["ip_address"]
+            require(isinstance(address, str), "expected a static IP address")
+            if ipaddress.ip_address(address).version == 4:
+                static.append((address, link["subnet"]["cidr"]))
+    require(static == [(str(ip.ip), str(ip.network))],
+            "expected one static IPv4 address and matching subnet on the MAAS boot NIC")
 
 
 def answer(p, pubkey, password_hash):
@@ -134,14 +163,18 @@ def build(source, destination, content, console):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     for name in ("profile", "machine", "public_key", "iso", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--network", type=Path, required=True, action="append", metavar="NETWORK_JSON",
+                        help="reviewed platform/bootstrap-maas.tfvars.json")
     parser.add_argument("--lab-serial", action="store_true", help="emit public host key to VM serial console")
     args = parser.parse_args()
     os.umask(0o077)
     p = profile(args.profile)
-    check(p, json.loads(args.machine.read_text()))
+    require(len(args.network) == 1 and not args.network[0].samefile(args.machine),
+            "supply one independent bootstrap-maas variables file")
+    check(p, read_object(args.machine), read_object(args.network[0]))
     lines = args.public_key.read_text().strip().splitlines()
     require(len(lines) == 1, "expected one public key")
     pubkey = " ".join(lines[0].split()[:2])
@@ -155,5 +188,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except ReviewError as exc:
+        sys.exit(str(exc))
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError, yaml.YAMLError) as exc:
-        sys.exit(str(exc) if type(exc) is ValueError else f"media build failed ({type(exc).__name__})")
+        sys.exit(f"media build failed ({type(exc).__name__})")
