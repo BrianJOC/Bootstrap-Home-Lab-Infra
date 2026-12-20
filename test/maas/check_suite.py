@@ -5,31 +5,57 @@ import unittest
 from pathlib import Path
 
 
+PROVIDER_CASES = {
+    "TestMAASDHCPPlans/omitted",
+    "TestMAASDHCPPlans/false",
+    "TestMAASDHCPPlans/true",
+    "TestMAASDHCPPlans/true/gateway",
+    "TestMAASMigrationPlan/bootstrap-maas",
+    "TestMAASMigrationPlan/key-create",
+    "TestMAASMigrationPlan/maas-machines",
+    "TestMAASMigrationPlan/protected-pool",
+    "TestMAASProviderAllocation/manual_import",
+    "TestMAASProviderAllocation/loopback",
+}
+
+
 def provider_tests(events):
-    required = {
-        "TestMAASDHCPPlans/omitted",
-        "TestMAASDHCPPlans/false",
-        "TestMAASDHCPPlans/true",
-        "TestMAASDHCPPlans/true/gateway",
-        "TestMAASMigrationPlan/bootstrap-maas",
-        "TestMAASMigrationPlan/key-create",
-        "TestMAASMigrationPlan/maas-machines",
-        "TestMAASProviderAllocation/manual_import",
-        "TestMAASProviderAllocation/loopback",
-    }
+    required = PROVIDER_CASES.copy()
+    failed = False
     for line in events:
         event = json.loads(line)
         if event["Action"] == "output":
             print(event["Output"], end="")
         if event["Action"] == "pass":
             required.discard(event.get("Test"))
+        if event["Action"] == "fail":
+            failed = True
+    if failed:
+        raise SystemExit("MAAS provider tests failed")
     if required:
         raise SystemExit("Missing provider checks: " + ", ".join(sorted(required)))
+
+
+class ProviderSuiteTests(unittest.TestCase):
+    def passed_cases(self, cases):
+        return [json.dumps({"Action": "pass", "Test": name}) for name in cases]
+
+    def test_package_failure_after_passing_subtests(self):
+        passes = self.passed_cases(PROVIDER_CASES)
+        provider_tests(passes + [json.dumps({"Action": "pass"})])
+        with self.assertRaisesRegex(SystemExit, "failed"):
+            provider_tests(passes + [json.dumps({"Action": "fail"})])
+
+    def test_missing_protected_pool(self):
+        passes = self.passed_cases(PROVIDER_CASES - {"TestMAASMigrationPlan/protected-pool"})
+        with self.assertRaisesRegex(SystemExit, "protected-pool"):
+            provider_tests(passes + [json.dumps({"Action": "pass"})])
 
 
 def host_tests():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(ProviderSuiteTests))
     for module in ("test_dns_guard", "test_images"):
         cases = loader.loadTestsFromName(module)
         if not cases.countTestCases():

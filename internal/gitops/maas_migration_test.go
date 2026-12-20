@@ -112,8 +112,18 @@ func TestMAASMigrationOwnership(t *testing.T) {
 
 func TestMAASMigrationPlan(t *testing.T) {
 	config, err := os.ReadFile("../../terraform/modules/maas-config/main.tf")
-	if err != nil || bytes.Count(config, []byte("prevent_destroy = true")) != 2 {
+	if err != nil || bytes.Count(config, []byte("prevent_destroy = true")) != 4 {
 		t.Fatal("Noble and deployment key must retain destroy protection")
+	}
+	for _, resource := range []string{
+		`resource "maas_boot_source_selection" "noble"`, `resource "maas_ssh_keys" "deployment"`,
+		`resource "maas_subnet_ip_range" "reserved"`, `resource "maas_subnet_ip_range" "pool"`,
+	} {
+		_, body, found := strings.Cut(string(config), resource)
+		body, _, _ = strings.Cut(body, "\n}")
+		if !found || !strings.Contains(body, "prevent_destroy = true") {
+			t.Fatalf("missing destroy protection on %s", resource)
+		}
 	}
 	// Use the locked local provider when available. The tool gate always runs
 	// all real plans, including on a clean checkout before terraform init.
@@ -123,14 +133,15 @@ func TestMAASMigrationPlan(t *testing.T) {
 		t.Setenv("TF_PLUGIN_CACHE_DIR", mirror)
 	}
 	if os.Getenv("GITOPS_TOOL_TEST") == "1" || local == nil {
-		t.Run("bootstrap-maas", func(t *testing.T) { migrationControllerPlan(t, "no-op") })
-		t.Run("key-create", func(t *testing.T) { migrationControllerPlan(t, "create") })
+		t.Run("bootstrap-maas", func(t *testing.T) { migrationControllerPlan(t, "no-op", true) })
+		t.Run("key-create", func(t *testing.T) { migrationControllerPlan(t, "create", true) })
+		t.Run("protected-pool", func(t *testing.T) { migrationControllerPlan(t, "no-op", false) })
 		t.Run("maas-machines", migrationMachinesPlan)
 	}
 }
 
-func migrationControllerPlan(t *testing.T, keyAction string) {
-	f, key := controllerFixture(t, keyAction)
+func migrationControllerPlan(t *testing.T, keyAction string, dhcpOn bool) {
+	f, key, requests := controllerFixture(t, keyAction, dhcpOn)
 	const root = "environments/bootstrap/maas"
 	tf := func(fail bool, args ...string) []byte {
 		t.Helper()
@@ -141,7 +152,7 @@ func migrationControllerPlan(t *testing.T, keyAction string) {
 		args = append(args, "-plugin-dir="+mirror)
 	}
 	tf(false, args...)
-	legacy := controllerState(t, key, keyAction)
+	legacy := controllerState(t, key, keyAction, dhcpOn)
 	dir := filepath.Join(f.Project, "terraform", root)
 	if err := writeFile(dir, "original.tfstate", legacy, 0600); err != nil {
 		t.Fatal(err)
@@ -158,6 +169,10 @@ func migrationControllerPlan(t *testing.T, keyAction string) {
 		t.Fatal(err)
 	}
 	v["lab_subnet"], v["lab_gateway"], v["lab_vlan_id"] = "192.0.2.0/24", "192.0.2.1", float64(17)
+	if !dhcpOn {
+		v["maas_dhcp_enabled"], v["lab_vlan_interface"] = false, "eth0.17"
+		v["dhcp_range_low"], v["dhcp_range_high"] = "192.0.2.100", "192.0.2.199"
+	}
 	v["maas_api_url"], v["maas_api_key"], v["maas_boot_source_id"], v["maas_ssh_public_key"] = f.server.URL+"/MAAS", "a:b:c", float64(7), key
 	plan := func(fail bool) []byte {
 		t.Helper()
@@ -172,7 +187,7 @@ func migrationControllerPlan(t *testing.T, keyAction string) {
 	}
 	plan(false)
 	initial := migrationChanges(t, tf(false, "show", "-json", "save"), 9)
-	checkInitialControllerPlan(t, initial, keyAction)
+	checkInitialControllerPlan(t, initial, keyAction, dhcpOn)
 	if err = f.checkMAASPlan(t.Context(), v, initial); err != nil {
 		t.Fatal(err)
 	}
@@ -220,6 +235,35 @@ func migrationControllerPlan(t *testing.T, keyAction string) {
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "copy.tfstate")); err != nil || !bytes.Equal(data, state) {
 		t.Fatal("changed protected state")
+	}
+	if !dhcpOn {
+		v["maas_dhcp_enabled"] = true
+		plan(false)
+		checkPoolPlan(t, v, tf(false, "show", "-json", "save"), "create")
+		f.mu.Lock()
+		requests.allowCreate = true
+		f.mu.Unlock()
+		tf(false, "apply", "-no-color", "-state=copy.tfstate", "save")
+		requests.check(t, f)
+		withPool, err := os.ReadFile(filepath.Join(dir, "copy.tfstate"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan(false)
+		checkPoolPlan(t, v, tf(false, "show", "-json", "save"), "no-op")
+		v["maas_dhcp_enabled"] = false
+		refusal := plan(true)
+		if !bytes.Contains(refusal, []byte("Resource "+managedPool+" has")) || !bytes.Contains(refusal, []byte("lifecycle.prevent_destroy")) {
+			t.Fatal("pool removal not blocked by lifecycle")
+		}
+		requests.check(t, f)
+		if data, err := os.ReadFile(filepath.Join(dir, "copy.tfstate")); err != nil || !bytes.Equal(data, withPool) {
+			t.Fatal("replan or refused pool removal changed local state")
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "original.tfstate")); err != nil || !bytes.Equal(data, legacy) {
+			t.Fatal("pool preparation changed original controller state")
+		}
+		t.Log("pool removal blocked by prevent_destroy, original reservations retained")
 	}
 }
 
