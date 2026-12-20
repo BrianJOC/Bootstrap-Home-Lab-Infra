@@ -115,7 +115,7 @@ class GuardTests(unittest.TestCase):
                              attach.replace("errors=no", "errors=yes") + ready,
                              attach.replace(" attach ", " verify ") + ready):
                 show.return_value = common + commands
-                with self.subTest(commands=commands), self.assertRaises(RuntimeError):
+                with self.assertRaises(RuntimeError):
                     guard.loaded(guard.properties())
 
     def test_stale_supervisor_cannot_pass_after_interruption(self):
