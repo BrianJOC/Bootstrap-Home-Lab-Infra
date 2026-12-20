@@ -120,6 +120,46 @@ unit. After GitLab handoff use day-two host reconciliation. Do not replay
 bootstrap initialization or create new credentials. Repeat the independent
 checks after recovery and reboot.
 
+### When MAAS already lists the Pi's subnet
+
+During initialization the rack can discover the directly connected subnet.
+Stage 7 checks the MAAS inventory before running Terraform, even with DHCP
+off. A fresh plan that tries to create the same CIDR will fail. Leave UniFi
+DHCP running. Never delete the discovered subnet to let bootstrap proceed.
+
+1. On the controller, inspect `sudo maas maas-admin subnets read` and
+   `sudo maas maas-admin rack-controllers read`. Match the actual Pi
+   interface, prefix, rack, fabric ID, VLAN resource ID and VLAN tag.
+   An untagged interface has tag 0 even when its VLAN resource ID is 9.
+2. Freeze provisioning and review ownership of the entire fabric and its
+   other users. Stop on a shared fabric, ambiguous ownership, overlap or
+   any mismatch. No automatic import or takeover is authorized. Keep
+   protected copies of existing state. After GitLab handoff, use the
+   GitLab state owner exclusively.
+3. For a dedicated **untagged** network, the following is a rehearsal
+   in an isolated copy of the bootstrap root with private local state.
+   Use the pinned provider, the same reviewed inputs and the matching
+   controller. Supply credentials privately. These example IDs come
+   from a disposable controller. Never paste them into production.
+
+   ```sh
+   terraform import module.maas.maas_fabric.homelab 7
+   terraform import module.maas.maas_subnet.lab 9
+   terraform plan
+   ```
+
+   The untagged VLAN is read from the fabric. A tagged network also
+   requires a reviewed binding for `module.maas.maas_vlan.lab[0]`.
+   Review names, gateway, reservations and DNS changes. Stop on any
+   unexpected modification, new copy of the subnet, replacement,
+   deletion, VLAN move or change of DHCP authority.
+4. Only after explicit approval may the state owner repeat the reviewed
+   imports against the authoritative state. Before handoff that is
+   `~/.local/share/bootstrap-home-infra/terraform-state/bootstrap-maas.tfstate`
+   on the bootstrap workstation. Keep the state private. Do not copy a
+   rehearsal state over it. Recheck the plan and IDs, then resume Stage 7.
+   Require an unchanged repeat before proceeding with DHCP.
+
 ### Range preparation
 
 An omitted or false `maas_dhcp_enabled` needs no range. With `true`, verify

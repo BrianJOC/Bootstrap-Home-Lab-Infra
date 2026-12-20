@@ -31,6 +31,8 @@ func TestMAASBootstrapMigration(t *testing.T) {
 			t.Error("expected authenticated read")
 		}
 		switch r.URL.Path {
+		case "/MAAS/api/2.0/subnets/":
+			fmt.Fprint(w, `[]`)
 		case "/MAAS/api/2.0/boot-sources/":
 			fmt.Fprint(w, `[{"id":1,"url":"http://images.maas.io/ephemeral-v3/stable/"}]`)
 		case "/MAAS/api/2.0/boot-sources/1/selections/":
@@ -41,7 +43,7 @@ func TestMAASBootstrapMigration(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, source := range []int{1, 7} {
-		if err := gitops.VerifyMAASBootstrap(t.Context(), server.URL+"/MAAS", "a:b:c", source, "", nil); (err == nil) != (source == 1) {
+		if err := gitops.VerifyMAASBootstrap(t.Context(), server.URL+"/MAAS", "a:b:c", source, "", nil, "192.0.2.0/24", 0); (err == nil) != (source == 1) {
 			t.Fatalf("unexpected bootstrap source decision %d: %v", source, err)
 		}
 	}

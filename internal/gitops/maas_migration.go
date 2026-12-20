@@ -20,6 +20,7 @@ const (
 )
 
 type maasOwnership struct {
+	networkState
 	source             int
 	key                string
 	selectionID, keyID string
@@ -83,7 +84,17 @@ func (m *maasOwnership) localState(data []byte) error {
 		return fmt.Errorf("invalid bootstrap-maas state")
 	}
 	for _, res := range state.Resources {
-		if res.Type != "maas_boot_source_selection" && res.Type != "maas_ssh_keys" {
+		switch res.Type {
+		case "maas_boot_source_selection", "maas_ssh_keys", "maas_fabric", "maas_subnet", "maas_vlan":
+		default:
+			continue
+		}
+		if res.Mode == "data" && res.Type == "maas_vlan" && res.Name == "untagged" {
+			continue
+		}
+		// Terraform retains the resource with instances: [] when count is zero.
+		if res.Module == "module.maas" && res.Mode == "managed" && res.Instances != nil && len(res.Instances) == 0 &&
+			(res.Type == "maas_ssh_keys" && res.Name == "deployment" || res.Type == "maas_vlan" && res.Name == "lab") {
 			continue
 		}
 		if res.Mode != "managed" || len(res.Instances) != 1 {
@@ -96,6 +107,12 @@ func (m *maasOwnership) localState(data []byte) error {
 		address := res.Module + "." + res.Type + "." + res.Name
 		if i.Index != nil {
 			address += fmt.Sprintf("[%v]", i.Index)
+		}
+		if res.Type == "maas_subnet" || res.Type == "maas_fabric" || res.Type == "maas_vlan" {
+			if err := m.recordNetwork(address, i.Attributes); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := m.record(address, i.Attributes, true); err != nil {
 			return err
@@ -226,7 +243,7 @@ func (t bootstrapTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(clone)
 }
 
-func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte) error {
+func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte, cidr string, vid int) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "/MAAS" || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("invalid MAAS API endpoint")
@@ -236,6 +253,9 @@ func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, sourc
 		return err
 	}
 	r := Runner{HTTP: &http.Client{Transport: bootstrapTransport{u}}, credentials: map[string]string{"maas_api_key": credential}}
+	if err := r.verifySubnet(ctx, m, cidr, vid); err != nil {
+		return err
+	}
 	return r.verifyOwnership(ctx, m)
 }
 
