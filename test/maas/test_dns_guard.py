@@ -107,20 +107,23 @@ class GuardTests(unittest.TestCase):
         ready = (f"ExecStartPre={{ path={guard.READY} ; argv[]={guard.READY} ; "
                  "ignore_errors=no ; start_time=[n/a] ; status=0/0 }\n")
         with patch.object(guard, "output") as show:
-            for commands in (attach, attach + ready, ready + attach):
-                show.return_value = common + commands
-                guard.loaded(guard.properties())
-            for commands in (ready, attach.replace("errors=no", "errors=yes") + ready,
+            show.return_value = common + attach + ready
+            guard.loaded(guard.properties())
+            for commands in (attach, ready, ready + attach, attach + attach + ready,
+                             attach + ready.replace("errors=no", "errors=yes"),
+                             attach + ready.replace(f"path={guard.READY}", "path=/bin/true"),
+                             attach.replace("errors=no", "errors=yes") + ready,
                              attach.replace(" attach ", " verify ") + ready):
                 show.return_value = common + commands
-                with self.assertRaises(RuntimeError):
+                with self.subTest(commands=commands), self.assertRaises(RuntimeError):
                     guard.loaded(guard.properties())
 
     def test_stale_supervisor_cannot_pass_after_interruption(self):
         unit = {"ActiveState": "active", "MainPID": "12", "NeedDaemonReload": "no",
                 "InvocationID": "current", "ControlGroup": "/system.slice/" + guard.UNIT,
                 "DropInPaths": str(guard.OVERRIDE),
-                "ExecStartPre": f"argv[]={guard.GUARD} attach ; ignore_errors=no ;"}
+                "ExecStartPre": (f"{{ path={guard.GUARD} ; argv[]={guard.GUARD} attach ; ignore_errors=no ; }}\n"
+                                 f"{{ path={guard.READY} ; argv[]={guard.READY} ; ignore_errors=no ; }}")}
         receipt = {"invocation": "current", "programs": [42, 43], "files": ["a", "b", "c"]}
         with patch.object(guard, "fingerprints", return_value=receipt["files"]), \
              patch.object(guard, "check_tree") as tree:

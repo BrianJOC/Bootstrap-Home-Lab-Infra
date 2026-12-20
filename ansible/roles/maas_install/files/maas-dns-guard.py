@@ -182,10 +182,15 @@ def check_tree(main, root, ids):
 
 
 def loaded(unit):
+    # Check the effective unit after all drop-ins. A later reset can remove,
+    # reorder or make either of the two mandatory prerequisites optional.
+    commands = unit.get("ExecStartPre", "").splitlines()
+    attach = f"{{ path={GUARD} ; argv[]={GUARD} attach ; ignore_errors=no ;"
+    ready = f"{{ path={READY} ; argv[]={READY} ; ignore_errors=no ;"
     require(unit.get("NeedDaemonReload") == "no" and
             str(OVERRIDE) in unit.get("DropInPaths", "").split() and
-            f"argv[]={GUARD} attach ; ignore_errors=no ;" in unit.get("ExecStartPre", ""),
-            "loaded MAAS unit lacks the required guard, reload systemd")
+            len(commands) == 2 and commands[0].startswith(attach) and commands[1].startswith(ready),
+            "loaded MAAS unit requires guard attachment followed by Technitium readiness")
 
 
 def running(unit, receipt):

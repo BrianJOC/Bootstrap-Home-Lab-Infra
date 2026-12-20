@@ -67,8 +67,17 @@ conflict-check:
 test-go:
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go test ./cmd/... ./internal/...
 
+test-maas-host:
+    .venv/bin/python -B test/maas/check_suite.py host
+
+# Require actual provider subtests, including on a clean checkout without a local mirror.
+test-maas-provider:
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_TOOL_TEST=1 \
+      go test -count=1 -json ./internal/gitops -run '^TestMAAS(DHCPPlans|MigrationPlan|ProviderAllocation)$' \
+      | bin/python -B test/maas/check_suite.py provider
+
 # Render the actual seeded project and validate it with pinned Helm/Terraform.
-test-gitops-generated:
+test-gitops-generated: test-maas-provider
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_TOOL_TEST=1 go test -v ./internal/gitops -run 'TestGeneratedProjectToolsAndCharts|TestTerraformHTTPStateLifecycle'
 
 # Exercise the shipped access proxy with synthetic allowed/denied OIDC users.
@@ -115,7 +124,7 @@ syntax-check-all:
       -e internal_domain=home.example.com
 
 # Run all inexpensive source gates.
-lint-all: conflict-check fmt-check test-go syntax-check-all test-proxmox
+lint-all: conflict-check fmt-check test-go syntax-check-all test-proxmox test-maas-host
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go build ./cmd/... ./internal/...
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go vet ./cmd/... ./internal/...
     LINTER=.venv/bin/ansible-lint; [ -x "$LINTER" ] || LINTER="$(command -v ansible-lint)"; \
