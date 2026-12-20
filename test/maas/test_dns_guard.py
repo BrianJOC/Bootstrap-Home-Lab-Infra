@@ -16,6 +16,18 @@ guard = importlib.util.module_from_spec(SPEC)
 
 
 class WiringTests(unittest.TestCase):
+    def test_lost_guard_during_health_wait_stops_supervisor(self):
+        tasks = yaml.safe_load((ROLE / "tasks/verify.yml").read_text())
+        blocks = [t for t in tasks if "maas_runtime_ready" in str(t.get("block", []))]
+        self.assertEqual(len(blocks), 1)
+        wait = next(t for t in blocks[0]["block"] if t.get("register") == "maas_runtime_ready")
+        self.assertIn("DNS guard", wait["until"])
+        self.assertIn("healthy", wait["until"])
+        stop, fail = blocks[0]["rescue"]
+        self.assertEqual(stop["ansible.builtin.systemd_service"],
+                         {"name": "snap.maas.supervisor.service", "state": "stopped"})
+        self.assertIn("ansible.builtin.fail", fail)
+
     def test_supervisor_gets_enforcement_before_snap_install(self):
         tasks = (ROLE / "tasks/main.yml").read_text()
         self.assertLess(tasks.index("dns.yml"), tasks.index("install.yml"))

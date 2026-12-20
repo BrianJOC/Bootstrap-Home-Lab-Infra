@@ -20,19 +20,35 @@
       ansible.builtin.fail:
         msg: MAAS DNS guard verification failed. Keep MAAS stopped and reconcile the host.
 
-- name: Wait for Technitium ownership, both A answers, MAAS API, rackd and TFTP
-  ansible.builtin.command:
-    argv:
-      - /usr/local/sbin/maas-dns-guard
-      - health
-      - "{{ bootstrap_server_ip }}"
-      - "{{ internal_domain }}"
-      - "{{ maas_port }}"
-  register: maas_runtime_ready
-  changed_when: false
-  retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
-  delay: "{{ maas_health_interval }}"
-  until: maas_runtime_ready.rc == 0 and maas_runtime_ready.stdout == 'healthy'
+- name: Require continued protection while MAAS becomes ready
+  block:
+    - name: Wait for Technitium ownership, both A answers, MAAS API, rackd and TFTP
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/maas-dns-guard
+          - health
+          - "{{ bootstrap_server_ip }}"
+          - "{{ internal_domain }}"
+          - "{{ maas_port }}"
+      register: maas_runtime_ready
+      changed_when: false
+      retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
+      delay: "{{ maas_health_interval }}"
+      until: >-
+        (maas_runtime_ready.rc == 0 and maas_runtime_ready.stdout == 'healthy') or
+        maas_runtime_ready.stdout == 'DNS guard'
+  rescue:
+    - name: Stop the supervisor if its protection failed during startup
+      ansible.builtin.systemd_service:
+        name: snap.maas.supervisor.service
+        state: stopped
+      when: >-
+        maas_runtime_ready.stdout | default('') not in
+        ['Technitium listeners', 'Technitium A answers', 'MAAS API', 'rackd', 'TFTP']
+
+    - name: Report the failed readiness check
+      ansible.builtin.fail:
+        msg: "MAAS readiness failed. Check DNS protection, Technitium, the API, rackd and TFTP before retrying."
 
 - name: Assert MAAS API responds
   ansible.builtin.uri:

@@ -1,6 +1,7 @@
 package gitops
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"slices"
@@ -27,6 +28,21 @@ func (p *maasReadProbe) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 const missingImageArch = `{"id":17,"name":"ubuntu/noble"}`
+
+func TestMAASUnselectedArchitecture(t *testing.T) {
+	r, responses := maasFixture(t, t.TempDir())
+	responses["machines/"] = strings.ReplaceAll(inventory, "amd64", "arm64")
+	if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(strings.ReplaceAll(deployYaml, "amd64", "arm64")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var changes []resourceChange
+	if err := json.Unmarshal([]byte("["+strings.ReplaceAll(install, "amd64", "arm64")+"]"), &changes); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.checkMachineMigration(t.Context(), changes, nil); err == nil || !strings.Contains(err.Error(), "amd64") || !strings.Contains(err.Error(), "arm64") {
+		t.Fatalf("missing architecture guidance: %v", err)
+	}
+}
 
 func TestMAASIncompleteImageIdentity(t *testing.T) {
 	for _, tc := range []struct{ name, row string }{

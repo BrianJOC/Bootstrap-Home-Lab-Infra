@@ -426,6 +426,9 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 			complete = true
 		}
 		if !complete {
+			if arch != "amd64" {
+				return fmt.Errorf("no Noble GA image for %s, bootstrap selects amd64 only. Review MAAS image selection before deployment", arch)
+			}
 			return fmt.Errorf("wait for a complete Ubuntu Noble GA image for %s", arch)
 		}
 	}
