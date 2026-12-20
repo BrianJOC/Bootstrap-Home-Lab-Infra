@@ -10,7 +10,8 @@ Bootstrap owns only the homelab-side preparation:
 - Stage 1 installs and validates Technitium on a stable server IP.
 - Bootstrap does not change the router, gateway, or DHCP settings for existing
   home networks.
-- Technitium initially serves the bootstrap server and homelab clients.
+- UniFi supplies DHCP to the Raspberry Pi and clients on the lab subnet
+  during bootstrap. Technitium on the Pi provides DNS throughout.
 - Stage 7 installs and configures MAAS, but MAAS DHCP is disabled by default.
 - Enabling MAAS DHCP is a separate, explicit cutover for one dedicated lab VLAN.
 - After bootstrap is stable, the operator may use the UniFi guide to advertise
@@ -126,7 +127,17 @@ the exact IPv4 network CIDR, gateway and lab interface. The host checks that
 the interface has an address on that network and reaches the gateway over
 that interface. Use strictly increasing endpoints inside the subnet. Exclude
 the network, broadcast, gateway, local interface and Technitium addresses.
-Check all other reservations, static addresses and existing pools manually.
+Check all other reservations, static addresses, active leases and existing
+pools manually. A client can keep using its lease after UniFi stops serving.
+
+After handoff, review `platform/bootstrap-maas.tfvars.json` in GitOps. Older
+projects must add `lab_vlan_interface` before requesting a range. Use a JSON
+boolean for `maas_dhcp_enabled`. The plan and pre-apply checks compare the
+actual saved range with these settings. With preparation enabled, the
+controller needs a single usable address with the exact subnet prefix on
+that live interface. The checks exclude all local IPv4 addresses from the
+pool and ping the gateway through the selected interface. A changed address
+or interface blocks apply. Resolve the cause and review a fresh plan.
 
 Review the generated `bootstrap-maas` plan. Expect only the intended dynamic
 range in addition to the existing network objects and gateway reservation.
@@ -137,17 +148,36 @@ After apply, inspect the actual ranges, leases and saved state before
 replanning. Setting the flag back to false may remove the range. Review
 that change separately and verify a no-change plan before resuming.
 
-### Future manual DHCP cutover
+### Manual DHCP handoff from UniFi to MAAS
 
-Keep the existing DHCP authority in service throughout bootstrap. A separate
-authorized maintenance window and isolated rehearsal are required before
-a real cutover. Record the original settings and leases, verify rack and
-Technitium health, and restrict the change to the dedicated lab segment.
-The operator must stop the old service and confirm no offers before starting
-another. Verify a single intended offer, renewal, PXE and DNS from the lab.
-If verification fails, stop the new service, confirm its offers have ceased,
-restore the original service manually and check renewals and DNS again.
-Never run both servers together. A source revert cannot restore network state.
+Rehearse on an isolated network first. Use a separately authorized window
+and keep console access to the Pi. Neither bootstrap nor GitOps switches
+the DHCP servers.
+
+1. Record UniFi's lab subnet settings, leases, reservations, gateway and
+   pool. Keep UniFi DHCP running. **Before disabling it**, configure a
+   persistent static address on the Pi outside both pools, matching the
+   reviewed server address. A UniFi reservation depends on UniFi DHCP.
+   Verify the Pi keeps its address and route after reboot without a DHCP
+   lease. Check rack, TFTP and Technitium health.
+2. Prepare and review the MAAS range. Exclude all unexpired UniFi leases,
+   reservations, fixed addresses and the gateway. Wait for conflicting
+   leases to expire or choose a disjoint pool. Verify clients will receive
+   the UniFi gateway and only Technitium for DNS.
+3. Disable UniFi DHCP **only on the dedicated lab subnet**. Leave routing
+   and all other subnets alone. Confirm a test client receives no offers.
+   Stop if another server responds.
+4. Only then enable DHCP manually in MAAS for that VLAN on the Pi's rack
+   controller. Confirm a single offer from the Pi, a successful renewal,
+   the expected gateway, PXE boot and private and public name resolution
+   through Technitium alone.
+
+**Rollback.** Stop MAAS DHCP on that VLAN first and confirm its offers
+have ceased. Account for any outstanding MAAS leases before restoring
+UniFi's pool. Restore UniFi DHCP on that subnet with Technitium as the
+sole DNS server. Confirm one UniFi offer, renewal, routing and DNS.
+Keep the Pi's static address. Never run both servers together. A source
+revert cannot restore network state.
 
 ## Phase 3: Whole-home DNS through UniFi
 

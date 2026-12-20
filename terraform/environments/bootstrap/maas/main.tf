@@ -41,6 +41,11 @@ variable "maas_api_key" {
 variable "internal_domain" { type = string }
 variable "lab_subnet" { type = string }
 variable "lab_vlan_id" { type = number }
+variable "lab_vlan_interface" {
+  type        = string
+  default     = ""
+  description = "Controller interface checked by GitOps before preparing a DHCP range."
+}
 variable "dns_server" { type = string }
 variable "lab_gateway" { type = string }
 variable "dhcp_range_low" {

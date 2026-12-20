@@ -131,6 +131,7 @@ func SeedProject(source, destination string, cfg *config.Config) error {
 		"maas_api_url":        "http://" + cfg.BootstrapServerIP + ":5240/MAAS",
 		"lab_subnet":          cfg.LabVLANSubnet,
 		"lab_vlan_id":         cfg.LabVLANID,
+		"lab_vlan_interface":  cfg.LabVLANInterface,
 		"dns_server":          cfg.BootstrapServerIP,
 		"lab_gateway":         cfg.LabGateway,
 		"dhcp_range_low":      cfg.DHCPRangeLow,

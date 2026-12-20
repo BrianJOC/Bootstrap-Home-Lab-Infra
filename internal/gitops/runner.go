@@ -255,8 +255,14 @@ func (r *Runner) variables(root Root) (map[string]any, error) {
 	if err = json.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
+	if v == nil {
+		return nil, fmt.Errorf("expected a Terraform variables object")
+	}
 	switch root.State {
 	case "bootstrap-maas":
+		if err := checkMAASInputs(data, v); err != nil {
+			return nil, err
+		}
 		v["maas_api_url"] = localMAAS
 	case "bootstrap-gitlab":
 		v["iac_source_dir"] = r.Project
@@ -383,12 +389,14 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 		return err
 	}
 	var summary struct {
-		ResourceChanges []resourceChange `json:"resource_changes"`
-		Drift           []resourceChange `json:"resource_drift"`
+		Variables       map[string]plannedVariable `json:"variables"`
+		ResourceChanges []resourceChange           `json:"resource_changes"`
+		Drift           []resourceChange           `json:"resource_drift"`
 	}
 	if err = json.Unmarshal(output, &summary); err != nil {
 		return fmt.Errorf("invalid saved-plan JSON")
 	}
+	var reviewed labInterface
 	checkMAAS := func() error {
 		switch root.State {
 		case "maas-machines":
@@ -399,7 +407,17 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 					return fmt.Errorf("MAAS selection or key drift detected, review ownership before resuming")
 				}
 			}
-			return r.checkMAASPlan(ctx, variables, summary.ResourceChanges)
+			if err := r.checkMAASPlan(ctx, variables, summary.ResourceChanges); err != nil {
+				return err
+			}
+			current, err := r.checkDHCP(ctx, variables, summary.Variables, summary.ResourceChanges)
+			if err != nil {
+				return err
+			}
+			if reviewed.index != 0 && reviewed != current {
+				return fmt.Errorf("DHCP interface changed after planning")
+			}
+			reviewed = current
 		}
 		return nil
 	}
@@ -415,6 +433,12 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	if mode == "apply" {
 		if _, err = r.Executor.Run(ctx, r.Project, []string{"sudo", "-n", "/usr/local/sbin/bootstrap-gitlab-freeze-guard"}, nil, nil); err != nil {
 			return err
+		}
+		if root.State == "bootstrap-maas" {
+			current, showErr := r.command(ctx, root, []string{"show", "-json", plan}, nil)
+			if showErr != nil || !bytes.Equal(output, current) {
+				return fmt.Errorf("MAAS pre-apply: saved plan missing or changed")
+			}
 		}
 		if err = checkMAAS(); err != nil {
 			return fmt.Errorf("MAAS pre-apply: %w", err)

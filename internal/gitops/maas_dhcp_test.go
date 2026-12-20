@@ -1,7 +1,11 @@
 package gitops
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -73,6 +77,9 @@ func TestMAASDHCPPlans(t *testing.T) {
 			if err := json.Unmarshal(encoded, &inputs); err != nil {
 				t.Fatal(err)
 			}
+			if inputs["lab_vlan_interface"] != rc.LabVLANInterface {
+				t.Error("generated project lost the lab interface")
+			}
 			if inputs["maas_dhcp_enabled"] != tc.enabled || inputs["dhcp_range_low"] != rc.DHCPRangeLow || inputs["dhcp_range_high"] != rc.DHCPRangeHigh {
 				t.Fatal("wrong generated DHCP settings")
 			}
@@ -98,12 +105,16 @@ func TestMAASDHCPPlans(t *testing.T) {
 			args := []string{chdir, "plan", "-out=save", "-no-color", "-var-file=" + vars, "-var=maas_api_key=a:b:c", "-var=maas_api_url=" + f.server.URL + "/MAAS"}
 			f.tf(t, false, args...)
 			var plan struct {
-				Changes []resourceChange `json:"resource_changes"`
+				Variables map[string]plannedVariable `json:"variables"`
+				Changes   []resourceChange           `json:"resource_changes"`
 			}
 			if err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &plan); err != nil {
 				t.Fatal(err)
 			}
 			checkMAASNetwork(t, plan.Changes, tc.enabled)
+			if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, tc.enabled); err != nil {
+				t.Fatal(err)
+			}
 			if !tc.enabled {
 				return
 			}
@@ -181,6 +192,172 @@ func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 			}
 		default:
 			t.Fatalf("unexpected MAAS resource %s", c.Address)
+		}
+	}
+}
+
+const (
+	labLink      = `{"ifindex":3,"ifname":"eth0.17","flags":["UP","LOWER_UP"],"addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}`
+	labAddresses = "[" + labLink + "]"
+	labPool      = `[{"type":"dynamic","start_ip":"192.0.2.100","end_ip":"192.0.2.199"}]`
+)
+
+type dhcpExecutor struct {
+	fixtureExecutor
+	plan, addresses, second string
+	replaced                bool
+	unreachable             bool
+	reads, pings            int
+}
+
+func (e *dhcpExecutor) Run(ctx context.Context, dir string, args []string, env map[string]string, input io.Reader) ([]byte, error) {
+	switch filepath.Base(args[0]) {
+	case "sudo":
+		if e.replaced {
+			e.plan = strings.Replace(e.plan, "eth0.17", "eth0.18", 1)
+		}
+	case "terraform":
+		if args[1] == "show" {
+			return []byte(e.plan), nil
+		}
+	case "ip":
+		if strings.Join(args[1:], " ") != "-j -4 address show" {
+			return nil, fmt.Errorf("expected all local IPv4 addresses")
+		}
+		e.reads++
+		if e.reads > 1 && e.second != "" {
+			return []byte(e.second), nil
+		}
+		return []byte(e.addresses), nil
+	case "ping":
+		e.pings++
+		if strings.Join(args[1:], " ") != "-4 -I eth0.17 -c 1 -W 2 192.0.2.1" || e.unreachable {
+			return nil, fmt.Errorf("gateway unreachable")
+		}
+		return nil, nil
+	}
+	return e.fixtureExecutor.Run(ctx, dir, args, env, input)
+}
+
+type dhcpTransport struct{ fixtureTransport }
+
+func (f *dhcpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host == "127.0.0.1:5240" {
+		return maasResponses{"boot-sources/": sources, selectionPath: "[" + focal + "]"}.RoundTrip(req)
+	}
+	return f.fixtureTransport.RoundTrip(req)
+}
+
+func TestMAASDHCPDayTwo(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]any, *dhcpExecutor)
+		want string
+	}{
+		{"plan", nil, ""},
+		{"apply", nil, ""},
+		{"disabled", func(v map[string]any, e *dhcpExecutor) {
+			v["maas_dhcp_enabled"] = false
+			delete(v, "lab_vlan_interface")
+			e.plan = strings.Replace(strings.Replace(e.plan, labPool, "[]", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
+		}, ""},
+		{"string flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = "true" }, "boolean"},
+		{"null flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = nil }, "boolean"},
+		{"false bypass", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = false }, "DHCP"},
+		{"missing interface", func(v map[string]any, _ *dhcpExecutor) { delete(v, "lab_vlan_interface") }, "DHCP"},
+		{"wrong link", func(_ map[string]any, e *dhcpExecutor) {
+			e.addresses = strings.Replace(labAddresses, "eth0.17", "eth1", 1)
+		}, "interface"},
+		{"wrong subnet", func(_ map[string]any, e *dhcpExecutor) { e.addresses = strings.Replace(labAddresses, "24", "25", 1) }, "interface"},
+		{"down", func(_ map[string]any, e *dhcpExecutor) {
+			e.addresses = strings.Replace(labAddresses, "LOWER_UP", "NO-CARRIER", 1)
+		}, "interface"},
+		{"ambiguous", func(_ map[string]any, e *dhcpExecutor) { e.addresses = "[" + labLink + "," + labLink + "]" }, "interface"},
+		{"local overlap", func(_ map[string]any, e *dhcpExecutor) {
+			e.addresses = strings.Replace(labAddresses, "192.0.2.10", "192.0.2.100", 1)
+		}, "local"},
+		{"other address", func(_ map[string]any, e *dhcpExecutor) {
+			e.addresses = "[" + labLink + `,{"ifindex":4,"ifname":"eth1","addr_info":[{"family":"inet","local":"192.0.2.199","prefixlen":32}]}]`
+		}, "local"},
+		{"unreachable", func(_ map[string]any, e *dhcpExecutor) { e.unreachable = true }, "gateway"},
+		{"changed", func(_ map[string]any, e *dhcpExecutor) {
+			e.second = strings.Replace(labAddresses, "192.0.2.10", "192.0.2.11", 1)
+		}, "pre-apply"},
+		{"replaced", func(_ map[string]any, e *dhcpExecutor) { e.replaced = true }, "pre-apply"},
+		{"changed pool", func(_ map[string]any, e *dhcpExecutor) {
+			e.plan = strings.Replace(e.plan, labPool, strings.Replace(labPool, "199", "200", 1), 1)
+		}, "DHCP"},
+		{"unknown pool", func(_ map[string]any, e *dhcpExecutor) {
+			e.plan = strings.Replace(e.plan, `"actions":["update"]`, `"actions":["update"],"after_unknown":{"ip_ranges":true}`, 1)
+		}, "DHCP"},
+		{"different planned interface", func(_ map[string]any, e *dhcpExecutor) { e.plan = strings.Replace(e.plan, "eth0.17", "eth0.18", 1) }, "DHCP"},
+		{"unexpected pool", func(v map[string]any, e *dhcpExecutor) {
+			v["maas_dhcp_enabled"] = false
+			e.plan = strings.Replace(e.plan, `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
+		}, "DHCP"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vars := map[string]any{
+				"maas_boot_source_id": float64(7), "maas_ssh_public_key": "", "maas_dhcp_enabled": true,
+				"lab_vlan_interface": "eth0.17", "lab_vlan_id": float64(17), "lab_subnet": "192.0.2.0/24",
+				"lab_gateway": "192.0.2.1", "dns_server": "192.0.2.10",
+				"dhcp_range_low": "192.0.2.100", "dhcp_range_high": "192.0.2.199",
+			}
+			planned := map[string]any{}
+			for k, v := range vars {
+				planned[k] = map[string]any{"value": v}
+			}
+			data, err := json.Marshal(planned)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := `{"variables":` + string(data) + `,"resource_changes":[
+				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["create"],"after":{"boot_source":7,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}}},
+				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["update"],"after":{"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"ip_ranges":` + labPool + `}}}]}`
+			e := &dhcpExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, plan: plan, addresses: labAddresses}
+			if tc.edit != nil {
+				tc.edit(vars, e)
+			}
+			r := Runner{
+				Executor: e, Project: t.TempDir(), work: t.TempDir(), Output: io.Discard,
+				HTTP:        &http.Client{Transport: &dhcpTransport{}},
+				Env:         map[string]string{"CI_API_V4_URL": "https://fixture.test", "CI_PROJECT_ID": "1", "CI_JOB_TOKEN": "synthetic-job-token"},
+				credentials: map[string]string{"maas_api_key": "a:b:c"},
+			}
+			mode := "plan"
+			if tc.name == "apply" || tc.name == "changed" || tc.name == "disabled" || tc.name == "replaced" {
+				mode = "apply"
+			}
+			err = r.terraform(t.Context(), mode, Root{State: "bootstrap-maas", Directory: "terraform"}, vars)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) || e.applied["bootstrap-maas"] {
+					t.Fatalf("expected refusal %q before apply, got %v", tc.want, err)
+				}
+				return
+			}
+			checks := map[string]int{"plan": 1, "apply": 2, "disabled": 0}[tc.name]
+			if err != nil || e.applied["bootstrap-maas"] != (mode == "apply") || e.reads != checks || e.pings != checks {
+				t.Fatalf("error %v, applied %v, checks %d/%d", err, e.applied, e.reads, e.pings)
+			}
+		})
+	}
+}
+
+func TestMAASDHCPAmbiguousInputs(t *testing.T) {
+	project := t.TempDir()
+	r := Runner{Project: project}
+	root := Root{State: "bootstrap-maas", Variables: "vars.json"}
+	for _, data := range []string{
+		`{"maas_dhcp_enabled":"false"}`,
+		`{"maas_dhcp_enabled":1}`,
+		`{"maas_dhcp_enabled":true,"maas_dhcp_enabled":false}`,
+		`{"lab_vlan_interface":"eth0","lab_vlan_interface":"eth1"}`,
+	} {
+		if err := writeFile(project, root.Variables, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.variables(root); err == nil {
+			t.Errorf("ambiguous inputs accepted: %s", data)
 		}
 	}
 }
