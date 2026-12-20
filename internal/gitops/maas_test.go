@@ -185,10 +185,16 @@ type driftExecutor struct {
 	fixtureExecutor
 	responses     maasResponses
 	importStarted bool
+	swapSelector  bool
+	frozen        bool
 }
 
 func (d *driftExecutor) Run(ctx context.Context, dir string, args []string, env map[string]string, input io.Reader) ([]byte, error) {
 	if args[0] == "sudo" {
+		d.frozen = true
+		if d.swapSelector {
+			return nil, nil
+		}
 		if d.importStarted {
 			d.responses[importStatus] = "true"
 		} else {
@@ -196,9 +202,28 @@ func (d *driftExecutor) Run(ctx context.Context, dir string, args []string, env 
 		}
 	}
 	if args[1] == "show" {
+		if d.frozen && d.swapSelector {
+			changed := strings.Replace(install, params, strings.Replace(params, "pilot1", "pilot2", 1), 1)
+			return []byte(`{"resource_changes":[` + changed + `]}`), nil
+		}
 		return []byte(`{"resource_changes":[` + install + `]}`), nil
 	}
 	return d.fixtureExecutor.Run(ctx, dir, args, env, input)
+}
+
+func TestMAASMachinePlanSwap(t *testing.T) {
+	r, responses := maasFixture(t, t.TempDir())
+	if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(deployYaml), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := &driftExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, responses: responses, swapSelector: true}
+	r.work, r.Output, r.Executor = t.TempDir(), io.Discard, d
+	root := Root{State: "maas-machines", Directory: "terraform"}
+	before := responses["machines/"]
+	err := r.terraform(t.Context(), "apply", root, nil)
+	if !d.frozen || err == nil || !strings.Contains(err.Error(), "saved plan missing or changed") || d.applied[root.State] || responses["machines/"] != before {
+		t.Fatalf("machine plan swap passed or inventory changed: %v %v", err, d.calls)
+	}
 }
 
 func TestMAASRecheck(t *testing.T) {

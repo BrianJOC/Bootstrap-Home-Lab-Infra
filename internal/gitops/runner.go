@@ -434,7 +434,7 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 		if _, err = r.Executor.Run(ctx, r.Project, []string{"sudo", "-n", "/usr/local/sbin/bootstrap-gitlab-freeze-guard"}, nil, nil); err != nil {
 			return err
 		}
-		if root.State == "bootstrap-maas" {
+		if root.State == "bootstrap-maas" || root.State == "maas-machines" {
 			current, showErr := r.command(ctx, root, []string{"show", "-json", plan}, nil)
 			if showErr != nil || !bytes.Equal(output, current) {
 				return fmt.Errorf("MAAS pre-apply: saved plan missing or changed")
