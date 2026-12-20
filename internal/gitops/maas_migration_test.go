@@ -86,6 +86,7 @@ func TestMAASMigrationOwnership(t *testing.T) {
 		{"omitted", selectionPath, "[" + focal + "]", key, state, "missing"},
 		{"unmanaged key", selectionPath, "[" + focal + "]", key, nil, "ownership"},
 		{"missing key", "account/prefs/sshkeys/", "[" + otherKey + "]", key, state, "managed MAAS key"},
+		{"wrong key ID", "account/prefs/sshkeys/", strings.Replace(responses["account/prefs/sshkeys/"], `"id":33`, `"id":34`, 1), key, state, "ownership"},
 		{"clear", "", "", "", state, "refusing"},
 		{"replace", "", "", key[:len(key)-1] + "B", state, "refusing"},
 		{"comment", selectionPath, "[]", key + " secret-canary", nil, "Ed25519"},
@@ -115,20 +116,21 @@ func TestMAASMigrationPlan(t *testing.T) {
 		t.Fatal("Noble and deployment key must retain destroy protection")
 	}
 	// Use the locked local provider when available. The tool gate always runs
-	// both real plans, including on a clean checkout before terraform init.
+	// all real plans, including on a clean checkout before terraform init.
 	mirror, _ := filepath.Abs("../../terraform/environments/bootstrap/maas/.terraform/providers")
 	_, local := os.Stat(filepath.Join(mirror, "registry.terraform.io/canonical/maas/2.8.0"))
 	if local == nil {
 		t.Setenv("TF_PLUGIN_CACHE_DIR", mirror)
 	}
 	if os.Getenv("GITOPS_TOOL_TEST") == "1" || local == nil {
-		t.Run("bootstrap-maas", migrationControllerPlan)
+		t.Run("bootstrap-maas", func(t *testing.T) { migrationControllerPlan(t, "no-op") })
+		t.Run("key-create", func(t *testing.T) { migrationControllerPlan(t, "create") })
 		t.Run("maas-machines", migrationMachinesPlan)
 	}
 }
 
-func migrationControllerPlan(t *testing.T) {
-	f, key := controllerFixture(t)
+func migrationControllerPlan(t *testing.T, keyAction string) {
+	f, key := controllerFixture(t, keyAction)
 	const root = "environments/bootstrap/maas"
 	tf := func(fail bool, args ...string) []byte {
 		t.Helper()
@@ -139,7 +141,7 @@ func migrationControllerPlan(t *testing.T) {
 		args = append(args, "-plugin-dir="+mirror)
 	}
 	tf(false, args...)
-	legacy := controllerState(t, key)
+	legacy := controllerState(t, key, keyAction)
 	dir := filepath.Join(f.Project, "terraform", root)
 	if err := writeFile(dir, "original.tfstate", legacy, 0600); err != nil {
 		t.Fatal(err)
@@ -170,7 +172,7 @@ func migrationControllerPlan(t *testing.T) {
 	}
 	plan(false)
 	initial := migrationChanges(t, tf(false, "show", "-json", "save"), 9)
-	checkInitialControllerPlan(t, initial)
+	checkInitialControllerPlan(t, initial, keyAction)
 	if err = f.checkMAASPlan(t.Context(), v, initial); err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +193,10 @@ func migrationControllerPlan(t *testing.T) {
 	if err = f.checkMAASPlan(t.Context(), v, changes); err != nil {
 		t.Fatal(err)
 	}
+	if err = VerifyMAASBootstrap(t.Context(), f.server.URL+"/MAAS", "a:b:c", 7, key, state, "192.0.2.0/24", 17); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("account key ID 33 verified against saved plan and local state")
 	f.mu.Lock()
 	f.responses[selectionPath] = "[" + focal + "," + strings.Replace(noble, "amd64", "arm64", 1) + "]"
 	f.mu.Unlock()

@@ -20,10 +20,14 @@ const (
 	subnetAttrs   = `"cidr":"192.0.2.0/24","name":"lab-subnet","dns_servers":["192.0.2.10"],"gateway_ip":"192.0.2.1","allow_proxy":true`
 )
 
-func controllerFixture(t *testing.T) (*maasProviderFixture, string) {
+func controllerFixture(t *testing.T, keyAction string) (*maasProviderFixture, string) {
 	t.Helper()
 	r, responses := maasFixture(t, seededProject(t))
 	key := migrationInventory(t, r, responses)
+	if keyAction == "create" {
+		responses["account/prefs/sshkeys/"] = "[" + otherKey + "]"
+		delete(responses, "account/prefs/sshkeys/33/")
+	}
 	responses[selectionPath] = "[" + focal + "]"
 	delete(responses, selectionPath+"17/")
 	responses["version/"] = `{"version":"3.6.0","capabilities":[]}`
@@ -45,6 +49,23 @@ func controllerFixture(t *testing.T) (*maasProviderFixture, string) {
 		path := strings.TrimPrefix(req.URL.Path, "/MAAS/api/2.0/")
 		if path == "maas/" {
 			path += req.FormValue("name")
+		}
+		if req.Method == "GET" && path == "subnets/" {
+			fmt.Fprint(w, "["+responses["subnets/5/"]+"]")
+			return
+		}
+		if req.Method == "POST" && path == "account/prefs/sshkeys/" {
+			req.ParseMultipartForm(1 << 20)
+			if responses[path] != "["+otherKey+"]" || !slices.Equal(req.Form["key"], []string{key}) {
+				t.Error("unexpected SSH key request")
+				http.Error(w, "invalid key", 400)
+				return
+			}
+			created := `{"id":33,"key":"` + key + `"}`
+			responses[path+"33/"] = created
+			responses[path] = "[" + otherKey + "," + created + "]"
+			fmt.Fprint(w, created)
+			return
 		}
 		if path == "boot-resources/" && req.Method == "POST" && req.URL.Query().Get("op") == "import" {
 			w.WriteHeader(200)
@@ -89,14 +110,17 @@ func controllerFixture(t *testing.T) (*maasProviderFixture, string) {
 	return f, key
 }
 
-func controllerState(t *testing.T, key string) []byte {
+func controllerState(t *testing.T, key, keyAction string) []byte {
 	t.Helper()
 	var state map[string]any
 	if err := json.Unmarshal(migrationState(key), &state); err != nil {
 		t.Fatal(err)
 	}
-	// Model a manual DHCP cutover, a managed key, legacy subnet defaults and no Noble selection.
+	// Model a manual DHCP cutover, an optional key, legacy subnet defaults and no Noble selection.
 	state["resources"] = state["resources"].([]any)[1:]
+	if keyAction == "create" {
+		state["resources"] = []any{}
+	}
 	state["outputs"] = map[string]any{"space_name": map[string]string{"value": "homelab", "type": "string"}}
 	for _, res := range []struct{ kind, name, attrs string }{
 		{"maas_configuration", "site_name", `{"id":"maas_name","key":"maas_name","value":"maas.home.example.com"}`},
@@ -123,12 +147,12 @@ func controllerState(t *testing.T, key string) []byte {
 	return data
 }
 
-func checkInitialControllerPlan(t *testing.T, changes []resourceChange) {
+func checkInitialControllerPlan(t *testing.T, changes []resourceChange, keyAction string) {
 	t.Helper()
 	expected := map[string]string{
 		nobleAddress:  "create",
 		subnetAddress: "update",
-		keyAddress:    "no-op",
+		keyAddress:    keyAction,
 		"module.maas.maas_configuration.upstream_dns": "no-op",
 		"module.maas.maas_configuration.site_name":    "no-op",
 		"module.maas.maas_space.homelab":              "no-op",

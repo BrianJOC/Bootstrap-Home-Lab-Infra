@@ -12,6 +12,7 @@ def provider_tests(events):
         "TestMAASDHCPPlans/true",
         "TestMAASDHCPPlans/true/gateway",
         "TestMAASMigrationPlan/bootstrap-maas",
+        "TestMAASMigrationPlan/key-create",
         "TestMAASMigrationPlan/maas-machines",
         "TestMAASProviderAllocation/manual_import",
         "TestMAASProviderAllocation/loopback",
