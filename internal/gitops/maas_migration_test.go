@@ -28,7 +28,7 @@ func (e *migrationExecutor) Run(ctx context.Context, dir string, args []string, 
 
 func TestMAASMigrationStopsBeforeApply(t *testing.T) {
 	e := &migrationExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, plan: `{"resource_changes":[{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["create"],"after":{"boot_source":1,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}}}]}`}
-	r := &Runner{Executor: e, Project: t.TempDir(), work: t.TempDir(), Output: io.Discard, HTTP: &http.Client{Transport: &fixtureTransport{}}, Env: map[string]string{"CI_API_V4_URL": "https://fixture.test", "CI_PROJECT_ID": "1", "CI_JOB_TOKEN": "synthetic-job-token"}, credentials: map[string]string{"maas_api_key": "a:b:c"}}
+	r := &Runner{Executor: e, Project: t.TempDir(), work: t.TempDir(), Output: io.Discard, HTTP: &http.Client{Transport: &fixtureTransport{missingSource: true}}, Env: map[string]string{"CI_API_V4_URL": "https://fixture.test", "CI_PROJECT_ID": "1", "CI_JOB_TOKEN": "synthetic-job-token"}, credentials: map[string]string{"maas_api_key": "a:b:c"}}
 	err := r.terraform(t.Context(), "apply", Root{State: "bootstrap-maas", Directory: "terraform"}, map[string]any{"maas_boot_source_id": float64(1), "maas_ssh_public_key": ""})
 	if err == nil || !strings.Contains(err.Error(), "boot-sources") || e.applied["bootstrap-maas"] {
 		t.Fatalf("expected unverified default source to block apply, got %v, calls %v", err, e.calls)
@@ -128,8 +128,7 @@ func TestMAASMigrationPlan(t *testing.T) {
 }
 
 func migrationControllerPlan(t *testing.T) {
-	f := newMAASProviderFixture(t)
-	key := migrationInventory(t, f.Runner, f.responses)
+	f, key := controllerFixture(t)
 	const root = "environments/bootstrap/maas"
 	tf := func(fail bool, args ...string) []byte {
 		t.Helper()
@@ -140,9 +139,12 @@ func migrationControllerPlan(t *testing.T) {
 		args = append(args, "-plugin-dir="+mirror)
 	}
 	tf(false, args...)
-	state := migrationState(key)
+	legacy := controllerState(t, key)
 	dir := filepath.Join(f.Project, "terraform", root)
-	if err := writeFile(dir, "copy.tfstate", bytes.Clone(state), 0600); err != nil {
+	if err := writeFile(dir, "original.tfstate", legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(dir, "copy.tfstate", bytes.Clone(legacy), 0600); err != nil {
 		t.Fatal(err)
 	}
 	vars, err := os.ReadFile(filepath.Join(f.Project, "platform/bootstrap-maas.tfvars.json"))
@@ -153,6 +155,7 @@ func migrationControllerPlan(t *testing.T) {
 	if err = json.Unmarshal(vars, &v); err != nil {
 		t.Fatal(err)
 	}
+	v["lab_subnet"], v["lab_gateway"], v["lab_vlan_id"] = "192.0.2.0/24", "192.0.2.1", float64(17)
 	v["maas_api_url"], v["maas_api_key"], v["maas_boot_source_id"], v["maas_ssh_public_key"] = f.server.URL+"/MAAS", "a:b:c", float64(7), key
 	plan := func(fail bool) []byte {
 		t.Helper()
@@ -163,15 +166,33 @@ func migrationControllerPlan(t *testing.T) {
 		if err = writeFile(dir, "copy.tfvars.json", b, 0600); err != nil {
 			t.Fatal(err)
 		}
-		return tf(fail, "plan", "-no-color", "-state=copy.tfstate", "-var-file=copy.tfvars.json", "-target="+nobleAddress, "-target="+keyAddress, "-out=save")
+		return tf(fail, "plan", "-no-color", "-state=copy.tfstate", "-var-file=copy.tfvars.json", "-out=save")
 	}
 	plan(false)
-	changes := migrationNoChange(t, tf(false, "show", "-json", "save"))
+	initial := migrationChanges(t, tf(false, "show", "-json", "save"), 9)
+	checkInitialControllerPlan(t, initial)
+	if err = f.checkMAASPlan(t.Context(), v, initial); err != nil {
+		t.Fatal(err)
+	}
+	// Apply only the reviewed saved plan to the local API and working copy.
+	tf(false, "apply", "-no-color", "-state=copy.tfstate", "save")
+	f.mu.Lock()
+	preserved := f.responses[selectionPath] == "["+focal+","+noble+"]" && f.responses["account/prefs/sshkeys/"] == "["+otherKey+","+f.responses["account/prefs/sshkeys/33/"]+"]"
+	f.mu.Unlock()
+	if !preserved {
+		t.Fatal("commissioning selection or unrelated key changed")
+	}
+	state, err := os.ReadFile(filepath.Join(dir, "copy.tfstate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan(false)
+	changes := migrationNoChange(t, tf(false, "show", "-json", "save"), 9)
 	if err = f.checkMAASPlan(t.Context(), v, changes); err != nil {
 		t.Fatal(err)
 	}
 	f.mu.Lock()
-	f.responses[selectionPath] = "[" + strings.Replace(noble, "amd64", "arm64", 1) + "]"
+	f.responses[selectionPath] = "[" + focal + "," + strings.Replace(noble, "amd64", "arm64", 1) + "]"
 	f.mu.Unlock()
 	if err = f.checkMAASPlan(t.Context(), v, changes); err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatal("accepted changed Noble selection")
@@ -185,30 +206,47 @@ func migrationControllerPlan(t *testing.T) {
 	}
 	v["maas_ssh_public_key"] = key
 	plan(false)
-	if err = f.checkMAASPlan(t.Context(), v, migrationNoChange(t, tf(false, "show", "-json", "save"))); err != nil {
+	if err = f.checkMAASPlan(t.Context(), v, migrationNoChange(t, tf(false, "show", "-json", "save"), 9)); err != nil {
 		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "original.tfstate")); err != nil || !bytes.Equal(data, legacy) {
+		t.Fatal("changed original controller state")
 	}
 	if data, err := os.ReadFile(filepath.Join(dir, "copy.tfstate")); err != nil || !bytes.Equal(data, state) {
 		t.Fatal("changed protected state")
 	}
 }
 
-func migrationNoChange(t *testing.T, plan []byte) []resourceChange {
+func migrationChanges(t *testing.T, plan []byte, count int) []resourceChange {
 	t.Helper()
 	var result struct {
-		Changes []resourceChange `json:"resource_changes"`
-		Drift   []resourceChange `json:"resource_drift"`
+		Outputs map[string]struct{ Actions []string } `json:"output_changes"`
+		Changes []resourceChange                      `json:"resource_changes"`
+		Drift   []resourceChange                      `json:"resource_drift"`
 	}
-	if json.Unmarshal(plan, &result) != nil || len(result.Changes) != 2 || len(result.Drift) != 0 {
+	if json.Unmarshal(plan, &result) != nil || len(result.Changes) != count || len(result.Drift) != 0 {
 		t.Fatalf("unexpected plan: %d resources, %d drift", len(result.Changes), len(result.Drift))
+	}
+	for name, output := range result.Outputs {
+		if !slices.Equal(output.Actions, []string{"no-op"}) {
+			t.Fatalf("unexpected output change %s", name)
+		}
 	}
 	for _, c := range result.Changes {
 		t.Log(c.Address, c.Change.Actions)
+	}
+	return result.Changes
+}
+
+func migrationNoChange(t *testing.T, plan []byte, count int) []resourceChange {
+	t.Helper()
+	changes := migrationChanges(t, plan, count)
+	for _, c := range changes {
 		if !slices.Equal(c.Change.Actions, []string{"no-op"}) {
 			t.Fatal("migration must not change resources")
 		}
 	}
-	return result.Changes
+	return changes
 }
 
 func migrationMachinesPlan(t *testing.T) {
@@ -249,7 +287,7 @@ func migrationMachinesPlan(t *testing.T) {
 		}
 	}
 	plan(false, nodeYaml+"deploy: true\n")
-	changes := migrationNoChange(t, f.tf(t, false, "show", "-json", "save"))
+	changes := migrationNoChange(t, f.tf(t, false, "show", "-json", "save"), 2)
 	if err = f.checkMachineMigration(t.Context(), changes, nil); err != nil {
 		t.Fatal(err)
 	}

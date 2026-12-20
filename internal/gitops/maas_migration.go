@@ -123,9 +123,6 @@ func (r *Runner) checkMAASPlan(ctx context.Context, variables map[string]any, ch
 		}
 		seen[c.Address] = true
 	}
-	if len(seen) == 0 && len(changes) > 0 && !slices.ContainsFunc(changes, func(c resourceChange) bool { return strings.HasPrefix(c.Type, "maas_") }) {
-		return nil
-	}
 	if !seen[nobleAddress] || seen[keyAddress] != (key != "") || !keyOK && variables["maas_ssh_public_key"] != nil || source != float64(m.source) {
 		return fmt.Errorf("incomplete MAAS selection or key plan")
 	}
@@ -263,43 +260,72 @@ func (r *Runner) checkMachineMigration(ctx context.Context, changes, drift []res
 	if err := r.checkMachines(ctx, changes); err != nil {
 		return err
 	}
-	installed := map[any]bool{}
+	// New registrations and instance creates already passed the collision
+	// and Ready checks above. Verify retained registrations too, including
+	// machines that have no Ubuntu instance in state.
+	instances := map[any]string{}
 	for _, c := range changes {
-		if c.Type == "maas_instance" && c.Change.Actions[0] == "no-op" {
-			installed[c.Index] = true
+		if c.Type == "maas_instance" {
+			instances[c.Index] = c.Change.Actions[0]
 		}
 	}
-	if len(installed) == 0 {
+	var retained []resourceChange
+	for _, c := range changes {
+		if c.Type == "maas_machine" && c.Change.Actions[0] == "no-op" && instances[c.Index] != "create" {
+			retained = append(retained, c)
+		}
+	}
+	if len(retained) == 0 {
 		return nil
 	}
 	var inventory []struct {
 		ID                     string `json:"system_id"`
 		Hostname, Architecture string
-		Status                 string  `json:"status_name"`
-		Boot                   maasNIC `json:"boot_interface"`
+		Status                 string    `json:"status_name"`
+		Boot                   maasNIC   `json:"boot_interface"`
+		Interfaces             []maasNIC `json:"interface_set"`
 	}
 	if err := r.maasRead(ctx, "machines", &inventory); err != nil {
 		return err
 	}
-	for _, c := range changes {
-		if c.Type != "maas_machine" || !installed[c.Index] {
-			continue
-		}
+	for _, c := range retained {
 		var m machineIdentity
 		if json.Unmarshal(c.Change.After, &m) != nil {
-			return fmt.Errorf("invalid installed machine")
+			return fmt.Errorf("invalid managed machine")
 		}
 		matches := 0
 		for _, actual := range inventory {
-			if m.ID == actual.ID || strings.EqualFold(actual.Hostname, m.Hostname) || strings.EqualFold(actual.Boot.MAC, m.MAC) {
-				if actual.Status != "Deployed" || m.ID != actual.ID || actual.Hostname != m.Hostname || actual.Architecture != m.Architecture || !strings.EqualFold(actual.Boot.MAC, m.MAC) {
+			if actual.ID == "" || actual.Hostname == "" || actual.Interfaces == nil {
+				return fmt.Errorf("incomplete MAAS inventory")
+			}
+			conflict := actual.ID == m.ID || strings.EqualFold(actual.Hostname, m.Hostname) || strings.EqualFold(actual.Boot.MAC, m.MAC)
+			for _, nic := range actual.Interfaces {
+				if nic.MAC == "" {
+					return fmt.Errorf("incomplete MAAS inventory")
+				}
+				conflict = conflict || strings.EqualFold(nic.MAC, m.MAC)
+			}
+			if !conflict {
+				continue
+			}
+			if m.ID != actual.ID || actual.Hostname != m.Hostname || actual.Architecture != m.Architecture || !strings.EqualFold(actual.Boot.MAC, m.MAC) {
+				return fmt.Errorf("managed machine disagrees with MAAS inventory")
+			}
+			if instances[c.Index] == "no-op" {
+				if actual.Status != "Deployed" {
 					return fmt.Errorf("installed machine disagrees with MAAS inventory")
 				}
-				matches++
+			} else {
+				switch actual.Status {
+				case "New", "Commissioning", "Testing", "Ready", "Allocated":
+				default:
+					return fmt.Errorf("registration-only machine disagrees with MAAS inventory")
+				}
 			}
+			matches++
 		}
 		if matches != 1 {
-			return fmt.Errorf("missing or ambiguous installed machine")
+			return fmt.Errorf("missing or ambiguous managed machine")
 		}
 	}
 	return nil

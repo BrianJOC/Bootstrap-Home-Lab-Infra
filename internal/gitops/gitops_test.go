@@ -178,8 +178,9 @@ func TestDeletingLastServiceKeepsClusterState(t *testing.T) {
 }
 
 type fixtureTransport struct {
-	missing  bool
-	requests []string
+	missing       bool
+	missingSource bool
+	requests      []string
 }
 
 func (f *fixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -189,7 +190,7 @@ func (f *fixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	case strings.HasSuffix(req.URL.Path, "/login"):
 		body = `{"auth":{"client_token":"synthetic-vault-token"}}`
 	case strings.HasSuffix(req.URL.Path, "/providers"):
-		body = `{"data":{"data":{"technitium_api_token":"synthetic-provider-secret","authentik_token":"synthetic-provider-secret","maas_api_key":"synthetic-provider-secret","oidc_vault_secret":"synthetic-provider-secret","gitlab_token":"synthetic-provider-secret"}}}`
+		body = `{"data":{"data":{"technitium_api_token":"synthetic-provider-secret","authentik_token":"synthetic-provider-secret","maas_api_key":"synthetic:provider:secret","oidc_vault_secret":"synthetic-provider-secret","gitlab_token":"synthetic-provider-secret"}}}`
 	case strings.Contains(req.URL.Path, "/terraform/state/"):
 		if user, pass, ok := req.BasicAuth(); !ok || user != "gitlab-ci-token" || pass != "synthetic-job-token" {
 			return nil, fmt.Errorf("missing state credential")
@@ -198,6 +199,10 @@ func (f *fixtureTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			status = 404
 		}
 		body = `{"version":4,"serial":1,"lineage":"fixture","resources":[]}`
+	case req.URL.Path == "/MAAS/api/2.0/boot-sources/" && !f.missingSource:
+		body = `[{"id":1,"url":"https://images.maas.io/ephemeral-v3/stable/"}]`
+	case req.URL.Path == "/MAAS/api/2.0/boot-sources/1/selections/":
+		body = strings.Replace("["+focal+","+noble+"]", `"boot_source_id":7`, `"boot_source_id":1`, 2)
 	case strings.HasSuffix(req.URL.Path, "/revoke-self"):
 		status, body = 204, ""
 	default:
@@ -232,6 +237,13 @@ func (f *fixtureExecutor) Run(_ context.Context, dir string, args []string, env 
 		}
 		return nil, fmt.Errorf("plan not saved")
 	case "show":
+		if state == "bootstrap-maas" {
+			const selected = `{"id":"17","boot_source":1,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}`
+			const subnet = `{"allow_dns":false,"allow_proxy":true,"rdns_mode":0,"ip_ranges":[]}`
+			return []byte(`{"variables":{"maas_dhcp_enabled":{"value":false}},"resource_changes":[
+				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["no-op"],"before":` + selected + `,"after":` + selected + `}},
+				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["no-op"],"before":` + subnet + `,"after":` + subnet + `}}]}`), nil
+		}
 		return []byte(`{"resource_changes":[{"address":"fixture.resource","change":{"actions":["update"],"after":{"password":"synthetic-provider-secret"}}}]}`), nil
 	case "apply":
 		if state == f.failState {
@@ -285,7 +297,7 @@ func TestReconcileFreshRerunAndInterruptedResume(t *testing.T) {
 			if strings.Contains(calls, "import") || strings.Contains(calls, "migrate") {
 				t.Fatal("day-2 invoked bootstrap state handling")
 			}
-			if strings.Contains(output.String(), "synthetic-provider-secret") {
+			if strings.Contains(output.String(), "synthetic-provider-secret") || strings.Contains(output.String(), "synthetic:provider:secret") {
 				t.Fatal("secret in summary")
 			}
 			if entries, _ := os.ReadDir(filepath.Join(r.Project, ".gitops")); len(entries) != 0 {
