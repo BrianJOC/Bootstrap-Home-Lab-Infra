@@ -27,13 +27,10 @@ func (s *runnerSink) StageFailed(string, string, string, int) {}
 func (s *runnerSink) Prompt(string, bool) (string, error)     { return "", nil }
 func (s *runnerSink) Confirm(string) (bool, error)            { return true, nil }
 func (s *runnerSink) ShowWarningBox([]string)                 {}
-func (s *runnerSink) Log(_ string, _ string, message string, fields map[string]string) {
+func (s *runnerSink) Log(_ string, _ string, message string, _ map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.messages = append(s.messages, message)
-	if reason := fields["error"]; reason != "" {
-		s.messages = append(s.messages, reason)
-	}
 }
 
 func (s *runnerSink) contains(message string) bool {
@@ -569,6 +566,14 @@ func TestTerraformEnvSetsDefaultPluginCacheDirAndPreservesOverride(t *testing.T)
 	}
 }
 
+type initRetryErrorSink struct{ runnerSink }
+
+func (s *initRetryErrorSink) Log(level, source, _ string, fields map[string]string) {
+	if reason := fields["error"]; reason != "" {
+		s.runnerSink.Log(level, source, reason, nil)
+	}
+}
+
 func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 	origTimeout := terraformInitTimeout
 	origAttempts := terraformInitMaxAttempts
@@ -606,7 +611,7 @@ func TestTerraformInitRetriesTransientFailureAndTimeout(t *testing.T) {
 		countFile := filepath.Join(t.TempDir(), "count")
 		t.Setenv("TERRAFORM_HELPER_COUNT_FILE", countFile)
 		t.Setenv("HOME", t.TempDir())
-		sink := &runnerSink{}
+		sink := &initRetryErrorSink{}
 		runner := &Runner{sink: sink}
 		env := terraformEnv(t.TempDir(), nil)
 		start := time.Now()
