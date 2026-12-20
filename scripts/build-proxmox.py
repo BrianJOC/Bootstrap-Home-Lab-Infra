@@ -134,13 +134,25 @@ filter.ID_SERIAL_SHORT = {q(p['disk_serial'])}
     return result
 
 
+def warn(message):
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.write(f"warning: {message}\n")
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        # A broken diagnostic stream must not change the publication result on exit.
+        sys.stderr = None
+
+
 def build(source, destination, content, console):
     # Follow the upstream assistant's ISO mode on ARM64, where the amd64
     # assistant binary is unavailable. Keep the hybrid boot metadata and UUID.
     require(destination.is_absolute() and not destination.exists(), "choose a new absolute ISO path")
-    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
-        tmp = Path(work)
-        iso = tmp / IMAGE
+    stage = Path(tempfile.mkdtemp(prefix=".pve-", dir=destination.parent))
+    try:
+        iso = stage / IMAGE
+        iso.touch(mode=0o600, exist_ok=False)
         shutil.copyfile(source, iso)
         with iso.open("rb") as f:
             require(hashlib.file_digest(f, "sha256").hexdigest() == SHA256, "unexpected ISO digest")
@@ -154,12 +166,21 @@ def build(source, destination, content, console):
             files["proxmox-first-boot"] = (
                 "#!/bin/sh\ncat /etc/ssh/ssh_host_ed25519_key.pub > /dev/ttyS0\n")
         cmd = ["xorriso", "-boot_image", "any", "keep", "-volume_date", "uuid", uuid[1], "-dev", iso]
-        for name, data in files.items():
-            path = tmp / name
-            path.write_text(data)
-            cmd += ["-map", path, "/" + name]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.link(iso, destination)  # Never overwrite a prior artifact.
+        with tempfile.TemporaryDirectory(dir=stage) as work:
+            for name, data in files.items():
+                path = Path(work) / name
+                path.touch(mode=0o600, exist_ok=False)
+                path.write_text(data)
+                cmd += ["-map", path, "/" + name]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Commit only after removing the answer files. Never unlink the destination.
+        iso.chmod(0o600)
+        os.link(iso, destination)
+    finally:
+        try:
+            shutil.rmtree(stage)
+        except OSError:
+            warn("private build files may remain in a .pve- directory beside the output")
 
 
 def main():
@@ -182,7 +203,11 @@ def main():
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     content = answer(p, pubkey, sys.stdin.read().strip())
     build(args.iso, args.output, content, args.lab_serial)
-    print(f"Prepared {IMAGE} for {p['system_id']} on {p['disk_serial']}. Keep output private.")
+    try:
+        print(f"Prepared {IMAGE} for {p['system_id']} on {p['disk_serial']}. Keep output private.", flush=True)
+    except (OSError, ValueError):
+        sys.stdout = None  # Prevent a second failed flush at interpreter shutdown.
+        warn("private ISO published but status output failed")
 
 
 if __name__ == "__main__":

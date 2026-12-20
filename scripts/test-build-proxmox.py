@@ -1,10 +1,12 @@
 """Offline checks for the reviewed allocation -> Proxmox media boundary."""
 import base64
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -198,6 +200,99 @@ class MediaTests(unittest.TestCase):
                 self.assertEqual(self.output.read_bytes(), b"prepared")
                 self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
             self.assertEqual(self.source.read_bytes(), b"synthetic ISO")
+
+    @contextmanager
+    def synthetic_build(self):
+        run = subprocess.run
+
+        def simulate_iso(command, **kwargs):
+            if command[0] != "xorriso":
+                return run(command, **kwargs)
+            iso = command[command.index("-dev") + 1]
+            iso.write_bytes(b"prepared")
+
+        digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        with patch.object(media, "SHA256", digest), \
+                patch.object(subprocess, "check_output", return_value="-volume_date uuid 2026121900000000"), \
+                patch.object(subprocess, "run", side_effect=simulate_iso), \
+                patch.object(sys, "stderr", io.StringIO()) as errors:
+            yield errors
+
+    def test_answer_cleanup_failure_prevents_publication(self):
+        before = set(self.output.parent.iterdir())
+        with self.synthetic_build(), patch.object(os, "link", wraps=os.link) as link, \
+                patch.object(tempfile.TemporaryDirectory, "cleanup", side_effect=OSError("fixture")):
+            with self.assertRaises(OSError):
+                self.invoke()
+            link.assert_not_called()
+        self.assertEqual(set(self.output.parent.iterdir()), before)
+
+    def test_persistent_cleanup_failure_warns_about_private_residue(self):
+        with self.synthetic_build() as errors, \
+                patch.object(shutil, "rmtree", side_effect=OSError("sensitive-marker")), \
+                self.assertRaises(OSError):
+            self.invoke()
+        self.assertFalse(self.output.exists())
+        answer, = self.output.parent.rglob("answer.toml")
+        self.assertEqual(answer.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(answer.parent.stat().st_mode & 0o777, 0o700)
+        self.assertIn("private", errors.getvalue())
+        self.assertNotIn("sensitive-marker", errors.getvalue())
+        self.assertNotIn("$6$", errors.getvalue())
+
+    def test_racing_destination_preserved(self):
+        link = os.link
+        before = set(self.output.parent.iterdir())
+
+        def race(source, destination):
+            self.assertFalse(list(destination.parent.rglob("answer.toml")))
+            destination.write_bytes(b"other build")
+            link(source, destination)
+
+        with self.synthetic_build(), patch.object(os, "link", side_effect=race), \
+                self.assertRaises(FileExistsError):
+            self.invoke()
+        self.assertEqual(self.output.read_bytes(), b"other build")
+        self.assertEqual(set(self.output.parent.iterdir()), before | {self.output})
+
+    def test_stage_cleanup_warning_preserves_result(self):
+        rmtree = shutil.rmtree
+        link = os.link
+
+        def fail_stage_cleanup(path, *args, **kwargs):
+            if self.output.exists():
+                raise OSError("sensitive-marker")
+            return rmtree(path, *args, **kwargs)
+
+        def collide(source, destination):
+            destination.write_bytes(b"other build")
+            link(source, destination)
+
+        for collision in (False, True):
+            self.output = self.path.with_name(f"collision-{collision}.iso")
+            with self.subTest(collision=collision), self.synthetic_build() as errors, \
+                    patch.object(shutil, "rmtree", side_effect=fail_stage_cleanup):
+                if collision:
+                    with patch.object(os, "link", side_effect=collide), self.assertRaises(FileExistsError):
+                        self.invoke()
+                    self.assertEqual(self.output.read_bytes(), b"other build")
+                else:
+                    self.invoke()
+                    self.assertEqual(self.output.read_bytes(), b"prepared")
+                    self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
+                self.assertIn("warning", errors.getvalue())
+                self.assertIn("private", errors.getvalue())
+                self.assertNotIn("sensitive-marker", errors.getvalue())
+                self.assertNotIn("media build failed", errors.getvalue())
+                self.assertFalse(list(self.output.parent.rglob("answer.toml")))
+
+    def test_failed_status_after_publication_is_a_warning(self):
+        with self.synthetic_build() as errors, \
+                patch.object(media, "print", create=True, side_effect=BrokenPipeError("sensitive-marker")):
+            self.invoke()
+        self.assertEqual(self.output.read_bytes(), b"prepared")
+        self.assertIn("warning", errors.getvalue())
+        self.assertNotIn("sensitive-marker", errors.getvalue())
 
     def test_failed_write_publishes_nothing(self):
         digest = hashlib.sha256(self.source.read_bytes()).hexdigest()

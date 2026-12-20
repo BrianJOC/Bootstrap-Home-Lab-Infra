@@ -160,6 +160,15 @@ a root password hash and an authorized public key. The optional `--lab-serial` f
 disposable VM only. It emits the installed public host key on its trusted
 serial console for the SSH check.
 
+The builder removes the temporary answer files before linking the private
+ISO to its final path. A failed build leaves any existing or concurrently
+created output untouched. A successful link commits the build even if
+removing the staging directory or printing status produces a warning.
+If cleanup warns, keep the working directory private. Inspect the hidden
+`.pve-` directories there for leftover answer files or installer images
+and remove only confirmed leftovers from this build. Do not retry a
+successful build just to clear a warning.
+
 ## 5. Boot once and verify
 
 Immediately before booting, re-read `sudo maas maas-admin machine read "$id"`.
