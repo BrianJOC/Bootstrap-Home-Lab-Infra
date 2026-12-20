@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/ssh"
 	"gopkg.in/yaml.v3"
 )
 
@@ -169,13 +168,7 @@ func containsUnknown(mask any) bool {
 	return false
 }
 
-// checkMachines validates registration and deployment without asking for
-// migration checks on unchanged machines.
 func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) error {
-	return r.checkMachinePlan(ctx, changes, false)
-}
-
-func (r *Runner) checkMachinePlan(ctx context.Context, changes []resourceChange, includeRetained bool) error {
 	nodes, err := r.reviewedNodes()
 	if err != nil {
 		return err
@@ -258,10 +251,10 @@ func (r *Runner) checkMachinePlan(ctx context.Context, changes []resourceChange,
 				}
 				installs = append(installs, m)
 				checks = append(checks, inventoryCheck{m, []string{"Ready"}})
-			} else if includeRetained {
+			} else {
 				checks = append(checks, inventoryCheck{m, []string{"Deployed"}})
 			}
-		} else if includeRetained {
+		} else {
 			checks = append(checks, inventoryCheck{m, []string{"New", "Commissioning", "Testing", "Ready", "Allocated"}})
 		}
 	}
@@ -340,6 +333,49 @@ func (r *Runner) verifyInventory(ctx context.Context, checks []inventoryCheck) e
 	return nil
 }
 
+func (r *Runner) verifyRack(ctx context.Context, cidr string) error {
+	_, network, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return fmt.Errorf("invalid MAAS lab subnet")
+	}
+	var racks []struct {
+		ID        string                          `json:"system_id"`
+		Addresses []string                        `json:"ip_addresses"`
+		Services  []struct{ Name, Status string } `json:"service_set"`
+	}
+	if err := r.maasRead(ctx, "rackcontrollers", &racks); err != nil {
+		return err
+	}
+	ready := false
+	seen := map[string]bool{}
+	for _, rack := range racks {
+		if rack.ID == "" || strings.TrimSpace(rack.ID) != rack.ID || seen[rack.ID] || len(rack.Addresses) == 0 || len(rack.Services) == 0 {
+			return fmt.Errorf("incomplete or duplicate MAAS rack")
+		}
+		seen[rack.ID] = true
+		status := map[string]string{}
+		for _, s := range rack.Services {
+			if s.Name == "" || strings.TrimSpace(s.Name) != s.Name || s.Status == "" || strings.TrimSpace(s.Status) != s.Status || status[s.Name] != "" {
+				return fmt.Errorf("incomplete or duplicate MAAS rack service")
+			}
+			status[s.Name] = s.Status
+		}
+		for _, address := range rack.Addresses {
+			ip := net.ParseIP(address)
+			if ip == nil {
+				return fmt.Errorf("invalid MAAS rack address")
+			}
+			if network.Contains(ip) && status["rackd"] == "running" && status["tftp"] == "running" {
+				ready = true
+			}
+		}
+	}
+	if !ready {
+		return fmt.Errorf("no running MAAS rack with TFTP and an address on %s", cidr)
+	}
+	return nil
+}
+
 func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentity) error {
 	var vars map[string]any
 	for _, root := range r.platform.Roots {
@@ -352,39 +388,15 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 		}
 	}
 	cidr, _ := vars["lab_subnet"].(string)
-	_, network, err := net.ParseCIDR(cidr)
-	if err != nil {
-		return fmt.Errorf("invalid MAAS lab subnet")
-	}
-	var racks []struct {
-		Addresses []string                        `json:"ip_addresses"`
-		Services  []struct{ Name, Status string } `json:"service_set"`
-	}
-	if err := r.maasRead(ctx, "rackcontrollers", &racks); err != nil {
-		return err
-	}
-	ready := false
-	for _, rack := range racks {
-		up := map[string]bool{}
-		for _, s := range rack.Services {
-			up[s.Name] = s.Status == "running"
-		}
-		for _, ip := range rack.Addresses {
-			if network.Contains(net.ParseIP(ip)) && up["rackd"] && up["tftp"] {
-				ready = true
-			}
-		}
-	}
-	if !ready {
-		return fmt.Errorf("no running MAAS rack with TFTP and an address on %s", cidr)
-	}
-	var keys []struct{ Key string }
-	if err := r.maasRead(ctx, "account/prefs/sshkeys", &keys); err != nil {
+	if err := r.verifyRack(ctx, cidr); err != nil {
 		return err
 	}
 	expected, _ := vars["maas_ssh_public_key"].(string)
-	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(expected))
-	if err != nil || key.Type() != ssh.KeyAlgoED25519 || strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))) != expected || !slices.ContainsFunc(keys, func(k struct{ Key string }) bool { return k.Key == expected || strings.HasPrefix(k.Key, expected+" ") }) {
+	keyID, err := r.accountKeyID(ctx, expected)
+	if err != nil {
+		return err
+	}
+	if keyID == "" {
 		return fmt.Errorf("set maas_ssh_public_key and register it in bootstrap-maas before deployment")
 	}
 	type imageInfo struct {

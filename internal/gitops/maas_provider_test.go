@@ -157,19 +157,22 @@ func (f *maasProviderFixture) node(t *testing.T, content string) {
 	}
 }
 
-func (f *maasProviderFixture) plan(t *testing.T) []resourceChange {
+type machinePlan struct {
+	Changes []resourceChange `json:"resource_changes"`
+	Drift   []resourceChange `json:"resource_drift"`
+}
+
+func (f *maasProviderFixture) plan(t *testing.T) machinePlan {
 	t.Helper()
 	f.tf(t, false, "plan", "-out=save", "-no-color")
-	var plan struct {
-		Changes []resourceChange `json:"resource_changes"`
-	}
+	var plan machinePlan
 	if err := json.Unmarshal(f.tf(t, false, "show", "-json", "save"), &plan); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range plan.Changes {
 		t.Log(c.Address, c.Change.Actions)
 	}
-	return plan.Changes
+	return plan
 }
 
 func TestMAASProviderAllocation(t *testing.T) {
@@ -191,38 +194,70 @@ func TestMAASProviderAllocation(t *testing.T) {
 		}
 		t.Run("manual import", func(t *testing.T) {
 			f := newMAASProviderFixture(t)
+			f.mu.Lock()
+			f.registered = true
+			f.mu.Unlock()
 			f.node(t, strings.Replace(rendered, "power_parameters: {}", "power_parameters: null", 1))
 			f.tf(t, false, "import", "-no-color", `maas_machine.adopted["pilot"]`, "pilot1")
-			changes := f.plan(t)
-			if len(changes) != 1 || !slices.Equal(changes[0].Change.Actions, []string{"no-op"}) {
+			plan := f.plan(t)
+			if len(plan.Changes) != 1 || !slices.Equal(plan.Changes[0].Change.Actions, []string{"no-op"}) {
 				t.Fatal("unexpected changes after manual import")
 			}
-			if err := f.checkMachines(t.Context(), changes); err != nil {
+			if err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift); err != nil {
 				t.Fatal(err)
+			}
+			f.mu.Lock()
+			f.registered = false
+			f.mu.Unlock()
+			err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift)
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			t.Logf("imported no-op, then missing inventory: allocations=%v deployments=%v", f.allocations, f.deployments)
+			if err == nil || !strings.Contains(err.Error(), "planned MAAS ID") || len(f.allocations) != 0 || len(f.deployments) != 0 {
+				t.Fatalf("expected missing import refusal before allocation, got %v", err)
 			}
 		})
 		t.Run("loopback", func(t *testing.T) {
 			f := newMAASProviderFixture(t)
-			check := func(count int) []resourceChange {
+			check := func(count int) machinePlan {
 				t.Helper()
-				changes := f.plan(t)
+				plan := f.plan(t)
+				changes := plan.Changes
 				if len(changes) != count {
 					t.Fatalf("unexpected plan length %d", len(changes))
 				}
-				if err := f.checkMachines(t.Context(), changes); err != nil {
+				if err := f.checkMachineMigration(t.Context(), changes, plan.Drift); err != nil {
 					t.Fatal(err)
 				}
-				return changes
+				return plan
 			}
 			f.node(t, rendered)
 			check(1)
 			f.tf(t, false, "apply", "-no-color", "save")
 			f.node(t, strings.Replace(rendered, "deploy: false", "deploy: true", 1)+"system_id: pilot1\n")
-			changes := check(2)
+			plan := check(2)
+			for _, tc := range []struct{ path, before, after, want string }{
+				{"rackcontrollers/", rackdUp, `{"name":"rackd","status":"stopped"},` + rackdUp, "rack"},
+				{"account/prefs/sshkeys/", "]", ",null]", "key"},
+			} {
+				f.mu.Lock()
+				original := f.responses[tc.path]
+				f.responses[tc.path] = strings.Replace(original, tc.before, tc.after, 1)
+				f.mu.Unlock()
+				err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift)
+				f.mu.Lock()
+				f.responses[tc.path] = original
+				t.Logf("invalid %s: allocations=%v deployments=%v", tc.path, f.allocations, f.deployments)
+				acted := len(f.allocations) != 0 || len(f.deployments) != 0
+				f.mu.Unlock()
+				if err == nil || !strings.Contains(err.Error(), tc.want) || acted {
+					t.Fatalf("expected %s refusal before allocation, got %v", tc.path, err)
+				}
+			}
 			f.mu.Lock()
 			f.responses[importStatus] = "true"
 			f.mu.Unlock()
-			err := f.checkMachines(t.Context(), changes)
+			err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift)
 			f.mu.Lock()
 			t.Logf("import active: allocations=%v deployments=%v", f.allocations, f.deployments)
 			if err == nil || !strings.Contains(err.Error(), "import") || len(f.allocations) != 0 || len(f.deployments) != 0 {
@@ -232,7 +267,7 @@ func TestMAASProviderAllocation(t *testing.T) {
 			images := f.responses["boot-resources/"]
 			f.responses["boot-resources/"] = "[" + detail + "," + missingImageArch + "]"
 			f.mu.Unlock()
-			err = f.checkMachines(t.Context(), changes)
+			err = f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift)
 			f.mu.Lock()
 			t.Logf("incomplete image identity: allocations=%v deployments=%v", f.allocations, f.deployments)
 			if err == nil || !strings.Contains(err.Error(), "image identity") || len(f.allocations) != 0 || len(f.deployments) != 0 {
@@ -240,7 +275,7 @@ func TestMAASProviderAllocation(t *testing.T) {
 			}
 			f.responses["boot-resources/"] = images
 			f.mu.Unlock()
-			if err := f.checkMachines(t.Context(), changes); err != nil {
+			if err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift); err != nil {
 				t.Fatal(err)
 			}
 			f.mu.Lock()

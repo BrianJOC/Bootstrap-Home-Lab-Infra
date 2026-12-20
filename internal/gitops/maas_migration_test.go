@@ -40,7 +40,7 @@ const (
 	selectionPath = "boot-sources/7/selections/"
 	focal         = `{"id":1,"boot_source_id":7,"os":"ubuntu","release":"focal","arches":["arm64","amd64"],"subarches":["*"],"labels":["*"]}`
 	noble         = `{"id":17,"boot_source_id":7,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}`
-	otherKey      = `{"id":22,"key":"ssh-rsa unrelated"}`
+	otherKey      = `{"id":22,"key":"ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBGsX0fLhLEJH+Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7Oy7ZAaDe/UfU= unrelated"}`
 )
 
 func migrationState(key string) []byte {
@@ -260,7 +260,8 @@ func migrationMachinesPlan(t *testing.T) {
 	const power = "power_type: manual\npower_parameters: {}\n"
 	for _, yaml := range []string{registerYaml, deployYaml} {
 		f.node(t, yaml+power)
-		if err := f.checkMachines(t.Context(), f.plan(t)); err != nil {
+		plan := f.plan(t)
+		if err := f.checkMachineMigration(t.Context(), plan.Changes, plan.Drift); err != nil {
 			t.Fatal(err)
 		}
 		f.tf(t, false, "apply", "-no-color", "save")

@@ -59,8 +59,8 @@ func maasFixture(t *testing.T, project string) (*Runner, maasResponses) {
 	}
 	responses := maasResponses{
 		"machines/":              inventory,
-		"rackcontrollers/":       `[{"ip_addresses":["192.0.2.1"],"service_set":[{"name":"tftp","status":"running"},{"name":"rackd","status":"running"}]}]`,
-		"account/prefs/sshkeys/": `[{"key":"` + expected + ` lab"}]`,
+		"rackcontrollers/":       "[" + healthyRack + "]",
+		"account/prefs/sshkeys/": `[{"id":33,"key":"` + expected + ` lab"}]`,
 		"boot-resources/":        `[{"id":16,"name":"ubuntu/noble","architecture":"amd64/ga-24.04"}]`,
 		"boot-resources/16/":     detail,
 		importStatus:             "false",
@@ -69,6 +69,7 @@ func maasFixture(t *testing.T, project string) (*Runner, maasResponses) {
 }
 
 func TestMAASPreflight(t *testing.T) {
+	deployed := strings.Replace(inventory, "Ready", "Deployed", 1)
 	legacyParams := strings.Replace(params, `"system_id":"pilot1"`, `"system_id":""`, 1)
 	managed := `{"id":"pilot1",` + legacyParams + `}`
 	legacy := node + `,{` + instanceKey + `,"change":{"actions":["no-op"],"before":` + managed + `,"after":` + managed + `}}`
@@ -81,7 +82,8 @@ func TestMAASPreflight(t *testing.T) {
 		{"legacy image", strings.ReplaceAll(legacy, "noble", "jammy"), strings.Replace(nodeYaml, "noble", "jammy", 1) + "deploy: true\n", importStatus, "true", ""},
 		{"wrong image architecture", install, deployYaml, "boot-resources/", `[{"id":16,"name":"ubuntu/noble","architecture":"arm64/ga-24.04"}]`, "complete"},
 		{"ready", install, deployYaml, "", "", ""},
-		{"no-op", node, registerYaml, "machines/", "null", ""},
+		{"no-op", node, registerYaml, "machines/", inventory, ""},
+		{"no-op unavailable", node, registerYaml, "machines/", "null", "inventory"},
 		{"overlap", registration, registerYaml, "machines/", inventory, "import"},
 		{"unknown inventory", registration, registerYaml, "machines/", "null", "inventory"},
 		{"registration", registration, registerYaml, "machines/", "[]", ""},
@@ -89,8 +91,9 @@ func TestMAASPreflight(t *testing.T) {
 		{"forget", strings.Replace(instance, "create", "forget", 1), deployYaml, "", "", "refusing"},
 		{"replacement", strings.Replace(instance, `"create"`, `"create","delete"`, 1), deployYaml, "", "", "refusing"},
 		{"no key", install, deployYaml, "account/prefs/sshkeys/", "[]", "maas_ssh_public_key"},
-		{"wrong key", install, deployYaml, "account/prefs/sshkeys/", `[{"key":"ssh-ed25519 fixtureextra"}]`, "maas_ssh_public_key"},
-		{"wrong rack", install, deployYaml, "rackcontrollers/", `[{"ip_addresses":["10.0.0.1"]}]`, "rack"},
+		{"wrong key", install, deployYaml, "account/prefs/sshkeys/", "[" + otherKey + "]", "maas_ssh_public_key"},
+		{"malformed key", install, deployYaml, "account/prefs/sshkeys/", `[{"key":"ssh-ed25519 fixtureextra"}]`, "maas_ssh_public_key"},
+		{"wrong rack", install, deployYaml, "rackcontrollers/", "[" + strings.Replace(healthyRack, "192.0.2.1", "10.0.0.1", 1) + "]", "rack"},
 		{"empty image", install, deployYaml, "boot-resources/", "[]", "complete"},
 		{"incomplete", install, deployYaml, "boot-resources/16/", strings.Replace(detail, "true", "false", 1), "complete"},
 		{"busy", install, deployYaml, "machines/", strings.Replace(inventory, "Ready", "Allocated", 1), "Ready"},
@@ -119,16 +122,20 @@ func TestMAASPreflight(t *testing.T) {
 		{"duplicate instance", install + "," + instance, deployYaml, "", "", "duplicate"},
 		{"inventory duplicate", install, deployYaml, "machines/", "[" + found + "," + found + "]", "ambiguous"},
 		{"inventory arch", install, deployYaml, "machines/", strings.Replace(inventory, "amd64", "arm64", 1), "Ready"},
-		{"legacy", legacy, nodeYaml + "deploy: true\n", "machines/", "null", ""},
+		{"legacy", legacy, nodeYaml + "deploy: true\n", "machines/", deployed, ""},
+		{"legacy unavailable", legacy, nodeYaml + "deploy: true\n", "machines/", "null", "inventory"},
 		{"legacy retarget", strings.Replace(legacy, `"id":"pilot1","allocate`, `"id":"other2","allocate`, 1), nodeYaml + "deploy: true\n", "", "", "identity"},
 		{"reversal", legacy, registerYaml, "", "", "deploy"},
-		{"no TFTP", install, deployYaml, "rackcontrollers/", `[{"ip_addresses":["192.0.2.1"],"service_set":[{"name":"rackd","status":"running"}]}]`, "rack"},
+		{"no TFTP", install, deployYaml, "rackcontrollers/", "[" + strings.Replace(healthyRack, ","+tftpUp, "", 1) + "]", "rack"},
 		{"non GA", install, deployYaml, "boot-resources/", `[{"id":16,"name":"ubuntu/noble","architecture":"amd64/hwe-24.04"}]`, "complete"},
 		{"wrong detail", install, deployYaml, "boot-resources/16/", strings.Replace(detail, "16", "19", 1), "complete"},
 		{"pending", install, deployYaml, "boot-resources/16/", strings.Replace(detail, `"sets":{`, `"sets":{"pending":{"complete":false},`, 1), "complete"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, responses := maasFixture(t, t.TempDir())
+			if tc.name == "legacy image" {
+				responses["machines/"] = deployed
+			}
 			if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(tc.yaml), 0600); err != nil {
 				t.Fatal(err)
 			}

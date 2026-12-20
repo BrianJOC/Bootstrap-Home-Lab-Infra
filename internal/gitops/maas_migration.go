@@ -195,41 +195,55 @@ func (r *Runner) verifyOwnership(ctx context.Context, m maasOwnership) error {
 	if m.key == "" {
 		return nil
 	}
-	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(m.key))
-	if err != nil || parsed.Type() != ssh.KeyAlgoED25519 || strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsed))) != m.key {
-		return fmt.Errorf("expected a single comment-free Ed25519 maas_ssh_public_key")
+	keyID, err := r.accountKeyID(ctx, m.key)
+	if err != nil {
+		return err
+	}
+	if keyID != "" && keyID != m.keyID {
+		return fmt.Errorf("existing MAAS key requires separate ownership review")
+	}
+	if m.keyID != "" && keyID == "" {
+		return fmt.Errorf("managed MAAS key missing or changed, review access and recovery")
+	}
+	return nil
+}
+
+// An empty ID means the key is absent from a complete inventory. Only
+// bootstrap can create it. Deployment requires a match.
+func (r *Runner) accountKeyID(ctx context.Context, expected string) (string, error) {
+	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(expected))
+	if err != nil || parsed.Type() != ssh.KeyAlgoED25519 || strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsed))) != expected {
+		return "", fmt.Errorf("expected a single comment-free Ed25519 maas_ssh_public_key")
 	}
 	var keys []struct {
 		ID  int
 		Key string
 	}
 	if err := r.maasRead(ctx, "account/prefs/sshkeys", &keys); err != nil {
-		return err
+		return "", err
 	}
 	if keys == nil {
-		return fmt.Errorf("missing MAAS account keys")
+		return "", fmt.Errorf("missing MAAS account keys")
 	}
-	found = false
+	seen := map[int]bool{}
+	match := ""
 	for _, k := range keys {
-		if k.ID <= 0 || k.Key == "" {
-			return fmt.Errorf("invalid MAAS account key")
-		}
+		key, _, options, rest, err := ssh.ParseAuthorizedKey([]byte(k.Key))
 		fields := strings.Fields(k.Key)
-		if len(fields) < 2 {
-			return fmt.Errorf("invalid MAAS account key")
+		if k.ID <= 0 || seen[k.ID] || err != nil || len(options) != 0 || len(rest) != 0 || strings.ContainsAny(k.Key, "\r\n") ||
+			len(fields) < 2 || fields[0] != key.Type() {
+			return "", fmt.Errorf("invalid MAAS account key while checking maas_ssh_public_key")
 		}
-		if strings.Join(fields[:2], " ") != m.key {
+		seen[k.ID] = true
+		if strings.Join(fields[:2], " ") != expected {
 			continue
 		}
-		if found || strconv.Itoa(k.ID) != m.keyID {
-			return fmt.Errorf("existing MAAS key requires separate ownership review")
+		if match != "" {
+			return "", fmt.Errorf("duplicate MAAS key requires separate ownership review")
 		}
-		found = true
+		match = strconv.Itoa(k.ID)
 	}
-	if m.keyID != "" && !found {
-		return fmt.Errorf("managed MAAS key missing or changed, review access and recovery")
-	}
-	return nil
+	return match, nil
 }
 
 // Only bootstrap may address a remote controller. Reuse the bounded OAuth
@@ -277,5 +291,5 @@ func (r *Runner) checkMachineMigration(ctx context.Context, changes, drift []res
 			}
 		}
 	}
-	return r.checkMachinePlan(ctx, changes, true)
+	return r.checkMachines(ctx, changes)
 }
