@@ -83,9 +83,17 @@ func (m *maasOwnership) localState(data []byte) error {
 	if json.Unmarshal(data, &state) != nil || state.Version != 4 || state.Lineage == "" || state.Resources == nil {
 		return fmt.Errorf("invalid bootstrap-maas state")
 	}
+	seenRanges := map[string]bool{}
 	for _, res := range state.Resources {
 		switch res.Type {
 		case "maas_boot_source_selection", "maas_ssh_keys", "maas_fabric", "maas_subnet", "maas_vlan":
+		case "maas_subnet_ip_range":
+			if res.Module != "module.maas" || res.Mode != "managed" || seenRanges[res.Name] {
+				return errRangeReview
+			}
+			seenRanges[res.Name] = true
+		case "maas_vlan_dhcp":
+			return fmt.Errorf("DHCP ownership requires manual cutover")
 		default:
 			continue
 		}
@@ -94,7 +102,8 @@ func (m *maasOwnership) localState(data []byte) error {
 		}
 		// Terraform retains the resource with instances: [] when count is zero.
 		if res.Module == "module.maas" && res.Mode == "managed" && res.Instances != nil && len(res.Instances) == 0 &&
-			(res.Type == "maas_ssh_keys" && res.Name == "deployment" || res.Type == "maas_vlan" && res.Name == "lab") {
+			(res.Type == "maas_ssh_keys" && res.Name == "deployment" || res.Type == "maas_vlan" && res.Name == "lab" ||
+				res.Type == "maas_subnet_ip_range" && res.Name == "pool") {
 			continue
 		}
 		if res.Mode != "managed" || len(res.Instances) != 1 {
@@ -103,6 +112,12 @@ func (m *maasOwnership) localState(data []byte) error {
 		i := res.Instances[0]
 		if i.Status != "" || i.Deposed != "" {
 			return fmt.Errorf("inspect interrupted MAAS state before resuming")
+		}
+		if res.Type == "maas_subnet_ip_range" {
+			if err := m.recordRange(res.Name, i.Index, i.Attributes); err != nil {
+				return err
+			}
+			continue
 		}
 		address := res.Module + "." + res.Type + "." + res.Name
 		if i.Index != nil {
@@ -118,7 +133,7 @@ func (m *maasOwnership) localState(data []byte) error {
 			return err
 		}
 	}
-	return nil
+	return m.checkRanges()
 }
 
 func (r *Runner) checkMAASPlan(ctx context.Context, variables map[string]any, changes []resourceChange) error {
@@ -257,17 +272,28 @@ func (t bootstrapTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(clone)
 }
 
-func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte, cidr string, vid int) error {
+// VerifyMAASBootstrap checks the controller against saved state. A retained
+// dynamic pool always requires an explicit review of the range inputs.
+func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte, cidr string, vid int, ranges ...MAASRangeInputs) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "/MAAS" || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("invalid MAAS API endpoint")
 	}
 	m := maasOwnership{source: source, key: key}
+	if len(ranges) > 1 || len(ranges) == 1 && ranges[0].Gateway == "" {
+		return errRangeReview
+	}
+	if len(ranges) == 1 {
+		m.review = ranges[0]
+	}
 	if err := m.localState(state); err != nil {
 		return err
 	}
 	r := Runner{HTTP: &http.Client{Transport: bootstrapTransport{u}}, credentials: map[string]string{"maas_api_key": credential}}
 	if err := r.verifySubnet(ctx, m, cidr, vid); err != nil {
+		return err
+	}
+	if err := r.verifyRanges(ctx, m); err != nil {
 		return err
 	}
 	return r.verifyOwnership(ctx, m)

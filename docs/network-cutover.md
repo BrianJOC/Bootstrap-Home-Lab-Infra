@@ -170,9 +170,32 @@ DHCP running. Never delete the discovered subnet to let bootstrap proceed.
    rehearsal state over it. Recheck the plan and IDs, then resume Stage 7.
    Require an unchanged repeat before proceeding with DHCP.
 
+### Existing ranges and migration hold
+
+Before resuming Stage 7 or approving a GitOps plan, inspect the private
+`bootstrap-maas` state and read the controller's ranges with
+`sudo maas maas-admin ipranges read`. Match each range ID, subnet ID, type,
+endpoints and comment. Record other reservations and the current DHCP
+authority. Keep the gateway at `module.maas.maas_subnet_ip_range.reserved`
+with its existing ID. A previously imported subnet may still need that
+reservation created. Stop if another owner already reserves the gateway.
+
+**Stop on any inline range in `module.maas.maas_subnet.lab.ip_ranges`.**
+Never mix inline and standalone ranges. The [pinned MAAS provider's subnet
+update](https://github.com/canonical/terraform-provider-maas/blob/v2.8.0/maas/resource_maas_subnet.go#L234-L273)
+can delete standalone reservations when the inline set changes, even when
+the gateway reservation has a no-op plan. Stage 7 blocks populated inline
+state before Terraform runs. Leave the current ranges and DHCP service in
+place. Freeze applies, preserve private copies of the authoritative state
+and inventory, and request a separate ownership and migration review.
+Do not clear the inline block, edit state or import a second owner to
+force a retry. Require a rehearsal on disposable copies that preserves
+every range ID and a no-change repeat before approving any migration.
+
 ### Range preparation
 
-An omitted or false `maas_dhcp_enabled` needs no range. With `true`, verify
+On a new installation, omitted or false `maas_dhcp_enabled` leaves the
+dynamic pool absent. With `true`, verify
 the exact IPv4 network CIDR, gateway and lab interface. The host checks that
 the interface has an address on that network and reaches the gateway over
 that interface. Use strictly increasing endpoints inside the subnet. Exclude
@@ -189,14 +212,23 @@ that live interface. The checks exclude all local IPv4 addresses from the
 pool and ping the gateway through the selected interface. A changed address
 or interface blocks apply. Resolve the cause and review a fresh plan.
 
-Review the generated `bootstrap-maas` plan. Expect only the intended dynamic
-range in addition to the existing network objects and gateway reservation.
-Neither flag value changes DHCP authority. The interactive prompt approves
-range preparation only. There is no automated DHCP offer probe or router
-rollback. Before apply, discard a rejected plan and restore reviewed inputs.
-After apply, inspect the actual ranges, leases and saved state before
-replanning. Setting the flag back to false may remove the range. Review
-that change separately and verify a no-change plan before resuming.
+On an existing network, the first opt-in should create only
+`module.maas.maas_subnet_ip_range.pool[0]` once the gateway is reserved.
+Review the saved plan. Both standalone resources have destruction protection.
+Stage 7 checks retained range IDs and settings against MAAS before planning.
+Keep the flag true and the same bounds, subnet and gateway on reruns.
+Disabling, resizing or moving an existing pool is blocked and requires a
+separate review. Neither flag value changes DHCP authority. The interactive
+prompt approves range preparation only.
+
+**Rollback after a rejected plan or interruption.** Discard the rejected
+plan and restore the last reviewed inputs. If apply started, freeze changes
+and compare actual ranges, active leases, reservations, DHCP authority and
+saved state with the pre-apply record. If a range was created, keep its
+matching inputs. A source revert or flag change cannot undo the allocation.
+Stop on a missing, changed or untracked range. Require an explicitly approved
+manual recovery and a no-change plan before resuming. There is no automatic
+router rollback or DHCP offer probe.
 
 ### Manual DHCP handoff from UniFi to MAAS
 

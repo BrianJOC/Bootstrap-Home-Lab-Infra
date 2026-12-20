@@ -121,7 +121,7 @@ func (s *MAASStage) Run(ctx context.Context, cfg *config.Config, sec *config.Sec
 		return err
 	}
 	trimmedMAASKey := strings.TrimSpace(string(maasKey))
-	if err := gitops.VerifyMAASBootstrap(ctx, maasAPIURL(cfg), trimmedMAASKey, bootSource, cfg.MAASDeploymentPublicKey, state, cfg.LabVLANSubnet, cfg.LabVLANID); err != nil {
+	if err := verifyMAASBeforeApply(ctx, cfg, maasAPIURL(cfg), trimmedMAASKey, bootSource, state); err != nil {
 		return fmt.Errorf("MAAS preflight: %w", err)
 	}
 	terraformRunner := terraformrunner.New(sink, rc)
@@ -178,6 +178,16 @@ func (s *MAASStage) Run(ctx context.Context, cfg *config.Config, sec *config.Sec
 		trimmedGitLabToken,
 		cfg.APIInsecure,
 	)
+}
+
+func verifyMAASBeforeApply(ctx context.Context, cfg *config.Config, endpoint, key string, source int, state []byte) error {
+	ranges := gitops.MAASRangeInputs{
+		Gateway: cfg.LabGateway,
+		Enabled: cfg.MAASDHCPEnabled,
+		Low:     cfg.DHCPRangeLow,
+		High:    cfg.DHCPRangeHigh,
+	}
+	return gitops.VerifyMAASBootstrap(ctx, endpoint, key, source, cfg.MAASDeploymentPublicKey, state, cfg.LabVLANSubnet, cfg.LabVLANID, ranges)
 }
 
 func maasBootstrapState(current, legacy string) ([]byte, error) {
