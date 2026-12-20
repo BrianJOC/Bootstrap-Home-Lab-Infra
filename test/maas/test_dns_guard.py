@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,7 +75,8 @@ class WiringTests(unittest.TestCase):
         self.assertIn("host reconciliation", check)
         self.assertLess(run.index('terraformHandoffStatus("bootstrap-maas")'), run.index("RunPlaybook("))
 
-    def startup_tasks(self, installed, stale=True, *, day_two=False, snap_rc=None, context=None):
+    def startup_tasks(self, installed, stale=True, *, day_two=False, snap_rc=None, context=None,
+                      inspection=None):
         # Follow the entry point's includes, probe results and conditions up to configuration.
         if context is None:
             context = {}
@@ -98,6 +101,11 @@ class WiringTests(unittest.TestCase):
                     yield task
                     return
                 command = task.get("ansible.builtin.command")
+                if task.get("register") == "maas_supervisor_load":
+                    self.assertEqual(command, {"argv": ["systemctl", "show", "-p", "LoadState", "--value",
+                                                        "snap.maas.supervisor.service"]})
+                    command = " ".join(command["argv"])
+                    task = {**task, "ansible.builtin.command": command}
                 if isinstance(command, str) and command in results:
                     result = results[command]
                     self.assertIn("register", task)
@@ -105,12 +113,23 @@ class WiringTests(unittest.TestCase):
                     if result["rc"] and task.get("failed_when", True):
                         raise ProbeFailure(command)
                 if task.get("register") == "maas_dns_state":
-                    context["maas_dns_state"] = {"rc": int(stale)}
+                    result = dict(inspection) if inspection is not None else {
+                        "rc": int(stale), "stdout": "repair-required\r\n" if stale else "",
+                    }
+                    context["maas_dns_state"] = result
+                    result.setdefault("failed", result.get("rc", 1) != 0)
+                    if "failed_when" in task:
+                        result["failed"] = env.compile_expression(task["failed_when"])(**context)
+                    if result["failed"]:
+                        raise ProbeFailure("inspection")
+
                 for key, value in task.get("ansible.builtin.set_fact", {}).items():
                     context[key] = env.compile_expression(value[2:-2])(**context)
                 if include:
                     context.update(task.get("vars", {}))
                 yield task
+                if "ansible.builtin.fail" in task:
+                    raise ValueError(task["ansible.builtin.fail"]["msg"])
                 assertion = task.get("ansible.builtin.assert", {})
                 condition = assertion.get("that")
                 if isinstance(condition, str) and not env.compile_expression(condition)(**context):
@@ -197,6 +216,67 @@ class WiringTests(unittest.TestCase):
         list(self.startup_tasks(True, day_two=True, context=env.globals))
         self.assertEqual(env.globals["maas_snap_check"]["rc"], 0)
         self.assertTrue(valid())  # Day two checks snap list directly.
+
+    def test_inspection_failure_blocks_before_refusal(self):
+        for day_two in (False, True):
+            for result in ({"rc": 126}, {"failed": True}, {}, {"rc": 1, "stdout": "unexpected"},
+                           {"rc": 0, "failed": True}, {"rc": -1}, {"rc": None}):
+                with self.subTest(day_two=day_two, inspection=result):
+                    tasks = []
+                    context = {}
+                    with self.assertRaisesRegex(ValueError, "inspection"):
+                        tasks.extend(self.startup_tasks(True, day_two=day_two, inspection=result, context=context))
+                    self.assertEqual(context["maas_snap_check"]["rc"], 0)
+                    inhibitor = tasks[-5]["ansible.builtin.copy"]
+                    self.assertTrue(inhibitor["dest"].endswith("/inhibit.conf"))
+                    self.assertIn("Requires=maas-dns-repair-blocked.target",
+                                  jinja2.Template(inhibitor["content"]).render(context))
+                    self.assertEqual(tasks[-4]["ansible.builtin.systemd_service"],
+                                     {"name": "snap.maas.supervisor.service", "state": "stopped",
+                                      "daemon_reload": True})
+                    self.assertEqual(tasks[-3]["ansible.builtin.script"], "maas-dns-guard.py blocked")
+                    self.assertIn("maas_snap_check", tasks[-2]["ansible.builtin.assert"]["that"])
+                    for task in tasks:
+                        self.assertNotEqual(task.get("ansible.builtin.file", {}).get("state"), "absent")
+                        self.assertNotEqual(task.get("ansible.builtin.systemd_service", {}).get("state"), "started")
+                        self.assertNotIn(task.get("ansible.builtin.include_tasks"),
+                                         ("configure.yml", "install.yml", "verify.yml"))
+
+    def test_bootstrap_checks_all_local_addresses(self):
+        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text())
+        network = next(t["block"] for t in tasks if t.get("when") == "maas_dhcp_enabled | bool")
+        read, validate, ping = [t["ansible.builtin.command"] for t in network if "ansible.builtin.command" in t]
+        context = dict(lab_vlan_interface="eth0.17", lab_vlan_subnet="192.0.2.0/24", lab_gateway="192.0.2.1",
+                       dhcp_range_low="192.0.2.100", dhcp_range_high="192.0.2.199")
+        def render(command):
+            return [jinja2.Template(s, undefined=jinja2.StrictUndefined).render(context) for s in command["argv"]]
+
+        self.assertEqual(validate["stdin"], "{{ maas_lab_addresses.stdout }}")
+        self.assertEqual(render(ping), ["ping", "-4", "-I", "eth0.17", "-c", "1", "-W", "2", "192.0.2.1"])
+        argv = render(validate)
+        self.assertEqual(argv[:2], ["/usr/bin/python3", "-c"])
+
+        def link(index, name, address, prefix):
+            return dict(ifindex=index, ifname=name, flags=["UP", "LOWER_UP"],
+                        addr_info=[dict(family="inet", local=address, prefixlen=prefix)])
+
+        lab = link(5, "eth0.17", "192.0.2.10", 24)
+        other = link(6, "eth1", "198.51.100.10", 24)
+        cases = [([other, lab], None), ([lab, other], None),
+                 ([other, link(5, "eth2", "192.0.2.10", 24)], "subnet"),
+                 ([link(5, "eth0.17", "192.0.2.10", 25), other], "subnet"),
+                 ([link(5, "eth0.17", "192.0.2.110", 24), other], "local address")]
+        for host in (1, 99, 100, 150, 199, 200):
+            conflict = "local address" if host == 1 or 100 <= host <= 199 else None
+            cases.append(([lab, link(6, "eth1", f"192.0.2.{host}", 32)], conflict))
+        for links, error in cases:
+            with self.subTest(links=links):
+                run = subprocess.run([sys.executable, *argv[1:]], input=json.dumps(links),
+                                     text=True, capture_output=True, check=False)
+                self.assertEqual(run.returncode, int(error is not None), run.stderr)
+                if error:
+                    self.assertIn(error, run.stderr)
+        self.assertEqual(render(read), ["ip", "-j", "-4", "address", "show"])
 
     def test_day_two_inventory_failure_blocks_before_refusal(self):
         for stale in (True, False):
@@ -294,6 +374,25 @@ class WiringTests(unittest.TestCase):
 class GuardTests(unittest.TestCase):
     def setUp(self):
         SPEC.loader.exec_module(guard)
+
+    def test_inspection_distinguishes_stale_guard_from_probe_failure(self):
+        with patch.object(guard, "reviewed") as reviewed, patch.object(guard, "verify") as verify:
+            with patch("builtins.print") as report:
+                guard.inspect("ready", "override")
+                reviewed.assert_called_once_with("ready", "override")
+                verify.assert_called_once_with()
+                report.assert_not_called()
+                verify.side_effect = subprocess.TimeoutExpired("systemctl", 10)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    guard.inspect("ready", "override")
+                report.assert_not_called()
+                for error in (FileNotFoundError(), RuntimeError("missing guard")):
+                    reviewed.side_effect = error
+                    with self.assertRaises(SystemExit) as refusal:
+                        guard.inspect("ready", "override")
+                    self.assertEqual(refusal.exception.code, 1)
+                    report.assert_called_once_with("repair-required")
+                    report.reset_mock()
 
     def test_later_reset_refused_before_snap_can_attempt_a_start(self):
         with tempfile.TemporaryDirectory() as root, patch.object(guard, "output", return_value=root):

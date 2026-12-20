@@ -30,9 +30,9 @@
           - dhcp_range_low | length > 0
           - dhcp_range_high | length > 0
 
-    - name: Read IPv4 addresses on the selected lab interface
+    - name: Read IPv4 addresses on every local interface
       ansible.builtin.command:
-        argv: [ip, -j, "-4", address, show, dev, "{{ lab_vlan_interface }}"]
+        argv: [ip, -j, "-4", address, show]
       register: maas_lab_addresses
       changed_when: false
 
@@ -47,18 +47,23 @@
             import sys
 
             subnet = ipaddress.IPv4Network(sys.argv[1])
-            low, high = map(ipaddress.IPv4Address, sys.argv[2:])
-            addresses = [
-                ipaddress.IPv4Interface(f"{row['local']}/{row['prefixlen']}")
-                for link in json.load(sys.stdin) for row in link["addr_info"]
-            ]
-            if not any(addr.network == subnet for addr in addresses):
+            low, high, gateway = map(ipaddress.IPv4Address, sys.argv[2:5])
+            selected = sys.argv[5]
+            connected = False
+            for link in json.load(sys.stdin):
+                for row in link["addr_info"]:
+                    addr = ipaddress.IPv4Interface(f"{row['local']}/{row['prefixlen']}")
+                    if low <= addr.ip <= high or addr.ip == gateway:
+                        sys.exit("Dynamic range or gateway overlaps a local address")
+                    if link["ifname"] == selected and addr.network == subnet:
+                        connected = True
+            if not connected:
                 sys.exit("Selected interface has no address on the specified lab subnet")
-            if any(low <= addr.ip <= high for addr in addresses):
-                sys.exit("Dynamic range includes a lab interface address")
           - "{{ lab_vlan_subnet }}"
           - "{{ dhcp_range_low }}"
           - "{{ dhcp_range_high }}"
+          - "{{ lab_gateway }}"
+          - "{{ lab_vlan_interface }}"
         stdin: "{{ maas_lab_addresses.stdout }}"
       changed_when: false
 
@@ -78,7 +83,7 @@
 
 - name: Set maas_already_installed fact
   ansible.builtin.set_fact:
-    maas_already_installed: "{{ maas_snap_check.rc == 0 or maas_supervisor_load.stdout != 'not-found' }}"
+    maas_already_installed: "{{ maas_snap_check.rc | default(1) == 0 or maas_supervisor_load.stdout != 'not-found' }}"
 
 - name: Reserve DNS for Technitium and install MAAS under the startup inhibitor
   ansible.builtin.include_tasks: dns.yml

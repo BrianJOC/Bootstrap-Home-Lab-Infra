@@ -11,6 +11,7 @@
         msg: Snap inventory failed. Any existing MAAS supervisor must remain blocked.
 
 - name: Check the MAAS supervisor independently of snap inventory
-  ansible.builtin.command: systemctl show -p LoadState --value snap.maas.supervisor.service
+  ansible.builtin.command:
+    argv: [systemctl, show, -p, LoadState, --value, snap.maas.supervisor.service]
   register: maas_supervisor_load
   changed_when: false

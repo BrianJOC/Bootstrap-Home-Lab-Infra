@@ -324,6 +324,17 @@ def verify():
     running(properties(), json.loads(RECEIPT.read_text()))
 
 
+def inspect(ready, override):
+    # Only a known guard mismatch can request repair. A generic script
+    # failure (including exit 1) is not evidence that inspection ran.
+    try:
+        reviewed(ready, override)
+        verify()
+    except (FileNotFoundError, RuntimeError):
+        print("repair-required")
+        sys.exit(1)
+
+
 def health(ip, domain, port):
     check = "DNS guard"
     try:
@@ -349,8 +360,7 @@ if __name__ == "__main__":
     try:
         action, *args = sys.argv[1:]
         if action == "inspect":
-            reviewed(*args)
-            verify()
+            inspect(*args)
         elif action == "loaded":
             loaded(properties())
         else:

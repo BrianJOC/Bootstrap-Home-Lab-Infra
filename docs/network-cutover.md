@@ -103,8 +103,11 @@ intentionally absent `maas-dns-repair-blocked.target` in `inhibit.conf`.
 The role stops MAAS and verifies the loaded dependency and absent target
 before replacing either helper. A later drop-in can clear both
 `ConditionPathExists=` and `ExecStartPre=`. The dependency still blocks
-explicit starts and boot. If snap inventory fails while the unit exists,
-repair stops with the block in place.
+explicit starts and boot. If snap inventory or guard inspection fails while
+the unit exists, the role stops MAAS and leaves the block in place. Only an
+explicit repair request from the reviewed inspection helper permits guard
+replacement. If the script could not run, check execution permissions on the
+Ansible temporary directory before retrying.
 
 On refusal, leave `inhibit.conf` in place and never create the missing
 target. Review `snap list maas` and `systemctl cat snap.maas.supervisor.service`,
@@ -224,7 +227,9 @@ dynamic pool absent. With `true`, verify
 the exact IPv4 network CIDR, gateway and lab interface. The host checks that
 the interface has an address on that network and reaches the gateway over
 that interface. Use strictly increasing endpoints inside the subnet. Exclude
-the network, broadcast, gateway, local interface and Technitium addresses.
+the network, broadcast, gateway and Technitium addresses. Bootstrap rejects
+a pool or gateway that overlaps any IPv4 address on the controller, including
+secondary addresses and addresses on other interfaces.
 Check all other reservations, static addresses, active leases and existing
 pools manually. A client can keep using its lease after UniFi stops serving.
 

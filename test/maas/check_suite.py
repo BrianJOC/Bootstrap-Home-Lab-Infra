@@ -64,6 +64,9 @@ def host_tests():
             checks = {case.id() for group in cases for case in group}
             if "test_dns_guard.WiringTests.test_installed_supervisor_survives_combined_resets" not in checks:
                 raise SystemExit("Missing installed MAAS supervisor combined reset regression")
+            for name in ("inspection_failure_blocks_before_refusal", "bootstrap_checks_all_local_addresses"):
+                if f"test_dns_guard.WiringTests.test_{name}" not in checks:
+                    raise SystemExit(f"Missing MAAS host check {name}")
             for name in ("inventory_failure_blocks_before_refusal", "missing_unit_refuses_without_installation",
                          "recovery_and_repeat"):
                 if f"test_dns_guard.WiringTests.test_day_two_{name}" not in checks:
