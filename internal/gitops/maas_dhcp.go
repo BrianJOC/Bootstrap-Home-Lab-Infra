@@ -113,6 +113,8 @@ func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, chan
 		return fmt.Errorf("invalid DHCP VLAN")
 	}
 	var foundVLAN, foundSubnet, foundDNS bool
+	var subnetID string
+	var ranges []resourceChange
 	for _, c := range changes {
 		// A replacement can drop existing machine links even when the
 		// proposed network matches every reviewed input.
@@ -145,27 +147,24 @@ func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, chan
 			}
 			foundDNS = true
 		case "maas_subnet_ip_range":
-			var reserved struct{ Type string }
-			if json.Unmarshal(c.Change.After, &reserved) != nil || reserved.Type != "reserved" || containsUnknown(c.Change.Unknown["type"]) {
-				return fmt.Errorf("unexpected standalone DHCP range")
-			}
+			ranges = append(ranges, c)
 		case "maas_subnet":
 			var subnet struct {
+				ID       string
 				CIDR     string
 				Gateway  string   `json:"gateway_ip"`
 				DNS      []string `json:"dns_servers"`
 				AllowDNS *bool    `json:"allow_dns"`
 				RDNS     *int     `json:"rdns_mode"`
 				Proxy    bool     `json:"allow_proxy"`
-				Ranges   []struct {
-					Type string
-					Low  string `json:"start_ip"`
-					High string `json:"end_ip"`
-				} `json:"ip_ranges"`
 			}
-			if foundSubnet || c.Address != "module.maas.maas_subnet.lab" || json.Unmarshal(c.Change.After, &subnet) != nil || subnet.Ranges == nil {
+			if foundSubnet || c.Address != "module.maas.maas_subnet.lab" || json.Unmarshal(c.Change.After, &subnet) != nil {
 				return fmt.Errorf("ambiguous or unknown DHCP subnet or ranges")
 			}
+			if err := checkRangeOwnership(c); err != nil {
+				return err
+			}
+			subnetID = subnet.ID
 			foundSubnet = true
 			for _, key := range []string{"cidr", "gateway_ip", "ip_ranges", "dns_servers", "allow_dns", "rdns_mode", "allow_proxy"} {
 				if containsUnknown(c.Change.Unknown[key]) {
@@ -177,21 +176,12 @@ func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, chan
 				subnet.RDNS == nil || *subnet.RDNS != 0 || !subnet.Proxy {
 				return fmt.Errorf("planned DHCP subnet or DNS policy differs from reviewed inputs")
 			}
-			if !enabled {
-				if len(subnet.Ranges) != 0 {
-					return fmt.Errorf("unexpected DHCP range while disabled")
-				}
-				continue
-			}
-			if len(subnet.Ranges) != 1 || subnet.Ranges[0].Type != "dynamic" || subnet.Ranges[0].Low != inputs["dhcp_range_low"] || subnet.Ranges[0].High != inputs["dhcp_range_high"] {
-				return fmt.Errorf("planned DHCP range differs from reviewed inputs")
-			}
 		}
 	}
 	if !foundSubnet || !foundDNS || vid != 0 && !foundVLAN {
 		return fmt.Errorf("missing DHCP or DNS resources in saved plan")
 	}
-	return nil
+	return checkPlannedRanges(inputs, ranges, subnetID, enabled)
 }
 
 func (r *Runner) checkDHCP(ctx context.Context, inputs map[string]any, saved map[string]plannedVariable, changes []resourceChange) (labInterface, error) {

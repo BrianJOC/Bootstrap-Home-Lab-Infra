@@ -194,9 +194,14 @@ func TestMAASDHCPPlans(t *testing.T) {
 
 func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 	t.Helper()
-	if len(changes) != 8 {
+	want := 8
+	if enabled {
+		want++
+	}
+	if len(changes) != want {
 		t.Fatalf("unexpected resource count %d", len(changes))
 	}
+	foundPool := false
 	for _, c := range changes {
 		if !slices.Equal(c.Change.Actions, []string{"create"}) {
 			t.Fatalf("unexpected action on %s", c.Address)
@@ -230,12 +235,19 @@ func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 				t.Fatal("unexpected subnet DNS or proxy settings")
 			}
 			ranges, ok := after["ip_ranges"].([]any)
-			if !ok || (!enabled && len(ranges) != 0) || (enabled && len(ranges) != 1) {
+			if !ok || len(ranges) != 0 {
+				t.Fatal("unexpected inline range")
+			}
+		case "module.maas.maas_subnet_ip_range.pool[0]":
+			if !enabled || foundPool {
 				t.Fatal("unexpected dynamic range count")
 			}
-			if enabled {
-				r, ok := ranges[0].(map[string]any)
-				if !ok || r["type"] != "dynamic" || r["start_ip"] != "192.0.2.100" || r["end_ip"] != "192.0.2.199" {
+			foundPool = true
+			for key, expected := range map[string]string{
+				"type": "dynamic", "start_ip": "192.0.2.100", "end_ip": "192.0.2.199",
+				"comment": "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN",
+			} {
+				if after[key] != expected {
 					t.Fatal("wrong dynamic range")
 				}
 			}
@@ -243,12 +255,18 @@ func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 			t.Fatalf("unexpected MAAS resource %s", c.Address)
 		}
 	}
+	if foundPool != enabled {
+		t.Fatal("missing standalone dynamic range")
+	}
 }
 
 const (
-	labLink      = `{"ifindex":3,"ifname":"eth0.17","flags":["UP","LOWER_UP"],"addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}`
-	labAddresses = "[" + labLink + "]"
-	labPool      = `[{"type":"dynamic","start_ip":"192.0.2.100","end_ip":"192.0.2.199"}]`
+	labLink         = `{"ifindex":3,"ifname":"eth0.17","flags":["UP","LOWER_UP"],"addr_info":[{"family":"inet","local":"192.0.2.10","prefixlen":24}]}`
+	labAddresses    = "[" + labLink + "]"
+	labGatewayAttrs = `{"id":"6","subnet":"5","type":"reserved","start_ip":"192.0.2.1","end_ip":"192.0.2.1","comment":"Reserved: lab gateway IP"}`
+	labGateway      = `{"address":"module.maas.maas_subnet_ip_range.reserved","type":"maas_subnet_ip_range","change":{"actions":["no-op"],"before":` + labGatewayAttrs + `,"after":` + labGatewayAttrs + `}},`
+	labPoolAttrs    = `{"id":"7","subnet":"5","type":"dynamic","start_ip":"192.0.2.100","end_ip":"192.0.2.199","comment":"MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"}`
+	labPool         = `{"address":"module.maas.maas_subnet_ip_range.pool[0]","index":0,"type":"maas_subnet_ip_range","change":{"actions":["no-op"],"before":` + labPoolAttrs + `,"after":` + labPoolAttrs + `}},`
 )
 
 type dhcpExecutor struct {
@@ -302,7 +320,7 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 		return func(v map[string]any, e *dhcpExecutor) {
 			if !enabled {
 				v["maas_dhcp_enabled"] = false
-				e.plan = strings.Replace(strings.Replace(e.plan, labPool, "[]", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
+				e.plan = strings.Replace(strings.Replace(e.plan, labPool, "", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
 			}
 			e.plan = strings.Replace(e.plan, old, replacement, 1)
 		}
@@ -323,7 +341,7 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 		{"disabled", func(v map[string]any, e *dhcpExecutor) {
 			v["maas_dhcp_enabled"] = false
 			delete(v, "lab_vlan_interface")
-			e.plan = strings.Replace(strings.Replace(e.plan, labPool, "[]", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
+			e.plan = strings.Replace(strings.Replace(e.plan, labPool, "", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
 		}, ""},
 		{"dedicated DHCP resource", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_vlan_dhcp.lab","type":"maas_vlan_dhcp","change":{"actions":["create"],"after":{"primary_rack":"rack1"}}},`, false), "DHCP"},
 		{"unrequested cutover", editPlan(`"after":`+off, `"after":`+on, false), "DHCP"},
@@ -372,8 +390,30 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 			e.second = strings.Replace(labAddresses, "192.0.2.10", "192.0.2.11", 1)
 		}, "pre-apply"},
 		{"replaced", func(_ map[string]any, e *dhcpExecutor) { e.replaced = true }, "pre-apply"},
+		{"missing gateway", editPlan(labGateway, "", false), "DHCP"},
+		{"duplicate gateway", editPlan(labGateway, labGateway+labGateway, true), "DHCP"},
+		{"gateway moved", editPlan(labGateway, strings.ReplaceAll(labGateway, "192.0.2.1", "192.0.2.2"), false), "DHCP"},
+		{"wrong gateway subnet", editPlan(labGateway, strings.ReplaceAll(labGateway, `"subnet":"5"`, `"subnet":"8"`), true), "DHCP"},
+		{"missing pool", editPlan(labPool, "", true), "DHCP"},
+		{"duplicate pool", editPlan(labPool, labPool+labPool, true), "DHCP"},
+		{"misnamed pool", editPlan("pool[0]", "pool[1]", true), "ownership"},
+		{"pool index", editPlan(`"index":0`, `"index":1`, true), "DHCP"},
+		{"wrong pool subnet", editPlan(labPool, strings.ReplaceAll(labPool, `"subnet":"5"`, `"subnet":"8"`), true), "DHCP"},
+		{"wrong pool bounds", editPlan(labPool, strings.ReplaceAll(labPool, "199", "200"), true), "DHCP"},
+		{"pool aliases gateway", editPlan(labPool, strings.ReplaceAll(labPool, `"id":"7"`, `"id":"6"`), true), "DHCP"},
+		{"pool identity changed", editPlan(`"id":"7"`, `"id":"8"`, true), "DHCP"},
+		{"pool type changed", editPlan(labPool, strings.ReplaceAll(labPool, "dynamic", "reserved"), true), "DHCP"},
+		{"pool creation over existing", editPlan(labPool, strings.Replace(labPool, "no-op", "create", 1), true), "DHCP"},
+		{"pool update", editPlan(labPool, strings.Replace(labPool, "no-op", "update", 1), true), "DHCP"},
+		{"pool delete", editPlan(labPool, strings.Replace(labPool, "no-op", "delete", 1), true), "DHCP"},
+		{"pool import", editPlan(labPool, strings.Replace(labPool, `"actions"`, `"importing":{"id":"7"},"actions"`, 1), true), "DHCP"},
+		{"unknown pool bound", editPlan(labPool, strings.Replace(labPool, `"actions"`, `"after_unknown":{"end_ip":true},"actions"`, 1), true), "DHCP"},
+		{"pool drift", editPlan(`"resource_changes":`, `"resource_drift":[`+strings.Replace(strings.TrimSuffix(labPool, ","), "no-op", "delete", 1)+`],"resource_changes":`, true), "DHCP"},
+		{"legacy inline removal", editPlan(`"ip_ranges":[]`, `"ip_ranges":[`+labPoolAttrs+`]`, false), "inline"},
+		{"legacy inline migration", editPlan(`"ip_ranges":[]`, `"ip_ranges":[`+labPoolAttrs+`]`, true), "inline"},
+		{"new inline", editPlan(`"ip_ranges":[]}}}`, `"ip_ranges":[`+labPoolAttrs+`]}}}`, true), "inline"},
 		{"changed pool", func(_ map[string]any, e *dhcpExecutor) {
-			e.plan = strings.Replace(e.plan, labPool, strings.Replace(labPool, "199", "200", 1), 1)
+			e.plan = strings.Replace(e.plan, `"after":`+labPoolAttrs, `"after":`+strings.Replace(labPoolAttrs, "199", "200", 1), 1)
 		}, "DHCP"},
 		{"unknown pool", func(_ map[string]any, e *dhcpExecutor) {
 			e.plan = strings.Replace(e.plan, `"actions":["update"]`, `"actions":["update"],"after_unknown":{"ip_ranges":true}`, 1)
@@ -401,7 +441,8 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 			}
 			plan := `{"variables":` + string(data) + `,"resource_changes":[
 				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["create"],"after":{"boot_source":7,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}}},
-				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["update"],"after":{"allow_dns":false,"rdns_mode":0,"allow_proxy":true,"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"ip_ranges":` + labPool + `}}},
+				` + labGateway + labPool + `
+				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["update"],"before":{"id":"5","ip_ranges":[]},"after":{"id":"5","allow_dns":false,"rdns_mode":0,"allow_proxy":true,"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"ip_ranges":[]}}},
 				{"address":"module.maas.maas_configuration.upstream_dns","type":"maas_configuration","change":{"actions":["create"],"after":{"key":"upstream_dns","value":"192.0.2.10"}}},
 				{"address":"module.maas.maas_vlan.lab[0]","type":"maas_vlan","change":{"actions":["update"],"before":` + off + `,"after":` + off + `}}]}`
 			e := &dhcpExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, plan: plan, addresses: labAddresses}

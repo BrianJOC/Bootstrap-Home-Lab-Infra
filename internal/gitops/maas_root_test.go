@@ -14,6 +14,7 @@ func TestMAASRootAddresses(t *testing.T) {
 		{Type: "maas_ssh_keys", Address: keyAddress},
 		{Type: "maas_boot_source_selection", Address: nobleAddress},
 		{Type: "maas_subnet_ip_range", Address: "module.maas.maas_subnet_ip_range.reserved"},
+		{Type: "maas_subnet_ip_range", Address: "module.maas.maas_subnet_ip_range.pool[0]", Index: float64(0)},
 	} {
 		c.Change.Actions = []string{"no-op"}
 		if strings.Contains(c.Address, ".data.") {

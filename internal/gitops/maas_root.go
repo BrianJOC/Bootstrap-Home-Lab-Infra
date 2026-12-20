@@ -18,6 +18,7 @@ var controllerMAASResources = map[string]string{
 	"module.maas.data.maas_vlan.untagged[0]":      "maas_vlan",
 	"module.maas.maas_subnet.lab":                 "maas_subnet",
 	"module.maas.maas_subnet_ip_range.reserved":   "maas_subnet_ip_range",
+	"module.maas.maas_subnet_ip_range.pool[0]":    "maas_subnet_ip_range",
 }
 
 func checkMAASRoot(state string, changes []resourceChange) error {
@@ -34,6 +35,11 @@ func checkMAASRoot(state string, changes []resourceChange) error {
 		switch state {
 		case "bootstrap-maas":
 			if controllerMAASResources[c.Address] == c.Type {
+				// Also inspect drift. Refresh can hide a lost pool behind a
+				// create or erase evidence of prior inline management.
+				if err := checkRangeOwnership(c); err != nil {
+					return err
+				}
 				continue
 			}
 		case "maas-machines":

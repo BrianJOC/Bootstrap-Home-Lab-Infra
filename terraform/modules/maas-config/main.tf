@@ -89,21 +89,11 @@ resource "maas_subnet" "lab" {
   allow_dns   = false
   rdns_mode   = 0
   allow_proxy = true
-
-  dynamic "ip_ranges" {
-    for_each = var.maas_dhcp_enabled ? [1] : []
-    content {
-      type     = "dynamic"
-      start_ip = var.dhcp_range_low
-      end_ip   = var.dhcp_range_high
-      comment  = "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"
-    }
-  }
 }
 
 # ── DHCP ──────────────────────────────────────────────────────────────────────
-# The optional range above does not switch DHCP authority. Activation
-# requires a separate lab cutover with the existing DHCP service stopped.
+# Inline ranges let the subnet provider delete standalone reservations.
+# Manage each range separately. DHCP activation still requires manual cutover.
 
 resource "maas_subnet_ip_range" "reserved" {
   subnet   = maas_subnet.lab.id
@@ -111,4 +101,19 @@ resource "maas_subnet_ip_range" "reserved" {
   start_ip = var.lab_gateway
   end_ip   = var.lab_gateway
   comment  = "Reserved: lab gateway IP"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "maas_subnet_ip_range" "pool" {
+  count    = var.maas_dhcp_enabled ? 1 : 0
+  subnet   = maas_subnet.lab.id
+  type     = "dynamic"
+  start_ip = var.dhcp_range_low
+  end_ip   = var.dhcp_range_high
+  comment  = "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"
+  lifecycle {
+    prevent_destroy = true
+  }
 }
