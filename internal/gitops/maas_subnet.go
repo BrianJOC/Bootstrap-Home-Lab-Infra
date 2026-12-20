@@ -34,7 +34,6 @@ type bootstrapRange struct {
 
 type networkState struct {
 	fabric, subnet, vlan networkObject
-	review               MAASRangeInputs
 	reserved, pool       bootstrapRange
 }
 
@@ -60,7 +59,7 @@ func (s *networkState) recordRange(name string, index any, raw json.RawMessage) 
 	return nil
 }
 
-func (s *networkState) checkRanges() error {
+func (s *networkState) checkRanges(review MAASRangeInputs) error {
 	if len(s.subnet.Ranges) != 0 {
 		return fmt.Errorf("legacy inline ip_ranges: %w", errRangeReview)
 	}
@@ -68,7 +67,7 @@ func (s *networkState) checkRanges() error {
 		return nil
 	}
 	gateway := s.subnet.Gateway
-	if gateway == "" || s.review.Gateway != "" && s.review.Gateway != gateway {
+	if gateway == "" || review.Gateway != gateway {
 		return errRangeReview
 	}
 	if s.reserved.ID != "" {
@@ -78,9 +77,8 @@ func (s *networkState) checkRanges() error {
 		}
 	}
 	if s.pool.ID != "" {
-		r := s.review
-		expected := bootstrapRangeSettings{Type: "dynamic", Comment: "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN", Low: r.Low, High: r.High}
-		if !r.Enabled || r.Low == "" || r.High == "" || s.pool.Subnet == "" || s.pool.Subnet != s.subnet.ID ||
+		expected := bootstrapRangeSettings{Type: "dynamic", Comment: "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN", Low: review.Low, High: review.High}
+		if !review.Enabled || review.Low == "" || review.High == "" || s.pool.Subnet == "" || s.pool.Subnet != s.subnet.ID ||
 			s.pool.ID == s.reserved.ID || s.pool.bootstrapRangeSettings != expected {
 			return errRangeReview
 		}

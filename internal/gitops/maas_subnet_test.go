@@ -1,9 +1,22 @@
 package gitops
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestMAASBootstrapRequiresGateway(t *testing.T) {
+	if reflect.TypeOf(VerifyMAASBootstrap).IsVariadic() {
+		t.Error("a caller can omit the intended gateway review")
+	}
+	for _, gateway := range []string{"", "  "} {
+		err := VerifyMAASBootstrap(t.Context(), "http://127.0.0.1:0/MAAS", "a:b:c", 7, "", nil, "192.0.2.0/24", 0, MAASRangeInputs{Gateway: gateway})
+		if err != errRangeReview {
+			t.Errorf("gateway %q: expected ownership review before inventory, got %v", gateway, err)
+		}
+	}
+}
 
 func TestConnectedSubnetOwnership(t *testing.T) {
 	const cidr = "192.0.2.0/24"
@@ -43,7 +56,7 @@ func TestConnectedSubnetOwnership(t *testing.T) {
 			if tc.saved != "" {
 				data = []byte(tc.saved)
 			}
-			err := m.localState(data)
+			err := m.localState(data, MAASRangeInputs{Gateway: "192.0.2.1"})
 			if err == nil {
 				err = r.verifySubnet(t.Context(), m, cidr, tc.vid)
 			}
@@ -59,6 +72,13 @@ func TestBootstrapRangeOwnership(t *testing.T) {
 	const reserved = `{"module":"module.maas","mode":"managed","type":"maas_subnet_ip_range","name":"reserved","instances":[{"attributes":{"id":"6","subnet":"5",` + rangeAttrs + `}}]}`
 	const pool = `{"module":"module.maas","mode":"managed","type":"maas_subnet_ip_range","name":"pool","instances":[{"index_key":0,"attributes":{"id":"8","subnet":"5","type":"dynamic","start_ip":"192.0.2.100","end_ip":"192.0.2.199","comment":"MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"}}]}`
 	const saved = subnet + "," + reserved
+	for _, gateway := range []string{"", "192.0.2.2", "192.0.2.1"} {
+		var m maasOwnership
+		err := m.localState([]byte(`{"version":4,"lineage":"test","resources":[` + saved + `]}`), MAASRangeInputs{Gateway: gateway})
+		if (err == nil) != (gateway == "192.0.2.1") {
+			t.Errorf("retained reservation with reviewed gateway %q: %v", gateway, err)
+		}
+	}
 	for _, tc := range []struct {
 		name, resources string
 	}{
@@ -77,7 +97,7 @@ func TestBootstrapRangeOwnership(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			state := []byte(`{"version":4,"lineage":"test","resources":[` + tc.resources + `]}`)
 			var m maasOwnership
-			if err := m.localState(state); err == nil {
+			if err := m.localState(state, MAASRangeInputs{Gateway: "192.0.2.1"}); err == nil {
 				t.Fatal("accepted unsafe bootstrap range state without review")
 			}
 		})
@@ -126,7 +146,8 @@ func TestPartialVLANOwnership(t *testing.T) {
 			responses["subnets/"] = "[]"
 			responses["fabrics/7/vlans/"] = tc.inventory
 			var m maasOwnership
-			err := m.localState([]byte(`{"version":4,"lineage":"test","resources":[` + tc.resources + `]}`))
+			state := []byte(`{"version":4,"lineage":"test","resources":[` + tc.resources + `]}`)
+			err := m.localState(state, MAASRangeInputs{Gateway: "192.0.2.1"})
 			if err == nil {
 				err = r.verifySubnet(t.Context(), m, "192.0.2.0/24", tc.vid)
 			}

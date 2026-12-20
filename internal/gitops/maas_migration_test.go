@@ -99,7 +99,7 @@ func TestMAASMigrationOwnership(t *testing.T) {
 			responses[tc.path] = tc.response
 			defer func() { responses[tc.path] = original }()
 			m := maasOwnership{source: 7, key: tc.key}
-			err := m.localState(tc.state)
+			err := m.localState(tc.state, MAASRangeInputs{Gateway: "192.0.2.1"})
 			if err == nil {
 				err = r.verifyOwnership(t.Context(), m)
 			}
@@ -208,7 +208,16 @@ func migrationControllerPlan(t *testing.T, keyAction string, dhcpOn bool) {
 	if err = f.checkMAASPlan(t.Context(), v, changes); err != nil {
 		t.Fatal(err)
 	}
-	if err = VerifyMAASBootstrap(t.Context(), f.server.URL+"/MAAS", "a:b:c", 7, key, state, "192.0.2.0/24", 17); err != nil {
+	verifyCopy := func(data []byte) error {
+		review := MAASRangeInputs{
+			Gateway: v["lab_gateway"].(string),
+			Enabled: v["maas_dhcp_enabled"].(bool),
+			Low:     v["dhcp_range_low"].(string),
+			High:    v["dhcp_range_high"].(string),
+		}
+		return VerifyMAASBootstrap(t.Context(), f.server.URL+"/MAAS", "a:b:c", 7, key, data, "192.0.2.0/24", 17, review)
+	}
+	if err = verifyCopy(state); err != nil {
 		t.Fatal(err)
 	}
 	t.Log("account key ID 33 verified against saved plan and local state")
@@ -251,6 +260,9 @@ func migrationControllerPlan(t *testing.T, keyAction string, dhcpOn bool) {
 		}
 		plan(false)
 		checkPoolPlan(t, v, tf(false, "show", "-json", "save"), "no-op")
+		if err := verifyCopy(withPool); err != nil {
+			t.Fatal(err)
+		}
 		v["maas_dhcp_enabled"] = false
 		refusal := plan(true)
 		if !bytes.Contains(refusal, []byte("Resource "+managedPool+" has")) || !bytes.Contains(refusal, []byte("lifecycle.prevent_destroy")) {

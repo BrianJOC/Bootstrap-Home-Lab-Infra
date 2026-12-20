@@ -45,8 +45,9 @@ func TestMAASBootstrapMigration(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	review := gitops.MAASRangeInputs{Gateway: "192.0.2.1"}
 	for _, source := range []int{1, 7} {
-		if err := gitops.VerifyMAASBootstrap(t.Context(), server.URL+"/MAAS", "a:b:c", source, "", nil, "192.0.2.0/24", 0); (err == nil) != (source == 1) {
+		if err := gitops.VerifyMAASBootstrap(t.Context(), server.URL+"/MAAS", "a:b:c", source, "", nil, "192.0.2.0/24", 0, review); (err == nil) != (source == 1) {
 			t.Fatalf("unexpected bootstrap source decision %d: %v", source, err)
 		}
 	}
@@ -70,6 +71,8 @@ func TestMAASBootstrapRetainedRanges(t *testing.T) {
 	low.DHCPRangeLow = "192.0.2.101"
 	high.DHCPRangeHigh = "192.0.2.200"
 	gateway.LabGateway = "192.0.2.2"
+	missing := off
+	missing.LabGateway = ""
 	for _, tc := range []struct {
 		name, resources string
 		review          config.Config
@@ -78,6 +81,7 @@ func TestMAASBootstrapRetainedRanges(t *testing.T) {
 	}{
 		{"imported subnet", "", off, "", "", true},
 		{"legacy gateway", reserved, off, "", "", true},
+		{"missing gateway", reserved, missing, "", "", false},
 		{"disabled count zero", empty + "," + reserved, off, "", "", true},
 		{"first opt in", empty + "," + reserved, on, "", "", true},
 		{"unchanged", retained, on, "", "", true},
@@ -129,9 +133,17 @@ func TestMAASBootstrapRetainedRanges(t *testing.T) {
 				fmt.Fprint(w, body)
 			}))
 			defer server.Close()
-			err := verifyMAASBeforeApply(t.Context(), &tc.review, server.URL+"/MAAS", "a:b:c", 1, state)
+			var recorder maasApplyRecorder
+			err := applyMAASBootstrap(t.Context(), &tc.review, server.URL+"/MAAS", "a:b:c", 1, state, &recorder)
 			if (err == nil) != tc.allow || err != nil && !strings.Contains(err.Error(), "ownership") {
 				t.Fatalf("allow=%v, got %v", tc.allow, err)
+			}
+			if tc.allow {
+				if recorder.calls != 1 || recorder.variables["lab_gateway"] != tc.review.LabGateway {
+					t.Fatal("expected exactly one apply with the reviewed gateway")
+				}
+			} else if recorder.calls != 0 {
+				t.Fatal("unverified ranges reached Terraform")
 			}
 		})
 	}

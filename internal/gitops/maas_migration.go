@@ -64,7 +64,10 @@ func (m *maasOwnership) record(address string, data json.RawMessage, managed boo
 
 // Stage 7 uses protected local state before Terraform plans. Day two checks
 // the refreshed saved plan instead, including resources lost during refresh.
-func (m *maasOwnership) localState(data []byte) error {
+func (m *maasOwnership) localState(data []byte, review MAASRangeInputs) error {
+	if strings.TrimSpace(review.Gateway) == "" {
+		return errRangeReview
+	}
 	if data == nil {
 		return nil
 	}
@@ -140,7 +143,7 @@ func (m *maasOwnership) localState(data []byte) error {
 			return err
 		}
 	}
-	return m.checkRanges()
+	return m.checkRanges(review)
 }
 
 func (r *Runner) checkMAASPlan(ctx context.Context, variables map[string]any, changes []resourceChange) error {
@@ -279,21 +282,15 @@ func (t bootstrapTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(clone)
 }
 
-// VerifyMAASBootstrap checks the controller against saved state. A retained
-// dynamic pool always requires an explicit review of the range inputs.
-func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte, cidr string, vid int, ranges ...MAASRangeInputs) error {
+// VerifyMAASBootstrap checks the controller against saved state and the
+// intended gateway and pool settings for this run.
+func VerifyMAASBootstrap(ctx context.Context, endpoint, credential string, source int, key string, state []byte, cidr string, vid int, review MAASRangeInputs) error {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.Path != "/MAAS" || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("invalid MAAS API endpoint")
 	}
 	m := maasOwnership{source: source, key: key}
-	if len(ranges) > 1 || len(ranges) == 1 && ranges[0].Gateway == "" {
-		return errRangeReview
-	}
-	if len(ranges) == 1 {
-		m.review = ranges[0]
-	}
-	if err := m.localState(state); err != nil {
+	if err := m.localState(state, review); err != nil {
 		return err
 	}
 	r := Runner{HTTP: &http.Client{Transport: bootstrapTransport{u}}, credentials: map[string]string{"maas_api_key": credential}}
