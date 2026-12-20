@@ -90,6 +90,8 @@ func TestBootstrapRangeOwnership(t *testing.T) {
 		{"wrong gateway", strings.Replace(saved, `"start_ip":"192.0.2.1"`, `"start_ip":"192.0.2.2"`, 1)},
 		{"wrong gateway subnet", strings.Replace(saved, `"subnet":"5"`, `"subnet":"4"`, 1)},
 		{"duplicate reserved", saved + "," + reserved},
+		{"zero range ID", strings.Replace(saved, `"id":"6"`, `"id":"0"`, 1)},
+		{"padded range ID", strings.Replace(saved, `"id":"6"`, `"id":"06"`, 1)},
 		{"unreviewed pool", saved + "," + pool},
 		{"unexpected address", saved + "," + strings.Replace(pool, `"pool"`, `"extra"`, 1)},
 		{"wrong pool index", saved + "," + strings.Replace(pool, `"index_key":0`, `"index_key":"0"`, 1)},

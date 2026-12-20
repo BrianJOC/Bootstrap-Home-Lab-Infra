@@ -60,7 +60,7 @@ func (r *Runner) maasRead(ctx context.Context, path string, dest any) error {
 	defer resp.Body.Close()
 	const limit = 16 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if resp.StatusCode != 200 || err != nil || len(body) > limit || json.Unmarshal(body, dest) != nil {
+	if resp.StatusCode != 200 || err != nil || len(body) > limit || !validMAASJSON(body) || json.Unmarshal(body, dest) != nil {
 		return fmt.Errorf("unavailable MAAS %s (HTTP %d)", path, resp.StatusCode)
 	}
 	return nil

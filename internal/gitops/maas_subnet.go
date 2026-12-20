@@ -49,11 +49,7 @@ func (s *networkState) recordRange(name string, index any, raw json.RawMessage) 
 	default:
 		return errRangeReview
 	}
-	if json.Unmarshal(raw, dst) != nil {
-		return errRangeReview
-	}
-	id, err := strconv.Atoi(dst.ID)
-	if err != nil || id <= 0 || strconv.Itoa(id) != dst.ID {
+	if json.Unmarshal(raw, dst) != nil || !validRangeID(dst.ID) {
 		return errRangeReview
 	}
 	return nil
