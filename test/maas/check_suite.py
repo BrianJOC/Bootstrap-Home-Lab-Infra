@@ -60,11 +60,14 @@ def host_tests():
         cases = loader.loadTestsFromName(module)
         if not cases.countTestCases():
             raise SystemExit(f"No checks found in {module}")
-        if module == "test_dns_guard" and not any(
-            case.id() == "test_dns_guard.WiringTests.test_installed_supervisor_survives_combined_resets"
-            for group in cases for case in group
-        ):
-            raise SystemExit("Missing installed MAAS supervisor combined reset regression")
+        if module == "test_dns_guard":
+            checks = {case.id() for group in cases for case in group}
+            if "test_dns_guard.WiringTests.test_installed_supervisor_survives_combined_resets" not in checks:
+                raise SystemExit("Missing installed MAAS supervisor combined reset regression")
+            for name in ("inventory_failure_blocks_before_refusal", "missing_unit_refuses_without_installation",
+                         "recovery_and_repeat"):
+                if f"test_dns_guard.WiringTests.test_day_two_{name}" not in checks:
+                    raise SystemExit(f"Missing MAAS day-two check {name}")
         suite.addTests(cases)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.skipped:

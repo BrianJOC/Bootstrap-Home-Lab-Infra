@@ -1,4 +1,4 @@
-"""DEC-001/006. Exercise the shipped guard without host privileges or networking."""
+"""DEC-001/006/007. Exercise the shipped guard without host privileges or networking."""
 import errno
 import importlib.util
 import json
@@ -73,31 +73,70 @@ class WiringTests(unittest.TestCase):
         self.assertIn("host reconciliation", check)
         self.assertLess(run.index('terraformHandoffStatus("bootstrap-maas")'), run.index("RunPlaybook("))
 
-    def startup_tasks(self, installed, stale=True):
-        # Follow the role's includes and when clauses up to configuration.
-        context = {"maas_already_installed": installed, "maas_dns_state": {"rc": int(stale)},
-                   "maas_dhcp_enabled": False}
+    def startup_tasks(self, installed, stale=True, *, day_two=False, snap_rc=None, context=None):
+        # Follow the entry point's includes, probe results and conditions up to configuration.
+        if context is None:
+            context = {}
+        context["maas_dhcp_enabled"] = False
         env = jinja2.Environment(undefined=jinja2.StrictUndefined)
         env.filters["bool"] = bool
+        results = {
+            "snap list maas": {"rc": int(not installed) if snap_rc is None else snap_rc},
+            "systemctl show -p LoadState --value snap.maas.supervisor.service":
+                {"rc": 0, "stdout": "loaded" if installed else "not-found"},
+        }
+
+        class ProbeFailure(Exception):
+            pass
 
         def walk(tasks):
             for task in tasks:
-                include = task.get("ansible.builtin.include_tasks")
-                if include in ("configure.yml", "verify.yml"):
-                    break
                 if not env.compile_expression(task.get("when", "true"))(**context):
                     continue
+                include = task.get("ansible.builtin.include_tasks")
+                if include in ("configure.yml", "verify.yml"):
+                    yield task
+                    return
+                command = task.get("ansible.builtin.command")
+                if isinstance(command, str) and command in results:
+                    result = results[command]
+                    self.assertIn("register", task)
+                    context[task["register"]] = result
+                    if result["rc"] and task.get("failed_when", True):
+                        raise ProbeFailure(command)
+                if task.get("register") == "maas_dns_state":
+                    context["maas_dns_state"] = {"rc": int(stale)}
+                for key, value in task.get("ansible.builtin.set_fact", {}).items():
+                    context[key] = env.compile_expression(value[2:-2])(**context)
+                if include:
+                    context.update(task.get("vars", {}))
                 yield task
+                assertion = task.get("ansible.builtin.assert", {})
+                condition = assertion.get("that")
+                if isinstance(condition, str) and not env.compile_expression(condition)(**context):
+                    raise ValueError(assertion["fail_msg"])
                 if "block" in task:
-                    yield from walk(task["block"])
+                    try:
+                        yield from walk(task["block"])
+                    except ProbeFailure:
+                        if "rescue" not in task:
+                            raise
+                        yield from walk(task["rescue"])
                 elif include:
                     yield from walk(yaml.safe_load((ROLE / "tasks" / include).read_text()))
 
-        return walk(yaml.safe_load((ROLE / "tasks/main.yml").read_text()))
+        entry = "reconcile.yml" if day_two else "main.yml"
+        return walk(yaml.safe_load((ROLE / "tasks" / entry).read_text()))
 
-    def startup(self, installed, stale=True):
+    def startup(self, installed, stale=True, *, day_two=False):
         events = []
-        for task in self.startup_tasks(installed, stale):
+        for task in self.startup_tasks(installed, stale, day_two=day_two):
+            if day_two:
+                self.assertNotIn(task.get("ansible.builtin.include_tasks"), ("configure.yml", "install.yml"))
+                if task.get("ansible.builtin.include_tasks") == "verify.yml":
+                    events.append("verify")
+                if task.get("ansible.builtin.script") == "maas-dns-guard.py blocked":
+                    events.append("blocked")
             if task.get("ansible.builtin.copy", {}).get("dest", "").endswith("/inhibit.conf"):
                 self.assertIn("ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf",
                               task["ansible.builtin.copy"]["content"])
@@ -135,7 +174,7 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(self.startup(True, stale=False), ["started"])
 
     def test_snap_inventory_failure_cannot_downgrade_an_installed_block(self):
-        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text())
+        tasks = list(self.startup_tasks(True))
         probe = next(t for t in tasks if t.get("register") == "maas_supervisor_load")
         self.assertEqual(probe["ansible.builtin.command"],
                          "systemctl show -p LoadState --value snap.maas.supervisor.service")
@@ -148,10 +187,53 @@ class WiringTests(unittest.TestCase):
         repair = list(self.startup_tasks(True))
         check = next(i for i, t in enumerate(repair) if t.get("ansible.builtin.script") == "maas-dns-guard.py blocked")
         condition = repair[check + 1]["ansible.builtin.assert"]["that"]
-        valid = jinja2.Environment(undefined=jinja2.StrictUndefined).compile_expression(condition)
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        valid = env.compile_expression(condition)
         self.assertFalse(valid(maas_snap_check={"rc": 1}))
         self.assertTrue(valid(maas_snap_check={"rc": 0}))
+        self.assertFalse(valid())
+        self.assertFalse(valid(maas_snap_check={}))
+        # Evaluate the same assertion with the actual registered day-two variables.
+        list(self.startup_tasks(True, day_two=True, context=env.globals))
+        self.assertEqual(env.globals["maas_snap_check"]["rc"], 0)
         self.assertTrue(valid())  # Day two checks snap list directly.
+
+    def test_day_two_inventory_failure_blocks_before_refusal(self):
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                tasks = []
+                context = {}
+                with self.assertRaisesRegex(ValueError, "snap list maas"):
+                    tasks.extend(self.startup_tasks(True, stale, day_two=True, snap_rc=1, context=context))
+                self.assertEqual(tasks[-2]["ansible.builtin.script"], "maas-dns-guard.py blocked")
+                stop = tasks[-3]["ansible.builtin.systemd_service"]
+                self.assertEqual(stop, {"name": "snap.maas.supervisor.service",
+                                        "state": "stopped", "daemon_reload": True})
+                inhibitor = tasks[-4]["ansible.builtin.copy"]
+                self.assertTrue(inhibitor["dest"].endswith("/inhibit.conf"))
+                content = jinja2.Template(inhibitor["content"], undefined=jinja2.StrictUndefined)
+                self.assertIn("Requires=maas-dns-repair-blocked.target", content.render(context))
+                for task in tasks:
+                    self.assertNotIn(task.get("ansible.builtin.include_tasks"),
+                                     ("configure.yml", "install.yml", "verify.yml"))
+                    self.assertNotEqual(task.get("ansible.builtin.file", {}).get("state"), "absent")
+
+    def test_day_two_missing_unit_refuses_without_installation(self):
+        for snap_rc in (0, 1):
+            with self.subTest(snap_rc=snap_rc):
+                tasks = []
+                with self.assertRaisesRegex(ValueError, "supervisor"):
+                    tasks.extend(self.startup_tasks(False, day_two=True, snap_rc=snap_rc))
+                for task in tasks:
+                    self.assertNotIn(task.get("ansible.builtin.include_tasks"),
+                                     ("dns.yml", "configure.yml", "install.yml", "verify.yml"))
+                    self.assertNotIn("community.general.snap", task)
+
+    def test_day_two_recovery_and_repeat(self):
+        self.assertEqual(self.startup(True, day_two=True),
+                         ["inhibit", "reload", "stopped", "blocked", "reload",
+                          "loaded", "release", "reload", "started", "verify"])
+        self.assertEqual(self.startup(True, stale=False, day_two=True), ["started", "verify"])
 
     def test_installed_supervisor_survives_combined_resets(self):
         SPEC.loader.exec_module(guard)

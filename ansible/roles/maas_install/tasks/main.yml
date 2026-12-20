@@ -73,17 +73,8 @@
           Lab network verified for {{ lab_vlan_subnet }} on {{ lab_vlan_interface }}.
           Terraform prepares a dynamic range only. DHCP authority stays unchanged.
 
-# Idempotency gate: check if MAAS snap is already installed
-- name: Check if MAAS snap is installed
-  ansible.builtin.command: snap list maas
-  register: maas_snap_check
-  changed_when: false
-  failed_when: false
-
-- name: Confirm a missing snap has no existing supervisor before using fresh installation
-  ansible.builtin.command: systemctl show -p LoadState --value snap.maas.supervisor.service
-  register: maas_supervisor_load
-  changed_when: false
+- name: Check MAAS installation before bootstrap
+  ansible.builtin.include_tasks: inventory.yml
 
 - name: Set maas_already_installed fact
   ansible.builtin.set_fact:

@@ -1,8 +1,12 @@
 ---
 # Day two owns only the installed supervisor and its health checks.
-- name: Require an existing MAAS installation
-  ansible.builtin.command: snap list maas
-  changed_when: false
+- name: Check MAAS installation before repair
+  ansible.builtin.include_tasks: inventory.yml
+
+- name: Require an existing MAAS supervisor for day-two repair
+  ansible.builtin.assert:
+    that: maas_supervisor_load.stdout != 'not-found'
+    fail_msg: MAAS supervisor is missing. Day-two reconciliation cannot install MAAS.
 
 - name: Reconcile the MAAS supervisor guard
   ansible.builtin.include_tasks: dns.yml
