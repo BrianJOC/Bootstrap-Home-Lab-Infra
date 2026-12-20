@@ -111,16 +111,17 @@ func TestMAASDHCPPlans(t *testing.T) {
 				Variables map[string]plannedVariable `json:"variables"`
 				Changes   []resourceChange           `json:"resource_changes"`
 			}
-			savedPlan := func() controllerPlan {
+			savedPlan := func() (controllerPlan, error) {
 				t.Helper()
 				f.tf(t, false, args...)
 				var p controllerPlan
-				if err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &p); err != nil {
-					t.Fatal(err)
-				}
-				return p
+				err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &p)
+				return p, err
 			}
-			plan := savedPlan()
+			plan, err := savedPlan()
+			if err != nil {
+				t.Fatal(err)
+			}
 			checkMAASNetwork(t, plan.Changes, tc.enabled)
 			if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, tc.enabled); err != nil {
 				t.Fatal(err)
@@ -129,7 +130,10 @@ func TestMAASDHCPPlans(t *testing.T) {
 				// MAAS supplies the untagged VLAN. Only a deferred data read is safe.
 				inputs["lab_vlan_id"] = float64(0)
 				writeInputs()
-				plan = savedPlan()
+				plan, err = savedPlan()
+				if err != nil {
+					t.Fatal(err)
+				}
 				if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, false); err != nil {
 					t.Fatal(err)
 				}
@@ -147,7 +151,10 @@ func TestMAASDHCPPlans(t *testing.T) {
 					if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
 						t.Fatal(err)
 					}
-					plan = savedPlan()
+					plan, err = savedPlan()
+					if err != nil {
+						t.Fatal(err)
+					}
 					if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, false); err == nil || !strings.Contains(err.Error(), "DHCP") {
 						t.Fatalf("accepted VLAN dhcp_on = %s: %v", expr, err)
 					}
