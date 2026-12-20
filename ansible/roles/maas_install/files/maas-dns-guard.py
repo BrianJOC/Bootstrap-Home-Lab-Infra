@@ -181,6 +181,26 @@ def check_tree(main, root, ids):
         pending.extend(children(pid))
 
 
+def preinstall():
+    # No unit exists to query yet. A later drop-in could clear all conditions,
+    # including the inhibitor, before snapd's first systemctl start.
+    paths = output("systemctl", "show", "-p", "UnitPath", "--value").split()
+    require(str(OVERRIDE.parent.parent) in paths, "missing systemd override search path")
+    inhibitor = OVERRIDE.with_name("inhibit.conf")
+    require(inhibitor.is_file() and OVERRIDE.is_file(), "missing MAAS startup protection")
+    for root in paths:
+        for directory in (UNIT + ".d", "service.d"):
+            try:
+                files = list((Path(root) / directory).iterdir())
+            except FileNotFoundError:
+                continue
+            for path in files:
+                if path.suffix != ".conf" or path in (OVERRIDE, inhibitor):
+                    continue
+                require(not re.search(r"^\s*(?:Condition\w+|ExecStartPre)\s*=", path.read_text(), re.M),
+                        f"review conflicting MAAS startup drop-in before installation: {path}")
+
+
 def loaded(unit):
     # Check the effective unit after all drop-ins. A later reset can remove,
     # reorder or make either of the two mandatory prerequisites optional.
@@ -318,7 +338,7 @@ if __name__ == "__main__":
         elif action == "loaded":
             loaded(properties())
         else:
-            {"attach": attach, "probe": probe, "listeners": listeners, "answers": answers,
+            {"attach": attach, "preinstall": preinstall, "probe": probe, "listeners": listeners, "answers": answers,
              "verify": verify, "health": health}[action](*args)
     except (IndexError, TypeError, AttributeError, KeyError, ValueError):
         sys.exit("MAAS DNS guard: invalid input or probe response")

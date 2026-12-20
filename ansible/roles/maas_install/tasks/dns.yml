@@ -19,8 +19,8 @@
       changed_when: false
       failed_when: maas_dns_state.rc not in [0, 1]
 
-    - name: Repair only an absent or stale MAAS guard
-      when: maas_dns_state.rc != 0
+    - name: Protect a fresh installation or repair an absent or stale MAAS guard
+      when: not maas_already_installed or maas_dns_state.rc != 0
       block:
         - name: Create MAAS supervisor override directory
           ansible.builtin.file:
@@ -71,6 +71,10 @@
             group: root
             mode: "0644"
 
+        - name: Create the supervisor unit while starts are inhibited
+          ansible.builtin.include_tasks: install.yml
+          when: not maas_already_installed
+
         - name: Load the new guard while starts are inhibited
           ansible.builtin.systemd_service:
             daemon_reload: true
@@ -78,14 +82,13 @@
         - name: Confirm systemd loaded the mandatory pre-start guard
           ansible.builtin.command: /usr/local/sbin/maas-dns-guard loaded
           changed_when: false
-          when: maas_already_installed
 
         - name: Release the startup inhibitor
           ansible.builtin.file:
             path: /etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
             state: absent
 
-        - name: Reload the protected unit before enabling the snap
+        - name: Reload the protected unit before starting the supervisor
           ansible.builtin.systemd_service:
             daemon_reload: true
 
@@ -107,9 +110,8 @@
       - "{{ internal_domain }}"
   changed_when: false
 
-- name: Enable and start the guarded supervisor if installed
+- name: Enable and start the guarded supervisor
   ansible.builtin.systemd_service:
     name: snap.maas.supervisor.service
     state: started
     enabled: true
-  when: maas_already_installed

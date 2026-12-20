@@ -11,6 +11,10 @@
     state: started
     enabled: true
 
+- name: Reject stale overrides before snapd can start the supervisor
+  ansible.builtin.command: /usr/local/sbin/maas-dns-guard preinstall
+  changed_when: false
+
 - name: Install MAAS snap
   community.general.snap:
     name: maas

@@ -5,9 +5,11 @@ import json
 from pathlib import Path
 import socket
 import struct
+import tempfile
 import unittest
 from unittest.mock import patch
 
+import jinja2
 import yaml
 
 ROLE = Path(__file__).resolve().parents[2] / "ansible/roles/maas_install"
@@ -29,7 +31,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("ansible.builtin.fail", fail)
 
     def test_supervisor_gets_enforcement_before_snap_install(self):
-        tasks = (ROLE / "tasks/main.yml").read_text()
+        tasks = [task.get("ansible.builtin.include_tasks") for task in self.startup_tasks(False)]
         self.assertLess(tasks.index("dns.yml"), tasks.index("install.yml"))
         dns = (ROLE / "tasks/dns.yml").read_text()
         self.assertIn("maas-dns-guard.py", dns)
@@ -71,10 +73,93 @@ class WiringTests(unittest.TestCase):
         self.assertIn("host reconciliation", check)
         self.assertLess(run.index('terraformHandoffStatus("bootstrap-maas")'), run.index("RunPlaybook("))
 
+    def startup_tasks(self, installed, stale=True):
+        # Follow the role's includes and when clauses up to configuration.
+        context = {"maas_already_installed": installed, "maas_dns_state": {"rc": int(stale)},
+                   "maas_dhcp_enabled": False}
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.filters["bool"] = bool
+
+        def walk(tasks):
+            for task in tasks:
+                include = task.get("ansible.builtin.include_tasks")
+                if include in ("configure.yml", "verify.yml"):
+                    break
+                if not env.compile_expression(task.get("when", "true"))(**context):
+                    continue
+                yield task
+                if "block" in task:
+                    yield from walk(task["block"])
+                elif include:
+                    yield from walk(yaml.safe_load((ROLE / "tasks" / include).read_text()))
+
+        return walk(yaml.safe_load((ROLE / "tasks/main.yml").read_text()))
+
+    def startup(self, installed, stale=True):
+        events = []
+        for task in self.startup_tasks(installed, stale):
+            if task.get("ansible.builtin.copy", {}).get("dest", "").endswith("/inhibit.conf"):
+                self.assertIn("ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf",
+                              task["ansible.builtin.copy"]["content"])
+                events.append("inhibit")
+            if "community.general.snap" in task:
+                self.assertEqual(task["community.general.snap"]["name"], "maas")
+                self.assertNotIn("failed_when", task)
+                self.assertNotIn("ignore_errors", task)
+                events.append("install")
+            command = task.get("ansible.builtin.command")
+            if command in ("/usr/local/sbin/maas-dns-guard preinstall",
+                           "/usr/local/sbin/maas-dns-guard loaded"):
+                self.assertNotIn("failed_when", task)
+                self.assertNotIn("ignore_errors", task)
+                events.append(command.split()[-1])
+            if task.get("ansible.builtin.file", {}).get("state") == "absent":
+                events.append("release")
+            service = task.get("ansible.builtin.systemd_service", {})
+            if service.get("daemon_reload"):
+                events.append("reload")
+            if service.get("name") == "snap.maas.supervisor.service":
+                events.append(service["state"])
+        return events
+
+    def test_missing_snap_never_releases_before_the_effective_guard_is_loaded(self):
+        for stale in (True, False):
+            with self.subTest(stale=stale):
+                self.assertEqual(self.startup(False, stale),
+                                 ["inhibit", "preinstall", "install", "reload", "loaded",
+                                  "release", "reload", "started"])
+
+    def test_resume_and_unchanged_run_do_not_reinstall(self):
+        self.assertEqual(self.startup(True), ["inhibit", "reload", "stopped", "reload",
+                                              "loaded", "release", "reload", "started"])
+        self.assertEqual(self.startup(True, stale=False), ["started"])
+
 
 class GuardTests(unittest.TestCase):
     def setUp(self):
         SPEC.loader.exec_module(guard)
+
+    def test_later_reset_refused_before_snap_can_attempt_a_start(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(guard, "output", return_value=root):
+            specific = Path(root) / (guard.UNIT + ".d")
+            generic = Path(root) / "service.d"
+            specific.mkdir()
+            generic.mkdir()
+            (generic / "defaults.conf").write_text("[Service]\nTimeoutStopSec=30s\n")
+            with patch.object(guard, "OVERRIDE", specific / "technitium.conf"):
+                guard.OVERRIDE.touch()
+                with self.assertRaisesRegex(RuntimeError, "missing MAAS startup protection"):
+                    guard.preinstall()
+                guard.OVERRIDE.with_name("inhibit.conf").touch()
+                guard.preinstall()
+                for folder in (specific, generic):
+                    for reset in ("[Service]\nExecStartPre=\n", "[Unit]\nConditionPathExists=\n"):
+                        conflict = folder / "zz-stale.conf"
+                        conflict.write_text(reset)
+                        with self.subTest(path=folder, reset=reset), self.assertRaises(RuntimeError):
+                            guard.preinstall()
+                        conflict.unlink()
+                guard.preinstall()
 
     def test_program_denies_only_port_53(self):
         # Interpret the actual five instructions, including the byte order.

@@ -91,6 +91,13 @@ and tests denial on port 53. This protects DNS during a Technitium outage.
 A busy socket, a startup dependency or `SocketBindDeny` alone cannot prove
 that protection. BIND can show BACKOFF or FATAL while the other services run.
 
+On a fresh installation the role writes a persistent startup inhibitor before
+snapd creates the supervisor unit. It refuses conflicting systemd conditions
+or pre-start commands in existing drop-ins. If installation or verification
+fails, leave the inhibitor in place. Review the reported drop-in and resolve
+the conflict before retrying Stage 7. The role checks that systemd loaded both
+mandatory pre-start commands in order before releasing the inhibitor.
+
 For an authorized check on the controller, substitute the configured server
 address and domain. Expect `healthy` and exit zero.
 
