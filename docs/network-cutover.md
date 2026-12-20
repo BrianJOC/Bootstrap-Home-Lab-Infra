@@ -141,11 +141,14 @@ DHCP running. Never delete the discovered subnet to let bootstrap proceed.
    Use the pinned provider, the same reviewed inputs and the matching
    controller. Supply credentials privately. These example IDs come
    from a disposable controller. Never paste them into production.
+   From the repository root, set `root` to the absolute path of the
+   initialized disposable copy of `terraform/environments/bootstrap/maas`.
+   Check that it has no remote backend or shared state.
 
    ```sh
-   terraform import module.maas.maas_fabric.homelab 7
-   terraform import module.maas.maas_subnet.lab 9
-   terraform plan
+   bin/terraform -chdir="${root:?set the isolated root first}" import module.maas.maas_fabric.homelab 7
+   bin/terraform -chdir="$root" import module.maas.maas_subnet.lab 9
+   bin/terraform -chdir="$root" plan
    ```
 
    The untagged VLAN is read from the fabric. A tagged network also

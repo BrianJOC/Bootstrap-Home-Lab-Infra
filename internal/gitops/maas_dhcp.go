@@ -114,6 +114,15 @@ func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, chan
 	}
 	var foundVLAN, foundSubnet, foundDNS bool
 	for _, c := range changes {
+		// A replacement can drop existing machine links even when the
+		// proposed network matches every reviewed input.
+		switch c.Type {
+		case "maas_subnet", "maas_fabric", "maas_space", "maas_subnet_ip_range", "maas_configuration":
+			if c.Previous != "" || c.Change.Importing != nil || len(c.Change.Actions) != 1 ||
+				!slices.Contains([]string{"no-op", "create", "update"}, c.Change.Actions[0]) {
+				return fmt.Errorf("MAAS network deletion, replacement or ownership change requires review")
+			}
+		}
 		switch c.Type {
 		case "maas_vlan_dhcp":
 			return fmt.Errorf("DHCP rack assignment requires manual cutover")

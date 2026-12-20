@@ -141,6 +141,22 @@ class GuardTests(unittest.TestCase):
                 with self.subTest(change=change, stale=stale), self.assertRaises(RuntimeError):
                     guard.running(unit | change, receipt | stale)
 
+    def test_exited_child_is_benign_but_supervisor_and_permissions_are_required(self):
+        root = guard.CGROUP / "system.slice" / guard.UNIT
+        with patch.object(guard, "children", return_value=["13"]), \
+             patch.object(guard, "effective"), patch.object(guard, "cgroup") as groups:
+            groups.side_effect = [root, ProcessLookupError()]
+            guard.check_tree("12", root, [42, 43])
+            groups.side_effect = [ProcessLookupError()]
+            with self.assertRaises(ProcessLookupError):
+                guard.check_tree("12", root, [42, 43])
+            groups.side_effect = [root, PermissionError()]
+            with self.assertRaises(PermissionError):
+                guard.check_tree("12", root, [42, 43])
+        with patch.object(guard.Path, "glob", return_value=[guard.Path("gone")]), \
+             patch.object(guard.Path, "read_text", side_effect=ProcessLookupError):
+            self.assertEqual(list(guard.children("13")), [])
+
     def test_unprotected_descendant_blocks_verification(self):
         root = guard.CGROUP / "system.slice" / guard.UNIT
         with patch.object(guard, "children", side_effect=lambda p: ["13"] if p == "12" else []), \

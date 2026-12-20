@@ -159,7 +159,7 @@ def children(pid):
     for path in Path(f"/proc/{pid}/task").glob("*/children"):
         try:
             yield from path.read_text().split()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
 
 
@@ -170,7 +170,7 @@ def check_tree(main, root, ids):
         pid = pending.pop()
         try:
             group = cgroup(pid)
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             if pid == main:
                 raise
             continue
