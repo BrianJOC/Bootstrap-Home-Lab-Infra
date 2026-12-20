@@ -398,6 +398,12 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	}
 	var reviewed labInterface
 	checkMAAS := func() error {
+		if err := checkMAASRoot(root.State, summary.ResourceChanges); err != nil {
+			return err
+		}
+		if err := checkMAASRoot(root.State, summary.Drift); err != nil {
+			return err
+		}
 		switch root.State {
 		case "maas-machines":
 			return r.checkMachineMigration(ctx, summary.ResourceChanges, summary.Drift)

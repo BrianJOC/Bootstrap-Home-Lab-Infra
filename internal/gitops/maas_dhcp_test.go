@@ -116,6 +116,9 @@ func TestMAASDHCPPlans(t *testing.T) {
 				f.tf(t, false, args...)
 				var p controllerPlan
 				err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &p)
+				if err == nil {
+					err = checkMAASRoot("bootstrap-maas", p.Changes)
+				}
 				return p, err
 			}
 			plan, err := savedPlan()
@@ -313,6 +316,10 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 	}{
 		{"plan", nil, ""},
 		{"apply", nil, ""},
+		{"machine deployment", editPlan(`"resource_changes":[`, `"resource_changes":[`+instance+",", false), "ownership"},
+		{"machine registration", editPlan(`"resource_changes":[`, `"resource_changes":[`+registration+",", true), "ownership"},
+		{"machine drift", editPlan(`"resource_changes":`, `"resource_drift":[`+node+`],"resource_changes":`, false), "ownership"},
+		{"extra fabric", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_fabric.other","type":"maas_fabric","change":{"actions":["create"]}},`, false), "ownership"},
 		{"disabled", func(v map[string]any, e *dhcpExecutor) {
 			v["maas_dhcp_enabled"] = false
 			delete(v, "lab_vlan_interface")
@@ -339,8 +346,8 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 		{"proxy", editPlan(`"allow_proxy":true`, `"allow_proxy":false`, true), "DNS"},
 		{"replace subnet", editPlan(`"actions":["update"]`, `"actions":["delete","create"]`, false), "network"},
 		{"replace subnet in reverse", editPlan(`"actions":["update"]`, `"actions":["create","delete"]`, true), "network"},
-		{"remove fabric", editPlan(`"resource_changes":[`, `"resource_changes":[{"type":"maas_fabric","change":{"actions":["delete"]}},`, false), "network"},
-		{"replace reserved range", editPlan(`"resource_changes":[`, `"resource_changes":[{"type":"maas_subnet_ip_range","change":{"actions":["delete","create"],"after":{"type":"reserved"}}},`, true), "network"},
+		{"remove fabric", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_fabric.homelab","type":"maas_fabric","change":{"actions":["delete"]}},`, false), "network"},
+		{"replace reserved range", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_subnet_ip_range.reserved","type":"maas_subnet_ip_range","change":{"actions":["delete","create"],"after":{"type":"reserved"}}},`, true), "network"},
 		{"wrong upstream", editPlan(`"key":"upstream_dns","value":"192.0.2.10"`, `"key":"upstream_dns","value":"192.0.2.11"`, false), "DNS"},
 		{"string flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = "true" }, "boolean"},
 		{"null flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = nil }, "boolean"},
