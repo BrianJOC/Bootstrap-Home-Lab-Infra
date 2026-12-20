@@ -240,11 +240,13 @@ func (f *fixtureExecutor) Run(_ context.Context, dir string, args []string, env 
 	case "show":
 		if state == "bootstrap-maas" {
 			const selected = `{"id":"17","boot_source":1,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}`
-			const subnet = `{"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"allow_dns":false,"allow_proxy":true,"rdns_mode":0,"ip_ranges":[]}`
+			const subnet = `{"id":"5","cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"allow_dns":false,"allow_proxy":true,"rdns_mode":0,"ip_ranges":[]}`
+			const gateway = `{"id":"6","subnet":"5","type":"reserved","start_ip":"192.0.2.1","end_ip":"192.0.2.1","comment":"Reserved: lab gateway IP"}`
 			const dns = `{"key":"upstream_dns","value":"192.0.2.10"}`
 			return []byte(`{"variables":{"maas_dhcp_enabled":{"value":false},"lab_vlan_id":{"value":0},"lab_subnet":{"value":"192.0.2.0/24"},"lab_gateway":{"value":"192.0.2.1"},"dns_server":{"value":"192.0.2.10"}},"resource_changes":[
 				{"address":"module.maas.maas_configuration.upstream_dns","type":"maas_configuration","change":{"actions":["no-op"],"before":` + dns + `,"after":` + dns + `}},
 				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["no-op"],"before":` + selected + `,"after":` + selected + `}},
+				{"address":"module.maas.maas_subnet_ip_range.reserved","type":"maas_subnet_ip_range","change":{"actions":["no-op"],"before":` + gateway + `,"after":` + gateway + `}},
 				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["no-op"],"before":` + subnet + `,"after":` + subnet + `}}]}`), nil
 		}
 		return []byte(`{"resource_changes":[{"address":"fixture.resource","change":{"actions":["update"],"after":{"password":"synthetic-provider-secret"}}}]}`), nil
