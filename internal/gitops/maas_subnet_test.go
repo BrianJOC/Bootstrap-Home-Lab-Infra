@@ -83,3 +83,56 @@ func TestBootstrapRangeOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestPartialVLANOwnership(t *testing.T) {
+	const savedFabric = `{"module":"module.maas","mode":"managed","type":"maas_fabric","name":"homelab","instances":[{"attributes":{"id":"7"}}]}`
+	const savedVLAN = `{"module":"module.maas","mode":"managed","type":"maas_vlan","name":"lab","instances":[{"index_key":0,"attributes":{"id":"9","fabric":"7","vid":17}}]}`
+	const partial = savedFabric + "," + savedVLAN
+	const live = `{"id":9,"vid":17,"fabric_id":7}`
+	const match = "[" + live + "]"
+	for _, tc := range []struct {
+		name, resources, inventory string
+		vid                        int
+		allow                      bool
+	}{
+		{"unchanged", partial, match, 17, true},
+		{"cleared", partial, match, 0, false},
+		{"changed", partial, match, 55, false},
+		{"missing fabric", savedVLAN, match, 17, false},
+		{"different fabric", strings.Replace(partial, `"fabric":"7"`, `"fabric":"8"`, 1), match, 17, false},
+		{"malformed fabric", strings.ReplaceAll(partial, `"7"`, `"7/../8"`), match, 17, false},
+		{"missing saved tag", strings.Replace(partial, `,"vid":17`, "", 1), match, 17, false},
+		{"invalid saved tag", strings.Replace(partial, `"vid":17`, `"vid":0`, 1), match, 0, false},
+		{"invalid saved id", strings.Replace(partial, `"id":"9"`, `"id":"0"`, 1), `[{"id":0,"vid":17,"fabric_id":7}]`, 17, false},
+		{"string index", strings.Replace(partial, `"index_key":0`, `"index_key":"0"`, 1), match, 17, false},
+		{"ambiguous resource", partial + "," + `{"module":"module.maas","mode":"managed","type":"maas_vlan","name":"lab","instances":[]}`, match, 17, false},
+		{"redirect", partial, "redirect", 17, false},
+		{"missing VLAN", partial, "[]", 17, false},
+		{"null inventory", partial, "null", 17, false},
+		{"wrong shape", partial, live, 17, false},
+		{"malformed row", partial, "[" + live + ",null]", 17, false},
+		{"missing fabric_id", partial, `[{"id":9,"vid":17}]`, 17, false},
+		{"missing VID", partial, `[{"id":9,"fabric_id":7}]`, 17, false},
+		{"missing ID", partial, `[{"vid":17,"fabric_id":7}]`, 17, false},
+		{"moved", partial, `[{"id":9,"vid":17,"fabric_id":8}]`, 17, false},
+		{"retagged", partial, `[{"id":9,"vid":18,"fabric_id":7}]`, 17, false},
+		{"recreated", partial, `[{"id":10,"vid":17,"fabric_id":7}]`, 17, false},
+		{"duplicate", partial, "[" + live + "," + live + "]", 17, false},
+		{"duplicate ID", partial, "[" + live + `,{"id":9,"vid":18,"fabric_id":7}]`, 17, false},
+		{"duplicate VID", partial, "[" + live + `,{"id":10,"vid":17,"fabric_id":7}]`, 17, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, responses := maasFixture(t, t.TempDir())
+			responses["subnets/"] = "[]"
+			responses["fabrics/7/vlans/"] = tc.inventory
+			var m maasOwnership
+			err := m.localState([]byte(`{"version":4,"lineage":"test","resources":[` + tc.resources + `]}`))
+			if err == nil {
+				err = r.verifySubnet(t.Context(), m, "192.0.2.0/24", tc.vid)
+			}
+			if (err == nil) != tc.allow || err != nil && !strings.Contains(err.Error(), "ownership review") {
+				t.Fatalf("allow=%t, got %v", tc.allow, err)
+			}
+		})
+	}
+}

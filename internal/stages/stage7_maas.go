@@ -121,28 +121,8 @@ func (s *MAASStage) Run(ctx context.Context, cfg *config.Config, sec *config.Sec
 		return err
 	}
 	trimmedMAASKey := strings.TrimSpace(string(maasKey))
-	if err := verifyMAASBeforeApply(ctx, cfg, maasAPIURL(cfg), trimmedMAASKey, bootSource, state); err != nil {
-		return fmt.Errorf("MAAS preflight: %w", err)
-	}
 	terraformRunner := terraformrunner.New(sink, rc)
-	if _, err = terraformRunner.ApplyModule(
-		"bootstrap-maas",
-		"terraform/environments/bootstrap/maas",
-		map[string]string{
-			"maas_api_url":        maasAPIURL(cfg),
-			"maas_boot_source_id": intToStr(bootSource),
-			"internal_domain":     cfg.InternalDomain,
-			"lab_subnet":          cfg.LabVLANSubnet,
-			"lab_vlan_id":         intToStr(cfg.LabVLANID),
-			"dns_server":          cfg.BootstrapServerIP,
-			"lab_gateway":         cfg.LabGateway,
-			"dhcp_range_low":      cfg.DHCPRangeLow,
-			"dhcp_range_high":     cfg.DHCPRangeHigh,
-			"maas_dhcp_enabled":   fmt.Sprintf("%t", cfg.MAASDHCPEnabled),
-			"maas_ssh_public_key": cfg.MAASDeploymentPublicKey,
-		},
-		map[string]string{"maas_api_key": trimmedMAASKey},
-	); err != nil {
+	if err := applyMAASBootstrap(ctx, cfg, maasAPIURL(cfg), trimmedMAASKey, bootSource, state, terraformRunner); err != nil {
 		return err
 	}
 	if err = runner.RunPlaybook("ansible/playbooks/stage-7-images.yml", cfg.TargetHost+",", map[string]string{}); err != nil {
@@ -178,6 +158,35 @@ func (s *MAASStage) Run(ctx context.Context, cfg *config.Config, sec *config.Sec
 		trimmedGitLabToken,
 		cfg.APIInsecure,
 	)
+}
+
+type maasApplier interface {
+	ApplyModule(component, moduleDir string, variables, sensitive map[string]string) (string, error)
+}
+
+func applyMAASBootstrap(ctx context.Context, cfg *config.Config, endpoint, trimmedMAASKey string, bootSource int, state []byte, terraformRunner maasApplier) error {
+	if err := verifyMAASBeforeApply(ctx, cfg, endpoint, trimmedMAASKey, bootSource, state); err != nil {
+		return fmt.Errorf("MAAS preflight: %w", err)
+	}
+	_, err := terraformRunner.ApplyModule(
+		"bootstrap-maas",
+		"terraform/environments/bootstrap/maas",
+		map[string]string{
+			"maas_api_url":        endpoint,
+			"maas_boot_source_id": intToStr(bootSource),
+			"internal_domain":     cfg.InternalDomain,
+			"lab_subnet":          cfg.LabVLANSubnet,
+			"lab_vlan_id":         intToStr(cfg.LabVLANID),
+			"dns_server":          cfg.BootstrapServerIP,
+			"lab_gateway":         cfg.LabGateway,
+			"dhcp_range_low":      cfg.DHCPRangeLow,
+			"dhcp_range_high":     cfg.DHCPRangeHigh,
+			"maas_dhcp_enabled":   fmt.Sprintf("%t", cfg.MAASDHCPEnabled),
+			"maas_ssh_public_key": cfg.MAASDeploymentPublicKey,
+		},
+		map[string]string{"maas_api_key": trimmedMAASKey},
+	)
+	return err
 }
 
 func verifyMAASBeforeApply(ctx context.Context, cfg *config.Config, endpoint, key string, source int, state []byte) error {

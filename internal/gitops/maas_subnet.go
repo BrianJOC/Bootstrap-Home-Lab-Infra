@@ -128,6 +128,39 @@ func (s *networkState) recordNetwork(address string, raw json.RawMessage) error 
 	return nil
 }
 
+type liveVLAN struct {
+	ID     int
+	VID    *int
+	Fabric *int `json:"fabric_id"`
+}
+
+var errVLANReview = fmt.Errorf("MAAS VLAN needs ownership review before Terraform, see docs/network-cutover.md")
+
+// Without a subnet there is no embedded VLAN identity. Verify the retained
+// object in the fabric inventory before Terraform can refresh it.
+func (r *Runner) verifyPartialVLAN(ctx context.Context, saved networkObject, vid int) error {
+	var inventory []liveVLAN
+	if err := r.maasRead(ctx, "fabrics/"+saved.Fabric+"/vlans", &inventory); err != nil {
+		return fmt.Errorf("%w: %v", errVLANReview, err)
+	}
+	ids, tags := map[int]bool{}, map[int]bool{}
+	found := false
+	for _, v := range inventory {
+		if v.Fabric == nil || strconv.Itoa(*v.Fabric) != saved.Fabric || v.ID <= 0 || v.VID == nil || *v.VID < 0 || *v.VID > 4094 ||
+			ids[v.ID] || tags[*v.VID] {
+			return errVLANReview
+		}
+		ids[v.ID], tags[*v.VID] = true, true
+		if strconv.Itoa(v.ID) == saved.ID && *v.VID == vid {
+			found = true
+		}
+	}
+	if !found {
+		return errVLANReview
+	}
+	return nil
+}
+
 // Rack discovery can create the directly connected subnet before Terraform
 // starts. A matching CIDR alone never grants authority over that network.
 func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string, vid int) error {
@@ -135,15 +168,18 @@ func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string,
 	if err != nil || !prefix.Addr().Is4() || prefix.Masked().String() != cidr || vid < 0 || vid > 4094 {
 		return fmt.Errorf("invalid MAAS lab subnet or VLAN")
 	}
+	if m.vlan.ID != "" {
+		fabric, err := strconv.Atoi(m.fabric.ID)
+		if err != nil || fabric < 0 || strconv.Itoa(fabric) != m.fabric.ID || m.vlan.Fabric != m.fabric.ID ||
+			vid == 0 || m.vlan.VID == nil || *m.vlan.VID != vid {
+			return errVLANReview
+		}
+	}
 	var inventory []struct {
 		ID      int
 		CIDR    string
 		Gateway string `json:"gateway_ip"`
-		VLAN    struct {
-			ID     int
-			VID    *int
-			Fabric *int `json:"fabric_id"`
-		}
+		VLAN    liveVLAN
 	}
 	if err := r.maasRead(ctx, "subnets", &inventory); err != nil {
 		return err
@@ -178,12 +214,15 @@ func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string,
 		if (m.reserved.ID != "" || m.pool.ID != "") && s.Gateway != m.subnet.Gateway {
 			return errRangeReview
 		}
-		if vid == 0 && m.vlan.ID != "" || vid != 0 && (m.vlan.ID != strconv.Itoa(v.ID) || m.vlan.VID == nil || *m.vlan.VID != vid || m.vlan.Fabric != m.fabric.ID) {
+		if vid != 0 && m.vlan.ID != strconv.Itoa(v.ID) {
 			return review
 		}
 	}
 	if !found && m.subnet.ID != "" {
 		return fmt.Errorf("managed MAAS subnet missing, review network ownership before resuming")
+	}
+	if !found && m.vlan.ID != "" {
+		return r.verifyPartialVLAN(ctx, m.vlan, vid)
 	}
 	return nil
 }

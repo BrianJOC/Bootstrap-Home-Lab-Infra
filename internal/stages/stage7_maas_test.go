@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/homelab/bootstrap-home-infra/internal/config"
@@ -131,6 +132,89 @@ func TestMAASBootstrapRetainedRanges(t *testing.T) {
 			err := verifyMAASBeforeApply(t.Context(), &tc.review, server.URL+"/MAAS", "a:b:c", 1, state)
 			if (err == nil) != tc.allow || err != nil && !strings.Contains(err.Error(), "ownership") {
 				t.Fatalf("allow=%v, got %v", tc.allow, err)
+			}
+		})
+	}
+}
+
+type maasApplyRecorder struct {
+	calls     int
+	variables map[string]string
+}
+
+func (a *maasApplyRecorder) ApplyModule(_, _ string, variables, _ map[string]string) (string, error) {
+	a.calls++
+	a.variables = variables
+	return "", nil
+}
+
+func TestMAASBootstrapVLANResume(t *testing.T) {
+	const partial = `{"version":4,"lineage":"test","resources":[
+		{"module":"module.maas","mode":"managed","type":"maas_fabric","name":"homelab","instances":[{"attributes":{"id":"7"}}]},
+		{"module":"module.maas","mode":"managed","type":"maas_vlan","name":"lab","instances":[{"index_key":0,"attributes":{"id":"9","fabric":"7","vid":17}}]}`
+	const subnet = `{"module":"module.maas","mode":"managed","type":"maas_subnet","name":"lab","instances":[{"attributes":{"id":"5","fabric":"7","vlan":"9","cidr":"192.0.2.0/24"}}]}`
+	const tagged = `{"id":9,"vid":17,"fabric":"homelab-fabric","fabric_id":7,"dhcp_on":true,"resource_uri":"/MAAS/api/2.0/vlans/9/"}`
+	const vlans = `[{"id":8,"vid":0,"fabric":"homelab-fabric","fabric_id":7,"dhcp_on":false,"resource_uri":"/MAAS/api/2.0/vlans/8/"},` + tagged + "]"
+	const subnets = `[{"id":5,"cidr":"192.0.2.0/24","vlan":` + tagged + "}]"
+	interrupted := []byte(partial + "]}")
+	completed := []byte(partial + "," + subnet + "]}")
+	for _, tc := range []struct {
+		name           string
+		state          []byte
+		vid            int
+		subnets, vlans string
+		reads, applies int
+	}{
+		{"fresh", nil, 17, "[]", "", 0, 1},
+		{"completed", completed, 17, subnets, "", 0, 1},
+		{"completed different VLAN", completed, 17, strings.Replace(subnets, `"id":9`, `"id":10`, 1), "", 0, 0},
+		{"discovered subnet", interrupted, 17, subnets, vlans, 0, 0},
+		{"cleared", interrupted, 0, "[]", vlans, 0, 0},
+		{"changed", interrupted, 55, "[]", vlans, 0, 0},
+		{"unavailable", interrupted, 17, "[]", "", 1, 0},
+		{"malformed", interrupted, 17, "[]", "private-response", 1, 0},
+		{"missing", interrupted, 17, "[]", "[]", 1, 0},
+		{"ambiguous", interrupted, 17, "[]", "[" + tagged + "," + tagged + "]", 1, 0},
+		{"replaced", interrupted, 17, "[]", strings.Replace(vlans, `"id":9`, `"id":10`, 1), 1, 0},
+		{"unchanged", interrupted, 17, "[]", vlans, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || !strings.HasPrefix(r.Header.Get("Authorization"), "OAuth ") {
+					t.Error("expected authenticated read")
+				}
+				switch r.URL.RequestURI() {
+				case "/MAAS/api/2.0/subnets/":
+					fmt.Fprint(w, tc.subnets)
+				case "/MAAS/api/2.0/fabrics/7/vlans/":
+					reads.Add(1)
+					if tc.vlans == "" {
+						http.Error(w, "private-response", http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, tc.vlans)
+				case "/MAAS/api/2.0/boot-sources/":
+					fmt.Fprint(w, `[{"id":1,"url":"http://images.maas.io/ephemeral-v3/stable/"}]`)
+				case "/MAAS/api/2.0/boot-sources/1/selections/":
+					fmt.Fprint(w, "[]")
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			cfg := config.Config{LabVLANSubnet: "192.0.2.0/24", LabGateway: "192.0.2.1", LabVLANID: tc.vid}
+			var recorder maasApplyRecorder
+			err := applyMAASBootstrap(t.Context(), &cfg, server.URL+"/MAAS", "a:b:private-key", 1, tc.state, &recorder)
+			if err != nil && (!strings.Contains(err.Error(), "ownership review") || strings.Contains(err.Error(), "private-")) {
+				t.Fatal("expected redacted ownership review diagnostic")
+			}
+			t.Logf("reviewed VID=%d, live VLAN reads=%d, ApplyModule calls=%d, err=%v", tc.vid, reads.Load(), recorder.calls, err)
+			if int(reads.Load()) != tc.reads || recorder.calls != tc.applies || (err == nil) != (tc.applies == 1) {
+				t.Fatal("unexpected MAAS preflight decision")
+			}
+			if recorder.calls == 1 && (recorder.variables["lab_vlan_id"] != "17" || recorder.variables["maas_dhcp_enabled"] != "false" || recorder.variables["maas_api_url"] != server.URL+"/MAAS") {
+				t.Fatal("applied different inputs than reviewed")
 			}
 		})
 	}

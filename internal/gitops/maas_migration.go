@@ -84,6 +84,7 @@ func (m *maasOwnership) localState(data []byte) error {
 		return fmt.Errorf("invalid bootstrap-maas state")
 	}
 	seenRanges := map[string]bool{}
+	seenVLAN := false
 	for _, res := range state.Resources {
 		switch res.Type {
 		case "maas_boot_source_selection", "maas_ssh_keys", "maas_fabric", "maas_subnet", "maas_vlan":
@@ -99,6 +100,12 @@ func (m *maasOwnership) localState(data []byte) error {
 		}
 		if res.Mode == "data" && res.Type == "maas_vlan" && res.Name == "untagged" {
 			continue
+		}
+		if res.Type == "maas_vlan" {
+			if seenVLAN || len(res.Instances) == 1 && res.Instances[0].Index != float64(0) {
+				return errVLANReview
+			}
+			seenVLAN = true
 		}
 		// Terraform retains the resource with instances: [] when count is zero.
 		if res.Module == "module.maas" && res.Mode == "managed" && res.Instances != nil && len(res.Instances) == 0 &&
