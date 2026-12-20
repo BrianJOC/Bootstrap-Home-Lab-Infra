@@ -169,7 +169,13 @@ func containsUnknown(mask any) bool {
 	return false
 }
 
+// checkMachines validates registration and deployment without asking for
+// migration checks on unchanged machines.
 func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) error {
+	return r.checkMachinePlan(ctx, changes, false)
+}
+
+func (r *Runner) checkMachinePlan(ctx context.Context, changes []resourceChange, includeRetained bool) error {
 	nodes, err := r.reviewedNodes()
 	if err != nil {
 		return err
@@ -208,7 +214,8 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 		}
 		target[key] = c
 	}
-	var registrations, installs []machineIdentity
+	var checks []inventoryCheck
+	var installs []machineIdentity
 	names, macs, ids := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for key, n := range nodes {
 		c, ok := machines[key]
@@ -234,7 +241,7 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 			if deploy || n.ID != nil || m.ID != "" {
 				return fmt.Errorf("registration requires separate identity review")
 			}
-			registrations = append(registrations, m)
+			checks = append(checks, inventoryCheck{machine: m})
 			continue
 		}
 		var prior machineIdentity
@@ -250,13 +257,18 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 					return fmt.Errorf("new deployments require Ubuntu Noble GA")
 				}
 				installs = append(installs, m)
+				checks = append(checks, inventoryCheck{m, []string{"Ready"}})
+			} else if includeRetained {
+				checks = append(checks, inventoryCheck{m, []string{"Deployed"}})
 			}
+		} else if includeRetained {
+			checks = append(checks, inventoryCheck{m, []string{"New", "Commissioning", "Testing", "Ready", "Allocated"}})
 		}
 	}
-	if len(registrations)+len(installs) == 0 {
+	if len(checks) == 0 {
 		return nil
 	}
-	if err := r.verifyInventory(ctx, registrations, installs); err != nil {
+	if err := r.verifyInventory(ctx, checks); err != nil {
 		return err
 	}
 	if len(installs) == 0 {
@@ -269,48 +281,60 @@ type maasNIC struct {
 	MAC string `json:"mac_address"`
 }
 
-func (r *Runner) verifyInventory(ctx context.Context, registrations, installs []machineIdentity) error {
-	var inventory []struct {
-		Hostname, Architecture string
-		ID                     string    `json:"system_id"`
-		Status                 string    `json:"status_name"`
-		Boot                   maasNIC   `json:"boot_interface"`
-		Interfaces             []maasNIC `json:"interface_set"`
-	}
+type inventoryCheck struct {
+	machine  machineIdentity
+	statuses []string
+}
+
+type inventoryMachine struct {
+	Hostname, Architecture string
+	ID                     string    `json:"system_id"`
+	Status                 string    `json:"status_name"`
+	Boot                   maasNIC   `json:"boot_interface"`
+	Interfaces             []maasNIC `json:"interface_set"`
+}
+
+func (actual inventoryMachine) overlaps(m machineIdentity) bool {
+	return actual.ID == m.ID || strings.EqualFold(actual.Hostname, m.Hostname) ||
+		strings.EqualFold(actual.Boot.MAC, m.MAC) || slices.ContainsFunc(actual.Interfaces, func(nic maasNIC) bool {
+		return strings.EqualFold(nic.MAC, m.MAC)
+	})
+}
+
+// Read once for the whole plan, and again on the pre-apply pass.
+func (r *Runner) verifyInventory(ctx context.Context, checks []inventoryCheck) error {
+	var inventory []inventoryMachine
 	if err := r.maasRead(ctx, "machines", &inventory); err != nil {
 		return err
 	}
 	if inventory == nil {
 		return fmt.Errorf("invalid MAAS inventory")
 	}
-	for _, m := range append(registrations, installs...) {
-		matches := 0
-		ready := false
-		for _, found := range inventory {
-			if found.Hostname == "" || found.ID == "" || found.Interfaces == nil {
-				return fmt.Errorf("incomplete MAAS inventory")
-			}
-			conflict := strings.EqualFold(found.Hostname, m.Hostname) || strings.EqualFold(found.Boot.MAC, m.MAC) || found.ID == m.ID
-			for _, nic := range found.Interfaces {
-				if nic.MAC == "" {
-					return fmt.Errorf("incomplete MAAS inventory")
-				}
-				conflict = conflict || strings.EqualFold(nic.MAC, m.MAC)
-			}
-			if !conflict {
+	for _, actual := range inventory {
+		if actual.Hostname == "" || actual.ID == "" || actual.Interfaces == nil ||
+			slices.ContainsFunc(actual.Interfaces, func(nic maasNIC) bool { return nic.MAC == "" }) {
+			return fmt.Errorf("incomplete MAAS inventory")
+		}
+	}
+	for _, check := range checks {
+		m := check.machine
+		var match *inventoryMachine
+		for i, actual := range inventory {
+			if !actual.overlaps(m) {
 				continue
 			}
 			if m.ID == "" {
 				return fmt.Errorf("%s conflicts with MAAS inventory; verify the MAC and review import before planning again", m.Hostname)
 			}
-			matches++
-			ready = found.ID == m.ID && found.Hostname == m.Hostname && found.Architecture == m.Architecture && found.Status == "Ready" && strings.EqualFold(found.Boot.MAC, m.MAC)
+			if match != nil {
+				return fmt.Errorf("ambiguous MAAS inventory")
+			}
+			match = &inventory[i]
 		}
-		if matches > 1 {
-			return fmt.Errorf("ambiguous MAAS inventory")
-		}
-		if m.ID != "" && !ready {
-			return fmt.Errorf("%s must be Ready and match the planned MAAS ID, architecture and boot MAC", m.Hostname)
+		if m.ID != "" && (match == nil || match.ID != m.ID || match.Hostname != m.Hostname ||
+			match.Architecture != m.Architecture || !strings.EqualFold(match.Boot.MAC, m.MAC) ||
+			!slices.Contains(check.statuses, match.Status)) {
+			return fmt.Errorf("%s must be %s and match the planned MAAS ID, architecture and boot MAC", m.Hostname, strings.Join(check.statuses, " or "))
 		}
 	}
 	return nil
@@ -371,15 +395,18 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 	if err := r.maasRead(ctx, "boot-resources", &images); err != nil {
 		return err
 	}
+	for _, image := range images {
+		if image.ID <= 0 || image.Name == "" || image.Architecture == "" ||
+			strings.TrimSpace(image.Name) != image.Name || strings.TrimSpace(image.Architecture) != image.Architecture {
+			return fmt.Errorf("incomplete image identity")
+		}
+	}
 	for _, m := range installs {
 		arch, _, _ := strings.Cut(m.Architecture, "/")
 		complete := false
 		for _, image := range images {
 			if image.Name != "ubuntu/noble" || image.Architecture != arch+"/ga-24.04" {
 				continue
-			}
-			if image.ID <= 0 {
-				return fmt.Errorf("incomplete image identity")
 			}
 			var detail struct {
 				imageInfo

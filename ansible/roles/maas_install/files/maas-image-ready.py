@@ -4,6 +4,18 @@ import subprocess
 import sys
 
 
+def image_identity(image):
+    if not isinstance(image, dict):
+        raise ValueError("invalid resource")
+    image_id = image.get("id")
+    if type(image_id) is not int or image_id <= 0:
+        raise ValueError("invalid resource ID")
+    name, arch = image.get("name"), image.get("architecture")
+    if any(not isinstance(s, str) or not s or s.strip() != s for s in (name, arch)):
+        raise ValueError("incomplete image identity")
+    return image_id, name, arch
+
+
 def reconcile(profile):
     def maas(*args):
         result = subprocess.run(
@@ -16,15 +28,13 @@ def reconcile(profile):
         raise ValueError("invalid resource list")
     found = False
     complete = True
-    for image in resources:
-        if image["name"] != "ubuntu/noble" or image["architecture"] != "amd64/ga-24.04":
+    identities = [image_identity(image) for image in resources]
+    for image_id, name, arch in identities:
+        if name != "ubuntu/noble" or arch != "amd64/ga-24.04":
             continue
         found = True
-        image_id = image["id"]
-        if type(image_id) is not int or image_id <= 0:
-            raise ValueError("invalid resource ID")
         detail = json.loads(maas("boot-resource", "read", str(image_id)))
-        if any(detail[key] != image[key] for key in ("id", "name", "architecture")):
+        if image_identity(detail) != (image_id, name, arch):
             raise ValueError("resource identity changed")
         sets = detail["sets"]
         if not isinstance(sets, dict):

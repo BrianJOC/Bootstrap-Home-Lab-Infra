@@ -229,6 +229,16 @@ func TestMAASProviderAllocation(t *testing.T) {
 				t.Fatal("expected refusal during import before allocation")
 			}
 			f.responses[importStatus] = "false"
+			images := f.responses["boot-resources/"]
+			f.responses["boot-resources/"] = "[" + detail + "," + missingImageArch + "]"
+			f.mu.Unlock()
+			err = f.checkMachines(t.Context(), changes)
+			f.mu.Lock()
+			t.Logf("incomplete image identity: allocations=%v deployments=%v", f.allocations, f.deployments)
+			if err == nil || !strings.Contains(err.Error(), "image identity") || len(f.allocations) != 0 || len(f.deployments) != 0 {
+				t.Fatal("expected refusal before allocation on missing image architecture")
+			}
+			f.responses["boot-resources/"] = images
 			f.mu.Unlock()
 			if err := f.checkMachines(t.Context(), changes); err != nil {
 				t.Fatal(err)

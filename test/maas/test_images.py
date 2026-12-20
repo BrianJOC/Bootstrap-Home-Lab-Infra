@@ -95,6 +95,24 @@ class ImageTests(unittest.TestCase):
                     images.reconcile("admin")
         self.assertEqual(self.imports, 0)
 
+    def test_invalid_second_identity_stops_before_import(self):
+        for row in (
+            {"id": 17, "name": "ubuntu/noble"},
+            {"id": 17, "architecture": "amd64/ga-24.04"},
+            {"name": "ubuntu/jammy", "architecture": "arm64/generic"},
+            dict(SECOND, name="ubuntu/jammy", id=0),
+            dict(SECOND, name="ubuntu/jammy", id=True),
+            dict(SECOND, name=" "),
+            dict(SECOND, architecture=""),
+            dict(SECOND, architecture="amd64/ga-24.04 "),
+            dict(SECOND, architecture=None),
+        ):
+            with self.subTest(row=row):
+                self.resources = [NOBLE, row]
+                with self.assertRaises(ValueError):
+                    images.reconcile("admin")
+                self.assertEqual(self.imports, 0)
+
     def test_invalid_image_response_stops(self):
         for bad in ({"id": 17}, {"sets": []}, {"sets": {"new": {"complete": 1}}}):
             self.details[16] = dict(NOBLE, sets={"old": COMPLETE}) | bad
