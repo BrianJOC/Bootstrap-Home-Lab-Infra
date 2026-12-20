@@ -74,7 +74,8 @@ func TestBootstrapRangeOwnership(t *testing.T) {
 	const saved = subnet + "," + reserved
 	for _, gateway := range []string{"", "192.0.2.2", "192.0.2.1"} {
 		var m maasOwnership
-		err := m.localState([]byte(`{"version":4,"lineage":"test","resources":[` + saved + `]}`), MAASRangeInputs{Gateway: gateway})
+		state := []byte(`{"version":4,"lineage":"test","resources":[` + saved + `]}`)
+		err := m.localState(state, MAASRangeInputs{Gateway: gateway})
 		if (err == nil) != (gateway == "192.0.2.1") {
 			t.Errorf("retained reservation with reviewed gateway %q: %v", gateway, err)
 		}
