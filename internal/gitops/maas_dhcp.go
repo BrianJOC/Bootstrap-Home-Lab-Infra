@@ -58,23 +58,83 @@ func checkMAASInputs(data []byte, inputs map[string]any) error {
 	return err
 }
 
-// Check the provider's effective range too. A false input does not rule out
-// an override or an additional dynamic range in the saved plan.
+// A tagged VLAN is created with DHCP explicitly off. Once it exists,
+// only the operator can transfer authority, in either direction.
+func preservesDHCP(c resourceChange, vid float64) bool {
+	if vid == 0 {
+		// The provider may defer this read until the new fabric exists.
+		return c.Address == "module.maas.data.maas_vlan.untagged[0]" &&
+			(slices.Equal(c.Change.Actions, []string{"read"}) || slices.Equal(c.Change.Actions, []string{"no-op"}))
+	}
+	var before, after map[string]any
+	if c.Address != "module.maas.maas_vlan.lab[0]" || c.Previous != "" || c.Change.Importing != nil ||
+		json.Unmarshal(c.Change.After, &after) != nil || after["vid"] != vid || len(c.Change.Actions) != 1 {
+		return false
+	}
+	switch c.Change.Actions[0] {
+	case "create":
+		before = map[string]any{"vid": vid, "dhcp_on": false}
+	case "no-op", "update":
+		if json.Unmarshal(c.Change.Before, &before) != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	if _, ok := after["dhcp_on"].(bool); !ok {
+		return false
+	}
+	for _, key := range []string{"vid", "dhcp_on", "primary_rack", "secondary_rack"} {
+		if containsUnknown(c.Change.Unknown[key]) || !reflect.DeepEqual(before[key], after[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+// A false flag disables range preparation only. Check DHCP authority and
+// Technitium policy against the effective saved plan for both flag values.
 func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, changes []resourceChange, enabled bool) error {
 	if flag, ok := saved["maas_dhcp_enabled"].Value.(bool); !ok || flag != enabled {
 		return fmt.Errorf("saved DHCP flag missing or inconsistent")
 	}
+	keys := []string{"lab_vlan_id", "lab_subnet", "lab_gateway", "dns_server"}
 	if enabled {
-		for _, key := range []string{"lab_vlan_interface", "lab_vlan_id", "lab_subnet", "lab_gateway", "dhcp_range_low", "dhcp_range_high", "dns_server"} {
-			value, ok := saved[key]
-			if !ok || value.Value == nil || !reflect.DeepEqual(value.Value, inputs[key]) {
-				return fmt.Errorf("saved DHCP input %s missing or inconsistent", key)
-			}
+		keys = append(keys, "lab_vlan_interface", "dhcp_range_low", "dhcp_range_high")
+	}
+	for _, key := range keys {
+		value, ok := saved[key]
+		if !ok || value.Value == nil || !reflect.DeepEqual(value.Value, inputs[key]) {
+			return fmt.Errorf("saved DHCP input %s missing or inconsistent", key)
 		}
 	}
-	found := false
+	vid, ok := inputs["lab_vlan_id"].(float64)
+	if !ok || vid < 0 || vid > 4094 || vid != float64(int(vid)) {
+		return fmt.Errorf("invalid DHCP VLAN")
+	}
+	var foundVLAN, foundSubnet, foundDNS bool
 	for _, c := range changes {
 		switch c.Type {
+		case "maas_vlan_dhcp":
+			return fmt.Errorf("DHCP rack assignment requires manual cutover")
+		case "maas_vlan":
+			if foundVLAN || !preservesDHCP(c, vid) {
+				return fmt.Errorf("unexpected or unknown DHCP authority or rack change")
+			}
+			foundVLAN = true
+		case "maas_configuration":
+			var setting struct{ Key, Value string }
+			if json.Unmarshal(c.Change.After, &setting) != nil || containsUnknown(c.Change.Unknown["key"]) {
+				return fmt.Errorf("unknown MAAS DNS configuration")
+			}
+			if c.Address == "module.maas.maas_configuration.site_name" && setting.Key == "maas_name" {
+				continue
+			}
+			if foundDNS || c.Address != "module.maas.maas_configuration.upstream_dns" || setting.Key != "upstream_dns" ||
+				containsUnknown(c.Change.Unknown["value"]) || setting.Value == "" || setting.Value != inputs["dns_server"] {
+				return fmt.Errorf("unexpected MAAS upstream DNS configuration")
+			}
+			foundDNS = true
 		case "maas_subnet_ip_range":
 			var reserved struct{ Type string }
 			if json.Unmarshal(c.Change.After, &reserved) != nil || reserved.Type != "reserved" || containsUnknown(c.Change.Unknown["type"]) {
@@ -82,33 +142,45 @@ func checkDHCPPlan(inputs map[string]any, saved map[string]plannedVariable, chan
 			}
 		case "maas_subnet":
 			var subnet struct {
-				CIDR    string
-				Gateway string   `json:"gateway_ip"`
-				DNS     []string `json:"dns_servers"`
-				Ranges  []struct {
+				CIDR     string
+				Gateway  string   `json:"gateway_ip"`
+				DNS      []string `json:"dns_servers"`
+				AllowDNS *bool    `json:"allow_dns"`
+				RDNS     *int     `json:"rdns_mode"`
+				Proxy    bool     `json:"allow_proxy"`
+				Ranges   []struct {
 					Type string
 					Low  string `json:"start_ip"`
 					High string `json:"end_ip"`
 				} `json:"ip_ranges"`
 			}
-			if found || c.Address != "module.maas.maas_subnet.lab" || json.Unmarshal(c.Change.After, &subnet) != nil || subnet.Ranges == nil || containsUnknown(c.Change.Unknown["ip_ranges"]) {
+			if foundSubnet || c.Address != "module.maas.maas_subnet.lab" || json.Unmarshal(c.Change.After, &subnet) != nil || subnet.Ranges == nil {
 				return fmt.Errorf("ambiguous or unknown DHCP subnet or ranges")
 			}
-			found = true
+			foundSubnet = true
+			for _, key := range []string{"cidr", "gateway_ip", "ip_ranges", "dns_servers", "allow_dns", "rdns_mode", "allow_proxy"} {
+				if containsUnknown(c.Change.Unknown[key]) {
+					return fmt.Errorf("unknown DHCP or DNS setting %s", key)
+				}
+			}
+			if subnet.CIDR != inputs["lab_subnet"] || subnet.Gateway != inputs["lab_gateway"] ||
+				len(subnet.DNS) != 1 || subnet.DNS[0] != inputs["dns_server"] || subnet.AllowDNS == nil || *subnet.AllowDNS ||
+				subnet.RDNS == nil || *subnet.RDNS != 0 || !subnet.Proxy {
+				return fmt.Errorf("planned DHCP subnet or DNS policy differs from reviewed inputs")
+			}
 			if !enabled {
 				if len(subnet.Ranges) != 0 {
 					return fmt.Errorf("unexpected DHCP range while disabled")
 				}
 				continue
 			}
-			if subnet.CIDR != inputs["lab_subnet"] || subnet.Gateway != inputs["lab_gateway"] || len(subnet.DNS) != 1 || subnet.DNS[0] != inputs["dns_server"] ||
-				len(subnet.Ranges) != 1 || subnet.Ranges[0].Type != "dynamic" || subnet.Ranges[0].Low != inputs["dhcp_range_low"] || subnet.Ranges[0].High != inputs["dhcp_range_high"] {
-				return fmt.Errorf("planned DHCP subnet or range differs from reviewed inputs")
+			if len(subnet.Ranges) != 1 || subnet.Ranges[0].Type != "dynamic" || subnet.Ranges[0].Low != inputs["dhcp_range_low"] || subnet.Ranges[0].High != inputs["dhcp_range_high"] {
+				return fmt.Errorf("planned DHCP range differs from reviewed inputs")
 			}
 		}
 	}
-	if !found {
-		return fmt.Errorf("missing DHCP subnet in saved plan")
+	if !foundSubnet || !foundDNS || vid != 0 && !foundVLAN {
+		return fmt.Errorf("missing DHCP or DNS resources in saved plan")
 	}
 	return nil
 }
@@ -121,6 +193,9 @@ func (r *Runner) checkDHCP(ctx context.Context, inputs map[string]any, saved map
 	}
 	if !enabled && saved == nil && !slices.ContainsFunc(changes, func(c resourceChange) bool { return strings.HasPrefix(c.Type, "maas_") }) {
 		return selected, nil
+	}
+	if r.platform.Address != "" && r.platform.Address != inputs["dns_server"] {
+		return selected, fmt.Errorf("MAAS DNS must use the Technitium server")
 	}
 	if err := checkDHCPPlan(inputs, saved, changes, enabled); err != nil || !enabled {
 		return selected, err

@@ -61,6 +61,12 @@ resource "maas_vlan" "lab" {
   name   = "lab-vlan"
   space  = maas_space.homelab.name
   mtu    = 1500
+
+  # UniFi serves new VLANs. Preserve a later manual cutover on refresh.
+  dhcp_on = false
+  lifecycle {
+    ignore_changes = [dhcp_on]
+  }
 }
 
 data "maas_vlan" "untagged" {

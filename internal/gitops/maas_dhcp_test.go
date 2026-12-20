@@ -87,11 +87,8 @@ func TestMAASDHCPPlans(t *testing.T) {
 				t.Log("Checked generated variables only. Set GITOPS_TOOL_TEST=1 to initialize the locked provider and inspect plans.")
 				return
 			}
-			if tc.name == "omitted" {
-				// Also exercise the Terraform defaults on a project without any DHCP inputs.
-				for _, key := range []string{"maas_dhcp_enabled", "dhcp_range_low", "dhcp_range_high"} {
-					delete(inputs, key)
-				}
+			writeInputs := func() {
+				t.Helper()
 				data, err := json.Marshal(inputs)
 				if err != nil {
 					t.Fatal(err)
@@ -100,20 +97,62 @@ func TestMAASDHCPPlans(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.name == "omitted" {
+				// Also exercise the Terraform defaults on a project without any DHCP inputs.
+				for _, key := range []string{"maas_dhcp_enabled", "dhcp_range_low", "dhcp_range_high"} {
+					delete(inputs, key)
+				}
+				writeInputs()
+			}
 			f.Runner = &Runner{Project: project}
 			f.tf(t, false, initArgs...)
 			args := []string{chdir, "plan", "-out=save", "-no-color", "-var-file=" + vars, "-var=maas_api_key=a:b:c", "-var=maas_api_url=" + f.server.URL + "/MAAS"}
-			f.tf(t, false, args...)
-			var plan struct {
+			type controllerPlan struct {
 				Variables map[string]plannedVariable `json:"variables"`
 				Changes   []resourceChange           `json:"resource_changes"`
 			}
-			if err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &plan); err != nil {
-				t.Fatal(err)
+			savedPlan := func() controllerPlan {
+				t.Helper()
+				f.tf(t, false, args...)
+				var p controllerPlan
+				if err := json.Unmarshal(f.tf(t, false, chdir, "show", "-json", "save"), &p); err != nil {
+					t.Fatal(err)
+				}
+				return p
 			}
+			plan := savedPlan()
 			checkMAASNetwork(t, plan.Changes, tc.enabled)
 			if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, tc.enabled); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "omitted" {
+				// MAAS supplies the untagged VLAN. Only a deferred data read is safe.
+				inputs["lab_vlan_id"] = float64(0)
+				writeInputs()
+				plan = savedPlan()
+				if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "false" {
+				// Exercise an edited module with the locked provider, including
+				// a value Terraform cannot resolve until the fabric is created.
+				path := filepath.Join(project, "terraform/modules/maas-config/main.tf")
+				module, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, expr := range []string{"true", `maas_fabric.homelab.id != ""`} {
+					edited := strings.Replace(string(module), "dhcp_on = false", "dhcp_on = "+expr, 1)
+					if err := os.WriteFile(path, []byte(edited), 0600); err != nil {
+						t.Fatal(err)
+					}
+					plan = savedPlan()
+					if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, false); err == nil || !strings.Contains(err.Error(), "DHCP") {
+						t.Fatalf("accepted VLAN dhcp_on = %s: %v", expr, err)
+					}
+					t.Logf("rejected edited VLAN dhcp_on = %s", expr)
+				}
 			}
 			if !tc.enabled {
 				return
@@ -167,8 +206,8 @@ func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 			}
 		case "module.maas.maas_boot_source_selection.noble", "module.maas.maas_space.homelab", "module.maas.maas_fabric.homelab":
 		case "module.maas.maas_vlan.lab[0]":
-			t.Log("VLAN", after)
-			if after["vid"] != float64(17) || after["dhcp_on"] == true || after["primary_rack"] != nil || after["secondary_rack"] != nil {
+			t.Log("VLAN", after, "computed", c.Change.Unknown)
+			if after["vid"] != float64(17) || after["dhcp_on"] != false || containsUnknown(c.Change.Unknown["dhcp_on"]) || after["primary_rack"] != nil || after["secondary_rack"] != nil {
 				t.Fatal("unexpected VLAN or DHCP authority")
 			}
 		case "module.maas.maas_subnet_ip_range.reserved":
@@ -176,7 +215,7 @@ func checkMAASNetwork(t *testing.T, changes []resourceChange, enabled bool) {
 				t.Fatal("gateway reservation changed")
 			}
 		case "module.maas.maas_subnet.lab":
-			t.Log("subnet", after)
+			t.Log("subnet", after, "computed", c.Change.Unknown)
 			if after["cidr"] != "192.0.2.0/24" || after["gateway_ip"] != "192.0.2.1" || !reflect.DeepEqual(after["dns_servers"], []any{"192.0.2.10"}) || after["allow_dns"] != false || after["rdns_mode"] != float64(0) || after["allow_proxy"] != true {
 				t.Fatal("unexpected subnet DNS or proxy settings")
 			}
@@ -249,6 +288,17 @@ func (f *dhcpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestMAASDHCPDayTwo(t *testing.T) {
+	editPlan := func(old, replacement string, enabled bool) func(map[string]any, *dhcpExecutor) {
+		return func(v map[string]any, e *dhcpExecutor) {
+			if !enabled {
+				v["maas_dhcp_enabled"] = false
+				e.plan = strings.Replace(strings.Replace(e.plan, labPool, "[]", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
+			}
+			e.plan = strings.Replace(e.plan, old, replacement, 1)
+		}
+	}
+	const off = `{"vid":17,"dhcp_on":false}`
+	const on = `{"vid":17,"dhcp_on":true,"primary_rack":"rack1"}`
 	for _, tc := range []struct {
 		name string
 		edit func(map[string]any, *dhcpExecutor)
@@ -261,6 +311,26 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 			delete(v, "lab_vlan_interface")
 			e.plan = strings.Replace(strings.Replace(e.plan, labPool, "[]", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
 		}, ""},
+		{"dedicated DHCP resource", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_vlan_dhcp.lab","type":"maas_vlan_dhcp","change":{"actions":["create"],"after":{"primary_rack":"rack1"}}},`, false), "DHCP"},
+		{"unrequested cutover", editPlan(`"after":`+off, `"after":`+on, false), "DHCP"},
+		{"range only", editPlan(`"after":`+off, `"after":`+on, true), "DHCP"},
+		{"manual cutover", editPlan(`"before":`+off+`,"after":`+off, `"before":`+on+`,"after":`+on, true), ""},
+		{"undo cutover", editPlan(`"before":`+off, `"before":`+on, true), "DHCP"},
+		{"changed rack", editPlan(`"before":`+off+`,"after":`+off, `"before":`+on+`,"after":`+strings.Replace(on, "rack1", "rack2", 1), true), "DHCP"},
+		{"unknown authority", editPlan(`"before":`+off, `"after_unknown":{"dhcp_on":true},"before":`+off, false), "DHCP"},
+		{"unknown rack", editPlan(`"before":`+off, `"after_unknown":{"secondary_rack":true},"before":`+off, true), "DHCP"},
+		{"changed Technitium address", func(v map[string]any, e *dhcpExecutor) {
+			v["dns_server"] = "192.0.2.11"
+			e.plan = strings.ReplaceAll(e.plan, "192.0.2.10", "192.0.2.11")
+		}, "DNS"},
+		{"wrong DNS", editPlan(`"dns_servers":["192.0.2.10"]`, `"dns_servers":["192.0.2.11"]`, false), "DNS"},
+		{"additional DNS", editPlan(`"dns_servers":["192.0.2.10"]`, `"dns_servers":["192.0.2.10","192.0.2.11"]`, true), "DNS"},
+		{"allow MAAS", editPlan(`"allow_dns":false`, `"allow_dns":true`, false), "DNS"},
+		{"missing DNS flag", editPlan(`"allow_dns":false,`, "", true), "DNS"},
+		{"unknown DNS", editPlan(`"actions":["update"]`, `"actions":["update"],"after_unknown":{"dns_servers":[true]}`, false), "DNS"},
+		{"rdns", editPlan(`"rdns_mode":0`, `"rdns_mode":2`, false), "DNS"},
+		{"proxy", editPlan(`"allow_proxy":true`, `"allow_proxy":false`, true), "DNS"},
+		{"wrong upstream", editPlan(`"key":"upstream_dns","value":"192.0.2.10"`, `"key":"upstream_dns","value":"192.0.2.11"`, false), "DNS"},
 		{"string flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = "true" }, "boolean"},
 		{"null flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = nil }, "boolean"},
 		{"false bypass", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = false }, "DHCP"},
@@ -313,19 +383,22 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 			}
 			plan := `{"variables":` + string(data) + `,"resource_changes":[
 				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["create"],"after":{"boot_source":7,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}}},
-				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["update"],"after":{"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"ip_ranges":` + labPool + `}}}]}`
+				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["update"],"after":{"allow_dns":false,"rdns_mode":0,"allow_proxy":true,"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"ip_ranges":` + labPool + `}}},
+				{"address":"module.maas.maas_configuration.upstream_dns","type":"maas_configuration","change":{"actions":["create"],"after":{"key":"upstream_dns","value":"192.0.2.10"}}},
+				{"address":"module.maas.maas_vlan.lab[0]","type":"maas_vlan","change":{"actions":["update"],"before":` + off + `,"after":` + off + `}}]}`
 			e := &dhcpExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, plan: plan, addresses: labAddresses}
 			if tc.edit != nil {
 				tc.edit(vars, e)
 			}
 			r := Runner{
 				Executor: e, Project: t.TempDir(), work: t.TempDir(), Output: io.Discard,
+				platform:    Platform{Address: "192.0.2.10"},
 				HTTP:        &http.Client{Transport: &dhcpTransport{}},
 				Env:         map[string]string{"CI_API_V4_URL": "https://fixture.test", "CI_PROJECT_ID": "1", "CI_JOB_TOKEN": "synthetic-job-token"},
 				credentials: map[string]string{"maas_api_key": "a:b:c"},
 			}
 			mode := "plan"
-			if tc.name == "apply" || tc.name == "changed" || tc.name == "disabled" || tc.name == "replaced" {
+			if tc.name != "plan" {
 				mode = "apply"
 			}
 			err = r.terraform(t.Context(), mode, Root{State: "bootstrap-maas", Directory: "terraform"}, vars)
@@ -335,7 +408,7 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 				}
 				return
 			}
-			checks := map[string]int{"plan": 1, "apply": 2, "disabled": 0}[tc.name]
+			checks := map[string]int{"plan": 1, "apply": 2, "disabled": 0, "manual cutover": 2}[tc.name]
 			if err != nil || e.applied["bootstrap-maas"] != (mode == "apply") || e.reads != checks || e.pings != checks {
 				t.Fatalf("error %v, applied %v, checks %d/%d", err, e.applied, e.reads, e.pings)
 			}

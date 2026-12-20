@@ -24,6 +24,7 @@ func seededProject(t *testing.T) string {
 	project := t.TempDir()
 	cfg := config.DefaultConfig()
 	cfg.InternalDomain, cfg.BootstrapServerIP = "home.example.com", "192.0.2.10"
+	cfg.LabVLANSubnet, cfg.LabGateway = "192.0.2.0/24", "192.0.2.1"
 	cfg.TargetHost, cfg.K3sEnabled, cfg.K3sClusterName = "192.0.2.10", true, "bootstrap"
 	if err := SeedProject("../..", project, cfg); err != nil {
 		t.Fatal(err)
@@ -239,8 +240,10 @@ func (f *fixtureExecutor) Run(_ context.Context, dir string, args []string, env 
 	case "show":
 		if state == "bootstrap-maas" {
 			const selected = `{"id":"17","boot_source":1,"os":"ubuntu","release":"noble","arches":["amd64"],"subarches":["*"],"labels":["*"]}`
-			const subnet = `{"allow_dns":false,"allow_proxy":true,"rdns_mode":0,"ip_ranges":[]}`
-			return []byte(`{"variables":{"maas_dhcp_enabled":{"value":false}},"resource_changes":[
+			const subnet = `{"cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","dns_servers":["192.0.2.10"],"allow_dns":false,"allow_proxy":true,"rdns_mode":0,"ip_ranges":[]}`
+			const dns = `{"key":"upstream_dns","value":"192.0.2.10"}`
+			return []byte(`{"variables":{"maas_dhcp_enabled":{"value":false},"lab_vlan_id":{"value":0},"lab_subnet":{"value":"192.0.2.0/24"},"lab_gateway":{"value":"192.0.2.1"},"dns_server":{"value":"192.0.2.10"}},"resource_changes":[
+				{"address":"module.maas.maas_configuration.upstream_dns","type":"maas_configuration","change":{"actions":["no-op"],"before":` + dns + `,"after":` + dns + `}},
 				{"address":"module.maas.maas_boot_source_selection.noble","type":"maas_boot_source_selection","change":{"actions":["no-op"],"before":` + selected + `,"after":` + selected + `}},
 				{"address":"module.maas.maas_subnet.lab","type":"maas_subnet","change":{"actions":["no-op"],"before":` + subnet + `,"after":` + subnet + `}}]}`), nil
 		}

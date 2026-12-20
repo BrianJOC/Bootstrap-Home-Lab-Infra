@@ -15,7 +15,7 @@ const (
 	subnetAddress = "module.maas.maas_subnet.lab"
 	space         = `{"id":2,"name":"homelab"}`
 	fabric        = `{"id":3,"name":"homelab-fabric"}`
-	vlan          = `{"id":4,"vid":17,"fabric":"homelab-fabric","fabric_id":3,"name":"lab-vlan","mtu":1500,"space":"homelab","dhcp_on":false}`
+	vlan          = `{"id":4,"vid":17,"fabric":"homelab-fabric","fabric_id":3,"name":"lab-vlan","mtu":1500,"space":"homelab","dhcp_on":true}`
 	rangeAttrs    = `"start_ip":"192.0.2.1","end_ip":"192.0.2.1","type":"reserved","comment":"Reserved: lab gateway IP"`
 	subnetAttrs   = `"cidr":"192.0.2.0/24","name":"lab-subnet","dns_servers":["192.0.2.10"],"gateway_ip":"192.0.2.1","allow_proxy":true`
 )
@@ -95,7 +95,7 @@ func controllerState(t *testing.T, key string) []byte {
 	if err := json.Unmarshal(migrationState(key), &state); err != nil {
 		t.Fatal(err)
 	}
-	// Model an existing managed key, the old subnet defaults and no Noble selection.
+	// Model a manual DHCP cutover, a managed key, legacy subnet defaults and no Noble selection.
 	state["resources"] = state["resources"].([]any)[1:]
 	state["outputs"] = map[string]any{"space_name": map[string]string{"value": "homelab", "type": "string"}}
 	for _, res := range []struct{ kind, name, attrs string }{
@@ -103,7 +103,7 @@ func controllerState(t *testing.T, key string) []byte {
 		{"maas_configuration", "upstream_dns", `{"id":"upstream_dns","key":"upstream_dns","value":"192.0.2.10"}`},
 		{"maas_space", "homelab", `{"id":"2","name":"homelab"}`},
 		{"maas_fabric", "homelab", `{"id":"3","name":"homelab-fabric"}`},
-		{"maas_vlan", "lab", `{"id":"4","fabric":"3","vid":17,"name":"lab-vlan","mtu":1500,"space":"homelab","dhcp_on":false}`},
+		{"maas_vlan", "lab", `{"id":"4","fabric":"3","vid":17,"name":"lab-vlan","mtu":1500,"space":"homelab","dhcp_on":true}`},
 		{"maas_subnet", "lab", `{"id":"5","vlan":"4","fabric":"3","ip_ranges":[],` + subnetAttrs + `,"allow_dns":true,"rdns_mode":2}`},
 		{"maas_subnet_ip_range", "reserved", `{"id":"6","subnet":"5",` + rangeAttrs + `}`},
 	} {
@@ -142,6 +142,13 @@ func checkInitialControllerPlan(t *testing.T, changes []resourceChange) {
 			t.Fatalf("unexpected migration action on %s", c.Address)
 		}
 		delete(expected, c.Address)
+		if c.Type == "maas_vlan" {
+			var after map[string]any
+			if !preservesDHCP(c, 17) || json.Unmarshal(c.Change.After, &after) != nil || after["dhcp_on"] != true {
+				t.Fatal("manual DHCP cutover not preserved")
+			}
+			t.Log("manual DHCP cutover preserved on VLAN 17")
+		}
 		if c.Address != subnetAddress {
 			continue
 		}
