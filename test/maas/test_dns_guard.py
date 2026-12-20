@@ -134,6 +134,80 @@ class WiringTests(unittest.TestCase):
                                               "loaded", "release", "reload", "started"])
         self.assertEqual(self.startup(True, stale=False), ["started"])
 
+    def test_snap_inventory_failure_cannot_downgrade_an_installed_block(self):
+        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text())
+        probe = next(t for t in tasks if t.get("register") == "maas_supervisor_load")
+        self.assertEqual(probe["ansible.builtin.command"],
+                         "systemctl show -p LoadState --value snap.maas.supervisor.service")
+        self.assertNotIn("failed_when", probe)
+        fact = next(t["ansible.builtin.set_fact"] for t in tasks if "ansible.builtin.set_fact" in t)
+        template = jinja2.Template(fact["maas_already_installed"], undefined=jinja2.StrictUndefined)
+        for state in ("loaded", "not-found", "masked", ""):
+            installed = template.render(maas_snap_check={"rc": 1}, maas_supervisor_load={"stdout": state})
+            self.assertEqual(installed, str(state != "not-found"))
+        repair = list(self.startup_tasks(True))
+        check = next(i for i, t in enumerate(repair) if t.get("ansible.builtin.script") == "maas-dns-guard.py blocked")
+        condition = repair[check + 1]["ansible.builtin.assert"]["that"]
+        valid = jinja2.Environment(undefined=jinja2.StrictUndefined).compile_expression(condition)
+        self.assertFalse(valid(maas_snap_check={"rc": 1}))
+        self.assertTrue(valid(maas_snap_check={"rc": 0}))
+        self.assertTrue(valid())  # Day two checks snap list directly.
+
+    def test_installed_supervisor_survives_combined_resets(self):
+        SPEC.loader.exec_module(guard)
+        tasks = list(self.startup_tasks(True))
+        inhibitor = guard.OVERRIDE.with_name("inhibit.conf")
+        copy = next(t["ansible.builtin.copy"] for t in tasks
+                    if t.get("ansible.builtin.copy", {}).get("dest") == str(inhibitor))
+        template = jinja2.Template(copy["content"], undefined=jinja2.StrictUndefined)
+        target = "maas-dns-repair-blocked.target"
+        self.assertNotIn(target, template.render(maas_already_installed=False))
+        override = next(t["vars"]["maas_dns_override"] for t in tasks if "maas_dns_override" in t.get("vars", {}))
+        # Apply the two empty assignments from a later zz-stale.conf.
+        directives = {}
+        for dropin in (template.render(maas_already_installed=True), override,
+                       "[Unit]\nConditionPathExists=\n[Service]\nExecStartPre=\n"):
+            for line in dropin.splitlines():
+                if line.startswith("["):
+                    section = line
+                elif "=" in line:
+                    key, value = line.split("=", 1)
+                    values = directives.setdefault((section, key), [])
+                    if value:
+                        values.append(value)
+                    else:
+                        values.clear()
+        self.assertEqual(directives["[Unit]", "ConditionPathExists"], [])
+        self.assertEqual(directives["[Service]", "ExecStartPre"], [])
+        requires = directives["[Unit]", "Requires"]
+        self.assertIn(target, requires)
+        stop = next(i for i, t in enumerate(tasks)
+                    if t.get("ansible.builtin.systemd_service", {}).get("state") == "stopped")
+        self.assertTrue(tasks[stop]["ansible.builtin.systemd_service"]["daemon_reload"])
+        check = tasks[stop + 1]
+        self.assertEqual(check["ansible.builtin.script"], "maas-dns-guard.py blocked")
+        self.assertNotIn("failed_when", check)
+        self.assertNotIn("ignore_errors", check)
+        self.assertEqual(tasks[stop + 3]["ansible.builtin.copy"]["dest"], str(guard.GUARD))
+        self.assertFalse(any(t.get("ansible.builtin.script") == check["ansible.builtin.script"]
+                             for t in self.startup_tasks(False)))
+        supervisor = (f"LoadState=loaded\nActiveState=inactive\nMainPID=0\nNeedDaemonReload=no\n"
+                      f"DropInPaths={inhibitor} {guard.OVERRIDE} zz-stale.conf\n"
+                      f"Requires={' '.join(requires)}\nExecStartPre=")
+        missing = "LoadState=not-found\nActiveState=inactive"
+        with patch.object(guard, "output", side_effect=[supervisor, missing, supervisor]) as show:
+            guard.blocked()
+            self.assertIn(target, show.call_args_list[1].args)
+            with self.assertRaisesRegex(RuntimeError, "requires guard attachment"):
+                guard.loaded(guard.properties())
+        for before, after in ((target, target + ".other"), (str(inhibitor), ""), ("Reload=no", "Reload=yes"),
+                              ("inactive", "active"), ("MainPID=0", "MainPID=97"), ("loaded", "error"),
+                              ("not-found", "loaded"), ("not-found", "masked")):
+            with self.subTest(before=before, after=after), patch.object(
+                guard, "output", side_effect=[supervisor.replace(before, after), missing.replace(before, after)]
+            ), self.assertRaises(RuntimeError):
+                guard.blocked()
+
 
 class GuardTests(unittest.TestCase):
     def setUp(self):

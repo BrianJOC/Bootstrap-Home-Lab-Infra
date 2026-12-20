@@ -80,9 +80,14 @@
   changed_when: false
   failed_when: false
 
+- name: Confirm a missing snap has no existing supervisor before using fresh installation
+  ansible.builtin.command: systemctl show -p LoadState --value snap.maas.supervisor.service
+  register: maas_supervisor_load
+  changed_when: false
+
 - name: Set maas_already_installed fact
   ansible.builtin.set_fact:
-    maas_already_installed: "{{ maas_snap_check.rc == 0 }}"
+    maas_already_installed: "{{ maas_snap_check.rc == 0 or maas_supervisor_load.stdout != 'not-found' }}"
 
 - name: Reserve DNS for Technitium and install MAAS under the startup inhibitor
   ansible.builtin.include_tasks: dns.yml

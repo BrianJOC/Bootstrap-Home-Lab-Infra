@@ -16,6 +16,7 @@ import subprocess
 import sys
 
 UNIT = "snap.maas.supervisor.service"
+BLOCKER = "maas-dns-repair-blocked.target"
 GUARD = Path("/usr/local/sbin/maas-dns-guard")
 READY = Path("/usr/local/sbin/maas-dns-ready")
 OVERRIDE = Path("/etc/systemd/system") / (UNIT + ".d") / "technitium.conf"
@@ -201,6 +202,21 @@ def preinstall():
                         f"review conflicting MAAS startup drop-in before installation: {path}")
 
 
+def blocked():
+    # Unit dependencies survive later condition and pre-start resets. Never
+    # create this target. A required missing unit prevents the start transaction.
+    unit = properties()
+    inhibitor = OVERRIDE.with_name("inhibit.conf")
+    require(unit.get("LoadState") == "loaded" and unit.get("NeedDaemonReload") == "no" and
+            unit.get("ActiveState") == "inactive" and unit.get("MainPID") == "0" and
+            str(inhibitor) in unit.get("DropInPaths", "").split() and
+            BLOCKER in unit.get("Requires", "").split(),
+            "cannot confirm stopped MAAS supervisor and loaded repair inhibitor")
+    target = output("systemctl", "show", "-p", "LoadState,ActiveState", BLOCKER)
+    require(set(target.splitlines()) == {"LoadState=not-found", "ActiveState=inactive"},
+            f"review unexpected systemd unit {BLOCKER} before MAAS repair")
+
+
 def loaded(unit):
     # Check the effective unit after all drop-ins. A later reset can remove,
     # reorder or make either of the two mandatory prerequisites optional.
@@ -225,7 +241,7 @@ def running(unit, receipt):
 
 
 def properties():
-    names = "ActiveState,MainPID,NeedDaemonReload,InvocationID,ControlGroup,DropInPaths,ExecStartPre"
+    names = "LoadState,ActiveState,MainPID,NeedDaemonReload,InvocationID,ControlGroup,DropInPaths,ExecStartPre,Requires"
     values = {}
     for line in output("systemctl", "show", "-p", names, UNIT).splitlines():
         key, value = line.split("=", 1)
@@ -338,7 +354,8 @@ if __name__ == "__main__":
         elif action == "loaded":
             loaded(properties())
         else:
-            {"attach": attach, "preinstall": preinstall, "probe": probe, "listeners": listeners, "answers": answers,
+            {"attach": attach, "blocked": blocked, "preinstall": preinstall,
+             "probe": probe, "listeners": listeners, "answers": answers,
              "verify": verify, "health": health}[action](*args)
     except (IndexError, TypeError, AttributeError, KeyError, ValueError):
         sys.exit("MAAS DNS guard: invalid input or probe response")

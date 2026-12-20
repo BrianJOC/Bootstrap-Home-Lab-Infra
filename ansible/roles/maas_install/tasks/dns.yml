@@ -20,7 +20,9 @@
       failed_when: maas_dns_state.rc not in [0, 1]
 
     - name: Protect a fresh installation or repair an absent or stale MAAS guard
-      when: not maas_already_installed or maas_dns_state.rc != 0
+      when: >-
+        not maas_already_installed or maas_dns_state.rc != 0 or
+        (maas_snap_check is defined and maas_snap_check.rc != 0)
       block:
         - name: Create MAAS supervisor override directory
           ansible.builtin.file:
@@ -39,12 +41,26 @@
             content: |
               [Unit]
               ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+              {% if maas_already_installed %}
+              Requires=maas-dns-repair-blocked.target
+              {% endif %}
 
         - name: Load the inhibitor and stop the old MAAS supervisor
           ansible.builtin.systemd_service:
             name: snap.maas.supervisor.service
             daemon_reload: true
             state: stopped
+          when: maas_already_installed
+
+        - name: Verify the stopped supervisor requires the absent repair target
+          ansible.builtin.script: maas-dns-guard.py blocked
+          changed_when: false
+          when: maas_already_installed
+
+        - name: Keep an existing supervisor blocked if snap inventory failed
+          ansible.builtin.assert:
+            that: maas_snap_check is not defined or maas_snap_check.rc == 0
+            fail_msg: Review snap list maas and the existing supervisor before retrying repair.
           when: maas_already_installed
 
         - name: Install MAAS DNS guard

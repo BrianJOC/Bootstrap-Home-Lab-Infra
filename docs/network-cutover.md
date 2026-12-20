@@ -98,6 +98,31 @@ fails, leave the inhibitor in place. Review the reported drop-in and resolve
 the conflict before retrying Stage 7. The role checks that systemd loaded both
 mandatory pre-start commands in order before releasing the inhibitor.
 
+For an installed supervisor, repair also adds a hard dependency on the
+intentionally absent `maas-dns-repair-blocked.target` in `inhibit.conf`.
+The role stops MAAS and verifies the loaded dependency and absent target
+before replacing either helper. A later drop-in can clear both
+`ConditionPathExists=` and `ExecStartPre=`. The dependency still blocks
+explicit starts and boot. If snap inventory fails while the unit exists,
+repair stops with the block in place.
+
+On refusal, leave `inhibit.conf` in place and never create the missing
+target. Review `snap list maas` and `systemctl cat snap.maas.supervisor.service`,
+including later drop-ins. During blocked repair, expect `ActiveState=inactive`,
+`MainPID=0`, the target in `Requires` and `LoadState=not-found` for the target.
+
+```sh
+systemctl show -p ActiveState,MainPID,Requires,DropInPaths,ExecStartPre snap.maas.supervisor.service
+systemctl show -p LoadState maas-dns-repair-blocked.target
+sudo ss -lntup 'sport = :53'
+```
+
+Resolve conflicting overrides with their owner and restore Technitium.
+Rerun Stage 7 or, after handoff, day-two host reconciliation. Only let
+reconciliation release the block once systemd requires guard attachment
+followed by Technitium readiness. Repeat the run and check that the
+supervisor invocation ID stays unchanged.
+
 For an authorized check on the controller, substitute the configured server
 address and domain. Expect `healthy` and exit zero.
 
