@@ -199,6 +199,9 @@ class GuardTests(unittest.TestCase):
              patch.object(Path, "read_text", return_value=""), patch.object(guard, "proxy_matches", return_value=True):
             output.side_effect = [info, good, good]
             guard.listeners()
+            output.side_effect = [info, "private-fixture"]
+            with self.assertRaisesRegex(RuntimeError, "^invalid tcp listener response$"):
+                guard.listeners()
             for tcp, udp in ((good, v4), (v6, good), (good.replace("docker-proxy", "named"), good)):
                 output.side_effect = [info, tcp, udp]
                 with self.assertRaises(RuntimeError):
@@ -206,6 +209,14 @@ class GuardTests(unittest.TestCase):
             output.side_effect = [info, good, good]
             with patch.object(guard, "proxy_matches", return_value=False), self.assertRaises(RuntimeError):
                 guard.listeners()
+
+    def test_bad_status_line_does_not_disclose_response(self):
+        with patch.object(guard.http.client, "HTTPConnection") as connection:
+            client = connection.return_value
+            client.getresponse.side_effect = guard.http.client.BadStatusLine("private-fixture")
+            with self.assertRaisesRegex(RuntimeError, "^invalid MAAS API response$"):
+                guard.api(5240)
+            client.close.assert_called_once()
 
     def test_rack_and_tftp_have_independent_checks(self):
         with patch.object(guard.subprocess, "run") as status:

@@ -228,7 +228,9 @@ def proxy_matches(command, proto, host, ips):
 
 
 def listeners():
-    info = json.loads(output("docker", "inspect", "--type", "container", "technitium"))[0]
+    records = json.loads(output("docker", "inspect", "--type", "container", "technitium"))
+    require(isinstance(records, list) and len(records) == 1, "expected one Technitium container")
+    info = records[0]
     require(info["State"]["Running"], "Technitium is stopped")
     networks = info["NetworkSettings"]["Networks"].values()
     ips = {n[k] for n in networks for k in ("IPAddress", "GlobalIPv6Address") if n.get(k)}
@@ -238,9 +240,11 @@ def listeners():
         if ipv6():
             missing["[::]:53"] = "::"
         for row in rows:
-            address = row.split()[3]
+            fields = row.split()
+            require(len(fields) >= 4, f"invalid {proto} listener response")
+            address = fields[3]
             pids = re.findall(r'\("docker-proxy",pid=(\d+),', row)
-            require(address in missing and len(pids) == 1, f"unexpected {proto} listener on {address}")
+            require(address in missing and len(pids) == 1, f"unexpected {proto} listener on port 53")
             command = Path(f"/proc/{pids[0]}/cmdline").read_text().split("\0")
             require(proxy_matches(command, proto, missing.pop(address), ips),
                     f"{proto} {address} does not forward to Technitium")
@@ -260,6 +264,8 @@ def api(port):
         client.request("GET", "/MAAS/api/2.0/version/")
         status = client.getresponse().status
         require(status == 200, f"MAAS API returned HTTP {status}")
+    except http.client.HTTPException:
+        raise RuntimeError("invalid MAAS API response") from None
     finally:
         client.close()
 
@@ -314,5 +320,7 @@ if __name__ == "__main__":
         else:
             {"attach": attach, "probe": probe, "listeners": listeners, "answers": answers,
              "verify": verify, "health": health}[action](*args)
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
+    except (IndexError, TypeError, AttributeError, KeyError, ValueError):
+        sys.exit("MAAS DNS guard: invalid input or probe response")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f"MAAS DNS guard: {error}")
