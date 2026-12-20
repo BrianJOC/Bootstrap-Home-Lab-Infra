@@ -79,6 +79,12 @@ func (f *maasProviderFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 	case path == "version/":
 		fmt.Fprint(w, `{"version":"3.6.0","capabilities":[]}`)
+	case path == "boot-resources/" && op != "":
+		if r.Method != "GET" || op != "is_importing" || !strings.HasPrefix(r.Header.Get("Authorization"), "OAuth ") {
+			http.Error(w, "invalid status request", 400)
+			return
+		}
+		fmt.Fprint(w, f.responses[importStatus])
 	case f.responses[path] != "":
 		fmt.Fprint(w, f.responses[path])
 	default:
@@ -197,7 +203,7 @@ func TestMAASProviderAllocation(t *testing.T) {
 		})
 		t.Run("loopback", func(t *testing.T) {
 			f := newMAASProviderFixture(t)
-			check := func(count int) {
+			check := func(count int) []resourceChange {
 				t.Helper()
 				changes := f.plan(t)
 				if len(changes) != count {
@@ -206,12 +212,27 @@ func TestMAASProviderAllocation(t *testing.T) {
 				if err := f.checkMachines(t.Context(), changes); err != nil {
 					t.Fatal(err)
 				}
+				return changes
 			}
 			f.node(t, rendered)
 			check(1)
 			f.tf(t, false, "apply", "-no-color", "save")
 			f.node(t, strings.Replace(rendered, "deploy: false", "deploy: true", 1)+"system_id: pilot1\n")
-			check(2)
+			changes := check(2)
+			f.mu.Lock()
+			f.responses[importStatus] = "true"
+			f.mu.Unlock()
+			err := f.checkMachines(t.Context(), changes)
+			f.mu.Lock()
+			t.Logf("import active: allocations=%v deployments=%v", f.allocations, f.deployments)
+			if err == nil || !strings.Contains(err.Error(), "import") || len(f.allocations) != 0 || len(f.deployments) != 0 {
+				t.Fatal("expected refusal during import before allocation")
+			}
+			f.responses[importStatus] = "false"
+			f.mu.Unlock()
+			if err := f.checkMachines(t.Context(), changes); err != nil {
+				t.Fatal(err)
+			}
 			f.mu.Lock()
 			f.changed = true
 			f.mu.Unlock()

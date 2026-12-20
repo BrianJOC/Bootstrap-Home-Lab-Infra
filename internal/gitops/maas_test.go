@@ -15,7 +15,7 @@ import (
 type maasResponses map[string]string
 
 func (m maasResponses) RoundTrip(req *http.Request) (*http.Response, error) {
-	body, ok := m[strings.TrimPrefix(req.URL.Path, "/MAAS/api/2.0/")]
+	body, ok := m[strings.TrimPrefix(req.URL.RequestURI(), "/MAAS/api/2.0/")]
 	code := 200
 	header := http.Header{}
 	if !ok || req.Method != "GET" || req.URL.Host != "127.0.0.1:5240" || !strings.HasPrefix(req.Header.Get("Authorization"), "OAuth ") {
@@ -43,6 +43,7 @@ const (
 	registerYaml = nodeYaml + "deploy: false\n"
 	found        = `{"hostname":"node","system_id":"pilot1","status_name":"Ready","architecture":"amd64/generic","boot_interface":{"mac_address":"52:54:00:ab:cd:01"},"interface_set":[{"mac_address":"52:54:00:ab:cd:01"}]}`
 	inventory    = "[" + found + "]"
+	importStatus = "boot-resources/?op=is_importing"
 	detail       = `{"id":16,"name":"ubuntu/noble","architecture":"amd64/ga-24.04","sets":{"a":{"complete":true}}}`
 )
 
@@ -62,6 +63,7 @@ func maasFixture(t *testing.T, project string) (*Runner, maasResponses) {
 		"account/prefs/sshkeys/": `[{"key":"` + expected + ` lab"}]`,
 		"boot-resources/":        `[{"id":16,"name":"ubuntu/noble","architecture":"amd64/ga-24.04"}]`,
 		"boot-resources/16/":     detail,
+		importStatus:             "false",
 	}
 	return &Runner{Project: project, HTTP: &http.Client{Transport: responses}, credentials: map[string]string{"maas_api_key": "a:b:c"}, platform: Platform{Roots: []Root{{State: "bootstrap-maas", Variables: "vars.json"}}}}, responses
 }
@@ -71,6 +73,13 @@ func TestMAASPreflight(t *testing.T) {
 	managed := `{"id":"pilot1",` + legacyParams + `}`
 	legacy := node + `,{` + instanceKey + `,"change":{"actions":["no-op"],"before":` + managed + `,"after":` + managed + `}}`
 	for _, tc := range []struct{ name, plan, yaml, path, value, want string }{
+		{"active import", install, deployYaml, importStatus, "true", "import"},
+		{"unknown import", install, deployYaml, importStatus, "null", "import"},
+		{"bad import", install, deployYaml, importStatus, `"false"`, "import"},
+		{"trailing data", install, deployYaml, importStatus, "false true", "import"},
+		{"redirect import", install, deployYaml, importStatus, "redirect", "import"},
+		{"legacy image", strings.ReplaceAll(legacy, "noble", "jammy"), strings.Replace(nodeYaml, "noble", "jammy", 1) + "deploy: true\n", importStatus, "true", ""},
+		{"wrong image architecture", install, deployYaml, "boot-resources/", `[{"id":16,"name":"ubuntu/noble","architecture":"arm64/ga-24.04"}]`, "complete"},
 		{"ready", install, deployYaml, "", "", ""},
 		{"no-op", node, registerYaml, "machines/", "null", ""},
 		{"overlap", registration, registerYaml, "machines/", inventory, "import"},
@@ -138,14 +147,53 @@ func TestMAASPreflight(t *testing.T) {
 	}
 }
 
+func TestMAASImageSelection(t *testing.T) {
+	second := strings.Replace(detail, "16", "17", 1)
+	for _, tc := range []struct{ name, series, status, image, want string }{
+		{"other release with matching image", "jammy", "false", second, "Noble"},
+		{"missing import status", "noble", "", second, "import"},
+		{"second image incomplete", "noble", "false", strings.Replace(second, "true", "false", 1), "complete"},
+		{"both images complete", "noble", "false", second, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, responses := maasFixture(t, t.TempDir())
+			series := strings.NewReplacer("noble", tc.series)
+			if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(series.Replace(deployYaml)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var plan []resourceChange
+			if err := json.Unmarshal([]byte("["+series.Replace(install)+"]"), &plan); err != nil {
+				t.Fatal(err)
+			}
+			responses["boot-resources/"] = series.Replace("[" + detail + "," + second + "]")
+			responses["boot-resources/16/"] = series.Replace(detail)
+			responses["boot-resources/17/"] = series.Replace(tc.image)
+			if tc.status == "" {
+				delete(responses, importStatus)
+			} else {
+				responses[importStatus] = tc.status
+			}
+			err := r.checkMachines(t.Context(), plan)
+			if (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
+				t.Fatalf("wanted %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
 type driftExecutor struct {
 	fixtureExecutor
-	responses maasResponses
+	responses     maasResponses
+	importStarted bool
 }
 
 func (d *driftExecutor) Run(ctx context.Context, dir string, args []string, env map[string]string, input io.Reader) ([]byte, error) {
 	if args[0] == "sudo" {
-		d.responses["machines/"] = "[]"
+		if d.importStarted {
+			d.responses[importStatus] = "true"
+		} else {
+			d.responses["machines/"] = "[]"
+		}
 	}
 	if args[1] == "show" {
 		return []byte(`{"resource_changes":[` + install + `]}`), nil
@@ -163,6 +211,20 @@ func TestMAASRecheck(t *testing.T) {
 	root := Root{State: "maas-machines", Directory: "terraform"}
 	if err := r.terraform(t.Context(), "apply", root, nil); err == nil || !strings.Contains(err.Error(), "Ready") || d.applied[root.State] || responses["machines/"] != "[]" {
 		t.Fatalf("drift passed or guard missed: %v %v", err, d.calls)
+	}
+}
+
+func TestMAASImportRecheck(t *testing.T) {
+	r, responses := maasFixture(t, t.TempDir())
+	if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(deployYaml), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d := &driftExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, responses: responses, importStarted: true}
+	r.work, r.Output, r.Executor = t.TempDir(), io.Discard, d
+	root := Root{State: "maas-machines", Directory: "terraform"}
+	err := r.terraform(t.Context(), "apply", root, nil)
+	if err == nil || !strings.Contains(err.Error(), "pre-apply") || !strings.Contains(err.Error(), "import") || d.applied[root.State] || responses[importStatus] != "true" {
+		t.Fatalf("import drift passed or guard missed: %v %v", err, d.calls)
 	}
 }
 

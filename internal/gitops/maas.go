@@ -44,10 +44,11 @@ func (r *Runner) maasRead(ctx context.Context, path string, dest any) error {
 	if len(parts) != 3 || slices.Contains(parts, "") {
 		return fmt.Errorf("invalid MAAS credential format")
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", localMAAS+"/api/2.0/"+path+"/", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", localMAAS+"/api/2.0/"+path, nil)
 	if err != nil {
 		return err
 	}
+	req.URL.Path += "/"
 	req.Header.Set("Authorization", fmt.Sprintf(`OAuth oauth_version="1.0", oauth_signature_method="PLAINTEXT", oauth_consumer_key="%s", oauth_token="%s", oauth_signature="%%26%s", oauth_nonce="%s", oauth_timestamp="%d"`, url.QueryEscape(parts[0]), url.QueryEscape(parts[1]), url.QueryEscape(parts[2]), rand.Text(), time.Now().Unix()))
 	client := http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if r.HTTP != nil && r.HTTP.Transport != nil {
@@ -71,7 +72,6 @@ type machineIdentity struct {
 	MAC          string `json:"pxe_mac_address"`
 	Architecture string
 	ID           string
-	series       string
 }
 
 type reviewedNode struct {
@@ -246,7 +246,9 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 				return err
 			}
 			if instance.Change.Actions[0] == "create" {
-				m.series = n.Series
+				if n.Series != "noble" {
+					return fmt.Errorf("new deployments require Ubuntu Noble GA")
+				}
 				installs = append(installs, m)
 			}
 		}
@@ -370,11 +372,10 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 		return err
 	}
 	for _, m := range installs {
-		series := m.series
 		arch, _, _ := strings.Cut(m.Architecture, "/")
 		complete := false
 		for _, image := range images {
-			if image.Name != "ubuntu/"+series || !strings.HasPrefix(image.Architecture, arch+"/") || series == "noble" && image.Architecture != arch+"/ga-24.04" {
+			if image.Name != "ubuntu/noble" || image.Architecture != arch+"/ga-24.04" {
 				continue
 			}
 			if image.ID <= 0 {
@@ -398,8 +399,16 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 			complete = true
 		}
 		if !complete {
-			return fmt.Errorf("wait for a complete Ubuntu %s image for %s", series, arch)
+			return fmt.Errorf("wait for a complete Ubuntu Noble GA image for %s", arch)
 		}
+	}
+	// MAAS may still serve a previous complete set during a new import.
+	var importing *bool
+	if err := r.maasRead(ctx, "boot-resources?op=is_importing", &importing); err != nil {
+		return err
+	}
+	if importing == nil || *importing {
+		return fmt.Errorf("MAAS image import status unknown or active")
 	}
 	return nil
 }
