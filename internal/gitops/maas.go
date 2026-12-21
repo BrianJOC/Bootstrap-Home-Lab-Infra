@@ -271,7 +271,19 @@ func (r *Runner) checkMachines(ctx context.Context, changes []resourceChange) er
 }
 
 type maasNIC struct {
-	MAC string `json:"mac_address"`
+	ID       int
+	Type     string
+	SystemID string `json:"system_id"`
+	MAC      string `json:"mac_address"`
+}
+
+func (nic *maasNIC) normalize(machineID string) bool {
+	mac, err := net.ParseMAC(nic.MAC)
+	if err != nil || len(mac) != 6 || nic.ID <= 0 || nic.SystemID != "" && nic.SystemID != machineID {
+		return false
+	}
+	nic.MAC = mac.String()
+	return true
 }
 
 type inventoryCheck struct {
@@ -283,15 +295,37 @@ type inventoryMachine struct {
 	Hostname, Architecture string
 	ID                     string    `json:"system_id"`
 	Status                 string    `json:"status_name"`
-	Boot                   maasNIC   `json:"boot_interface"`
+	Boot                   *maasNIC  `json:"boot_interface"`
 	Interfaces             []maasNIC `json:"interface_set"`
 }
 
 func (actual inventoryMachine) overlaps(m machineIdentity) bool {
 	return actual.ID == m.ID || strings.EqualFold(actual.Hostname, m.Hostname) ||
-		strings.EqualFold(actual.Boot.MAC, m.MAC) || slices.ContainsFunc(actual.Interfaces, func(nic maasNIC) bool {
-		return strings.EqualFold(nic.MAC, m.MAC)
-	})
+		actual.Boot != nil && strings.EqualFold(actual.Boot.MAC, m.MAC) ||
+		slices.ContainsFunc(actual.Interfaces, func(nic maasNIC) bool {
+			return strings.EqualFold(nic.MAC, m.MAC)
+		})
+}
+
+// boot_interface references one physical row. Virtual links on this machine
+// can inherit its MAC, but never substitute for the boot interface.
+func (actual inventoryMachine) hasPhysicalBoot(mac string) bool {
+	boot := actual.Boot
+	if boot == nil || boot.Type != "physical" || !strings.EqualFold(boot.MAC, mac) {
+		return false
+	}
+	found := false
+	for _, nic := range actual.Interfaces {
+		if nic.ID == boot.ID {
+			if found || nic.Type != "physical" || nic.MAC != boot.MAC {
+				return false
+			}
+			found = true
+		} else if nic.MAC == boot.MAC && nic.Type != "vlan" && nic.Type != "bond" && nic.Type != "bridge" {
+			return false
+		}
+	}
+	return found
 }
 
 // Read once for the whole plan, and again on the pre-apply pass.
@@ -304,9 +338,16 @@ func (r *Runner) verifyInventory(ctx context.Context, checks []inventoryCheck) e
 		return fmt.Errorf("invalid MAAS inventory")
 	}
 	for _, actual := range inventory {
-		if actual.Hostname == "" || actual.ID == "" || actual.Interfaces == nil ||
-			slices.ContainsFunc(actual.Interfaces, func(nic maasNIC) bool { return nic.MAC == "" }) {
+		if actual.Hostname == "" || actual.ID == "" || len(actual.Interfaces) == 0 {
 			return fmt.Errorf("incomplete MAAS inventory")
+		}
+		if actual.Boot != nil && !actual.Boot.normalize(actual.ID) {
+			return fmt.Errorf("invalid MAAS boot interface identity or MAC")
+		}
+		for i := range actual.Interfaces {
+			if !actual.Interfaces[i].normalize(actual.ID) {
+				return fmt.Errorf("invalid MAAS interface identity or MAC")
+			}
 		}
 	}
 	for _, check := range checks {
@@ -325,9 +366,9 @@ func (r *Runner) verifyInventory(ctx context.Context, checks []inventoryCheck) e
 			match = &inventory[i]
 		}
 		if m.ID != "" && (match == nil || match.ID != m.ID || match.Hostname != m.Hostname ||
-			match.Architecture != m.Architecture || !strings.EqualFold(match.Boot.MAC, m.MAC) ||
+			match.Architecture != m.Architecture || !match.hasPhysicalBoot(m.MAC) ||
 			!slices.Contains(check.statuses, match.Status)) {
-			return fmt.Errorf("%s must be %s and match the planned MAAS ID, architecture and boot MAC", m.Hostname, strings.Join(check.statuses, " or "))
+			return fmt.Errorf("%s must be %s and match the planned MAAS ID, architecture and unique physical boot MAC", m.Hostname, strings.Join(check.statuses, " or "))
 		}
 	}
 	return nil

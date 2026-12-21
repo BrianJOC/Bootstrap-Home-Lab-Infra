@@ -34,7 +34,7 @@ func (f *maasProviderFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	path := strings.TrimPrefix(r.URL.Path, "/MAAS/api/2.0/")
 	r.ParseMultipartForm(1 << 20)
 	op := r.FormValue("op")
-	machine := `{"resource_uri":"/MAAS/api/2.0/machines/pilot1/","system_id":"pilot1","hostname":"node","architecture":"amd64/generic","status":4,"status_name":"Ready","boot_interface":{"id":1,"mac_address":"52:54:00:ab:cd:01"},"interface_set":[{"id":1,"mac_address":"52:54:00:ab:cd:01"}],"power_type":"manual","fqdn":"node.maas","zone":{"name":"default"},"domain":{"name":"maas"},"pool":{"name":"default"}}`
+	machine := `{"resource_uri":"/MAAS/api/2.0/machines/pilot1/","system_id":"pilot1","hostname":"node","architecture":"amd64/generic","status":4,"status_name":"Ready","boot_interface":` + pxeNIC + `,"interface_set":[` + pxeNIC + `],"power_type":"manual","fqdn":"node.maas","zone":{"name":"default"},"domain":{"name":"maas"},"pool":{"name":"default"}}`
 	allocated := strings.ReplaceAll(strings.ReplaceAll(machine, "Ready", "Allocated"), `"status":4`, `"status":10`)
 	deployed := strings.ReplaceAll(strings.ReplaceAll(machine, "Ready", "Deployed"), `"status":4`, `"status":6`)
 	alternate := strings.ReplaceAll(strings.ReplaceAll(machine, "pilot1", "other2"), "cd:01", "cd:02")

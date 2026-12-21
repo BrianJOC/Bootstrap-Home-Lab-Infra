@@ -41,7 +41,8 @@ const (
 	nodeYaml     = "hostname: node\narchitecture: amd64/generic\npxe_mac_address: 52:54:00:ab:cd:01\ndistro_series: noble\n"
 	deployYaml   = nodeYaml + "deploy: true\nsystem_id: pilot1\n"
 	registerYaml = nodeYaml + "deploy: false\n"
-	found        = `{"hostname":"node","system_id":"pilot1","status_name":"Ready","architecture":"amd64/generic","boot_interface":{"mac_address":"52:54:00:ab:cd:01"},"interface_set":[{"mac_address":"52:54:00:ab:cd:01"}]}`
+	pxeNIC       = `{"id":1,"type":"physical","mac_address":"52:54:00:ab:cd:01"}`
+	found        = `{"hostname":"node","system_id":"pilot1","status_name":"Ready","architecture":"amd64/generic","boot_interface":` + pxeNIC + `,"interface_set":[` + pxeNIC + `]}`
 	inventory    = "[" + found + "]"
 	importStatus = "boot-resources/?op=is_importing"
 	detail       = `{"id":16,"name":"ubuntu/noble","architecture":"amd64/ga-24.04","sets":{"a":{"complete":true}}}`
