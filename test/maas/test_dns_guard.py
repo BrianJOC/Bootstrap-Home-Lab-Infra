@@ -350,6 +350,9 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(check["ansible.builtin.script"], "maas-dns-guard.py blocked")
         self.assertNotIn("failed_when", check)
         self.assertNotIn("ignore_errors", check)
+        changed = jinja2.Environment(undefined=jinja2.StrictUndefined).compile_expression(check["changed_when"])
+        self.assertTrue(changed(**{check["register"]: {"stdout": "reset-failed\r\n"}}))
+        self.assertFalse(changed(**{check["register"]: {"stdout": ""}}))
         self.assertEqual(tasks[stop + 3]["ansible.builtin.copy"]["dest"], str(guard.GUARD))
         self.assertFalse(any(t.get("ansible.builtin.script") == check["ansible.builtin.script"]
                              for t in self.startup_tasks(False)))
@@ -374,6 +377,73 @@ class WiringTests(unittest.TestCase):
 class GuardTests(unittest.TestCase):
     def setUp(self):
         SPEC.loader.exec_module(guard)
+
+    def test_failed_supervisor_repair_requires_verified_inhibitor(self):
+        inhibitor = guard.OVERRIDE.with_name("inhibit.conf")
+        failed = {"LoadState": "loaded", "ActiveState": "failed", "MainPID": "0",
+                  "NeedDaemonReload": "no", "DropInPaths": str(inhibitor), "Requires": guard.BLOCKER}
+        missing = "LoadState=not-found\nActiveState=inactive"
+        reset = ("systemctl", "reset-failed", guard.UNIT)
+        for change in ({"ActiveState": "active"}, {"ActiveState": "deactivating"}, {"MainPID": "97"},
+                       {"LoadState": "error"}, {"NeedDaemonReload": "yes"}, {"DropInPaths": ""},
+                       {"Requires": ""}):
+            with self.subTest(change=change), patch.object(guard, "properties", return_value=failed | change), \
+                 patch.object(guard, "output", return_value=missing) as command:
+                with self.assertRaises(RuntimeError):
+                    guard.blocked()
+                self.assertNotIn(reset, [call.args for call in command.call_args_list])
+        with patch.object(guard, "properties", return_value=failed), \
+             patch.object(guard, "output", return_value="LoadState=loaded\nActiveState=inactive") as command:
+            with self.assertRaises(RuntimeError):
+                guard.blocked()
+            self.assertEqual(command.call_count, 1)
+            self.assertIn(guard.BLOCKER, command.call_args.args)
+
+    def test_failed_supervisor_interrupted_repair_rechecks_state(self):
+        failed = (f"LoadState=loaded\nActiveState=failed\nMainPID=0\nNeedDaemonReload=no\n"
+                  f"DropInPaths={guard.OVERRIDE.with_name('inhibit.conf')}\nRequires={guard.BLOCKER}")
+        inactive = failed.replace("ActiveState=failed", "ActiveState=inactive")
+        missing = "LoadState=not-found\nActiveState=inactive"
+        reset = ("systemctl", "reset-failed", guard.UNIT)
+        with patch.object(guard, "output") as command, patch("builtins.print") as report:
+            command.side_effect = [failed, missing, "", subprocess.TimeoutExpired("systemctl", 10)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                guard.blocked()
+            self.assertEqual(command.call_args_list[2].args, reset)
+            for state, target in ((failed, missing), (inactive.replace("MainPID=0", "MainPID=1"), missing),
+                                  (inactive.replace(guard.BLOCKER, ""), missing),
+                                  (inactive, missing.replace("not-found", "loaded"))):
+                command.side_effect = [failed, missing, "", state, target]
+                with self.subTest(state=state, target=target), self.assertRaises(RuntimeError):
+                    guard.blocked()
+            report.assert_not_called()
+            command.reset_mock()
+            command.side_effect = [failed, missing, "", inactive, missing, inactive, missing]
+            guard.blocked()
+            report.assert_called_once_with("reset-failed")
+            guard.blocked()
+            report.assert_called_once_with("reset-failed")
+            self.assertEqual([call.args[-1] for call in command.call_args_list],
+                             [guard.UNIT, guard.BLOCKER, guard.UNIT, guard.UNIT, guard.BLOCKER,
+                              guard.UNIT, guard.BLOCKER])
+            self.assertEqual(command.call_args_list[2].args, reset)
+
+    def test_bpf_attributes_have_zero_padded_storage(self):
+        with patch.object(guard.os, "uname") as uname, patch.object(guard.ctypes, "CDLL") as libc:
+            uname.return_value.machine = "aarch64"
+            syscall = libc.return_value.syscall
+            syscall.return_value = 0
+            for command, layout, fields in (
+                (guard.BPF_PROG_LOAD, "IIQQIIQII16sII", (18, 5, 123, 456, 0, 0, 0, 0, 0, b"maas_dns", 0, 8)),
+                (guard.BPF_PROG_ATTACH, "IIII", (10, 11, 8, 0)),
+                (guard.BPF_PROG_QUERY, "IIIIQI", (10, 8, 1, 0, 123, 64)),
+            ):
+                with self.subTest(command=command):
+                    guard.bpf(command, layout, *fields)
+                    number, operation, attr, size = syscall.call_args.args
+                    self.assertEqual((number, operation), (280, command))
+                    self.assertEqual(size, 256)
+                    self.assertEqual(attr.raw, struct.pack("<" + layout, *fields).ljust(size, b"\0"))
 
     def test_inspection_distinguishes_stale_guard_from_probe_failure(self):
         with patch.object(guard, "reviewed") as reviewed, patch.object(guard, "verify") as verify:

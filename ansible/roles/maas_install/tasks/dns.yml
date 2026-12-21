@@ -63,9 +63,10 @@
             state: stopped
           when: maas_already_installed
 
-        - name: Verify the stopped supervisor requires the absent repair target
+        - name: Verify the repair block and clear any stopped supervisor failure
           ansible.builtin.script: maas-dns-guard.py blocked
-          changed_when: false
+          register: maas_dns_block
+          changed_when: maas_dns_block.stdout | default('') | trim == 'reset-failed'
           when: maas_already_installed
 
         - name: Keep an existing supervisor blocked if snap inventory failed

@@ -46,9 +46,10 @@ def require(condition, reason):
 def bpf(command, layout, *fields):
     number = {"aarch64": 280, "x86_64": 321}.get(os.uname().machine)
     require(number and sys.byteorder == "little", "unsupported BPF syscall architecture")
-    attr = ctypes.create_string_buffer(struct.pack("<" + layout, *fields))
+    # Leave zeroed space for kernel output beyond the fields we supply.
+    attr = ctypes.create_string_buffer(struct.pack("<" + layout, *fields), 256)
     libc = ctypes.CDLL(None, use_errno=True)
-    result = libc.syscall(number, command, attr, len(attr) - 1)
+    result = libc.syscall(number, command, attr, len(attr))
     if result < 0:
         error = ctypes.get_errno()
         raise OSError(error, f"BPF command {command}: {os.strerror(error)}")
@@ -202,19 +203,28 @@ def preinstall():
                         f"review conflicting MAAS startup drop-in before installation: {path}")
 
 
-def blocked():
+def inhibited_state():
     # Unit dependencies survive later condition and pre-start resets. Never
     # create this target. A required missing unit prevents the start transaction.
     unit = properties()
     inhibitor = OVERRIDE.with_name("inhibit.conf")
     require(unit.get("LoadState") == "loaded" and unit.get("NeedDaemonReload") == "no" and
-            unit.get("ActiveState") == "inactive" and unit.get("MainPID") == "0" and
+            unit.get("ActiveState") in ("inactive", "failed") and unit.get("MainPID") == "0" and
             str(inhibitor) in unit.get("DropInPaths", "").split() and
             BLOCKER in unit.get("Requires", "").split(),
             "cannot confirm stopped MAAS supervisor and loaded repair inhibitor")
     target = output("systemctl", "show", "-p", "LoadState,ActiveState", BLOCKER)
     require(set(target.splitlines()) == {"LoadState=not-found", "ActiveState=inactive"},
             f"review unexpected systemd unit {BLOCKER} before MAAS repair")
+    return unit["ActiveState"]
+
+
+def blocked():
+    # A stop can leave a failed unit in that state even with no main PID.
+    if inhibited_state() == "failed":
+        output("systemctl", "reset-failed", UNIT)
+        require(inhibited_state() == "inactive", "MAAS supervisor still failed after reset")
+        print("reset-failed")
 
 
 def loaded(unit):

@@ -92,6 +92,11 @@ def host_tests():
             raise SystemExit(f"No checks found in {module}")
         if module == "test_dns_guard":
             checks = {case.id() for group in cases for case in group}
+            for name in ("failed_supervisor_repair_requires_verified_inhibitor",
+                         "failed_supervisor_interrupted_repair_rechecks_state",
+                         "bpf_attributes_have_zero_padded_storage"):
+                if f"test_dns_guard.GuardTests.test_{name}" not in checks:
+                    raise SystemExit(f"Missing MAAS DNS guard check {name}")
             if "test_dns_guard.WiringTests.test_installed_supervisor_survives_combined_resets" not in checks:
                 raise SystemExit("Missing installed MAAS supervisor combined reset regression")
             for name in ("inspection_failure_blocks_before_refusal", "bootstrap_checks_all_local_addresses"):

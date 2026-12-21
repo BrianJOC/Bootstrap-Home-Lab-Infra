@@ -101,7 +101,11 @@ mandatory pre-start commands in order before releasing the inhibitor.
 For an installed supervisor, repair also adds a hard dependency on the
 intentionally absent `maas-dns-repair-blocked.target` in `inhibit.conf`.
 The role stops MAAS and verifies the loaded dependency and absent target
-before replacing either helper. A later drop-in can clear both
+before replacing either helper. If stopping leaves the supervisor in
+`failed` with `MainPID=0`, the role clears the failure for that unit alone
+under the verified inhibitor. It then verifies the dependency and absent
+target again and requires `inactive` with `MainPID=0` before proceeding.
+A later drop-in can clear both
 `ConditionPathExists=` and `ExecStartPre=`. The dependency still blocks
 explicit starts and boot. If snap inventory or guard inspection fails while
 the unit exists, the role stops MAAS and leaves the block in place. Only an
