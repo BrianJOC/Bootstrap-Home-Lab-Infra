@@ -198,11 +198,17 @@ func (r *Runner) verifyOwnership(ctx context.Context, m maasOwnership) error {
 	if selections == nil {
 		return fmt.Errorf("missing MAAS selections")
 	}
+	seen := make(map[int]bool, len(selections))
 	found := false
 	for _, s := range selections {
 		if s.ID <= 0 || s.OS == "" || s.Release == "" || s.Source != m.source {
 			return fmt.Errorf("invalid MAAS selection")
 		}
+		// A commissioning release must never share the managed selection's ID.
+		if seen[s.ID] {
+			return fmt.Errorf("conflicting MAAS selection IDs")
+		}
+		seen[s.ID] = true
 		if s.OS != "ubuntu" && s.OS != "*" || s.Release != "noble" && s.Release != "*" {
 			continue
 		}

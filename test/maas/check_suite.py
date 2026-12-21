@@ -5,12 +5,15 @@ import unittest
 from pathlib import Path
 
 
+PROVIDER_PACKAGE = "github.com/homelab/bootstrap-home-infra/internal/gitops"
 PROVIDER_CASES = {
     "TestMAASDHCPPlans/omitted",
     "TestMAASDHCPPlans/false",
     "TestMAASDHCPPlans/true",
     "TestMAASDHCPPlans/true/gateway",
     "TestMAASMigrationPlan/bootstrap-maas",
+    "TestMAASMigrationPlan/bootstrap-maas/focal-first",
+    "TestMAASMigrationPlan/bootstrap-maas/noble-first",
     "TestMAASMigrationPlan/key-create",
     "TestMAASMigrationPlan/maas-machines",
     "TestMAASMigrationPlan/protected-pool",
@@ -22,34 +25,61 @@ PROVIDER_CASES = {
 def provider_tests(events):
     required = PROVIDER_CASES.copy()
     failed = False
+    package_passed = False
     for line in events:
         event = json.loads(line)
         if event["Action"] == "output":
             print(event["Output"], end="")
-        if event["Action"] == "pass":
-            required.discard(event.get("Test"))
         if event["Action"] == "fail":
             failed = True
+        if event.get("Package") != PROVIDER_PACKAGE:
+            continue
+        if package_passed:
+            raise SystemExit("Unexpected provider event after package pass")
+        if event["Action"] == "pass":
+            if "Test" in event:
+                required.discard(event["Test"])
+            else:
+                package_passed = True
     if failed:
         raise SystemExit("MAAS provider tests failed")
     if required:
         raise SystemExit("Missing provider checks: " + ", ".join(sorted(required)))
+    if not package_passed:
+        raise SystemExit("Missing MAAS provider package pass")
 
 
 class ProviderSuiteTests(unittest.TestCase):
+    complete = json.dumps({"Action": "pass", "Package": PROVIDER_PACKAGE})
+
     def passed_cases(self, cases):
-        return [json.dumps({"Action": "pass", "Test": name}) for name in cases]
+        return [json.dumps({"Action": "pass", "Package": PROVIDER_PACKAGE, "Test": name}) for name in cases]
+
+    def test_missing_package_result(self):
+        passes = self.passed_cases(PROVIDER_CASES)
+        for end in ([], [json.dumps({"Action": "pass", "Package": "elsewhere"})], [passes[-1]]):
+            with self.subTest(end=end), self.assertRaisesRegex(SystemExit, "package"):
+                provider_tests(passes + end)
+
+    def test_wrong_package_cases(self):
+        passes = [line.replace(PROVIDER_PACKAGE, "elsewhere") for line in self.passed_cases(PROVIDER_CASES)]
+        with self.assertRaisesRegex(SystemExit, "Missing provider checks"):
+            provider_tests(passes + [self.complete])
+
+    def test_premature_package_pass(self):
+        with self.assertRaisesRegex(SystemExit, "after package pass"):
+            provider_tests([self.complete] + self.passed_cases(PROVIDER_CASES))
 
     def test_package_failure_after_passing_subtests(self):
         passes = self.passed_cases(PROVIDER_CASES)
-        provider_tests(passes + [json.dumps({"Action": "pass"})])
+        provider_tests(passes + [self.complete])
         with self.assertRaisesRegex(SystemExit, "failed"):
             provider_tests(passes + [json.dumps({"Action": "fail"})])
 
     def test_missing_protected_pool(self):
         passes = self.passed_cases(PROVIDER_CASES - {"TestMAASMigrationPlan/protected-pool"})
         with self.assertRaisesRegex(SystemExit, "protected-pool"):
-            provider_tests(passes + [json.dumps({"Action": "pass"})])
+            provider_tests(passes + [self.complete])
 
 
 def host_tests():

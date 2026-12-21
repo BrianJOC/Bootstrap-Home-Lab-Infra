@@ -81,6 +81,8 @@ func TestMAASMigrationOwnership(t *testing.T) {
 		{"two sources", "boot-sources/", sources[:len(sources)-1] + "," + sources[1:], key, state, "ambiguous"},
 		{"conflict", selectionPath, "[" + strings.Replace(noble, "amd64", "arm64", 1) + "]", key, state, "conflicting"},
 		{"duplicate", selectionPath, "[" + noble + "," + noble + "]", key, state, "conflicting"},
+		{"duplicate commissioning ID", selectionPath, "[" + focal + "," + focal + "," + noble + "]", key, state, "conflicting"},
+		{"duplicate before creation", selectionPath, "[" + focal + "," + focal + "]", "", nil, "conflicting"},
 		{"wildcard", selectionPath, "[" + strings.Replace(noble, "noble", "*", 1) + "]", key, state, "conflicting"},
 		{"wrong selection ID", selectionPath, "[" + strings.Replace(noble, "17", "18", 1) + "]", key, state, "ownership"},
 		{"omitted", selectionPath, "[" + focal + "]", key, state, "missing"},
@@ -221,6 +223,23 @@ func migrationControllerPlan(t *testing.T, keyAction string, dhcpOn bool) {
 		t.Fatal(err)
 	}
 	t.Log("account key ID 33 verified against saved plan and local state")
+	collision := strings.Replace(focal, `"id":1,`, `"id":17,`, 1)
+	for _, tc := range []struct{ name, first, second string }{
+		{"focal-first", collision, noble},
+		{"noble-first", noble, collision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f.mu.Lock()
+			f.responses[selectionPath] = "[" + tc.first + "," + tc.second + "]"
+			f.mu.Unlock()
+			if err := verifyCopy(state); err == nil || !strings.Contains(err.Error(), "conflicting") {
+				t.Error("bootstrap failed to reject a shared commissioning and deployment selection ID")
+			}
+			if err := f.checkMAASPlan(t.Context(), v, changes); err == nil || !strings.Contains(err.Error(), "conflicting") {
+				t.Error("GitOps failed to reject a shared commissioning and deployment selection ID")
+			}
+		})
+	}
 	f.mu.Lock()
 	f.responses[selectionPath] = "[" + focal + "," + strings.Replace(noble, "amd64", "arm64", 1) + "]"
 	f.mu.Unlock()
