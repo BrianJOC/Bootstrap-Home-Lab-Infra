@@ -232,3 +232,45 @@ image. Allow bootstrap image sync to finish before deploying. Existing
 installations need a reviewed update of the generated project, its variables
 and state. Inventory any existing keys and image selections first.
 Adding a key to MAAS does not install it retroactively on a running OS.
+
+### Before reusing a retired Proxmox host for Ubuntu
+
+There is no automatic role change. Removing a profile or changing a deployment
+flag cannot authorize reuse. Get administrator approval before changing a real
+host. Keep it **Allocated** until the retirement review is complete.
+
+1. **Freeze provisioning.** Follow the [existing controller checks](../../README.md#existing-maas-controllers)
+   to preserve the protected states and record their versions. Compare the
+   chassis, MAAS system ID, physical boot NIC ID and MAC, and OS disk serial
+   and layout against inventory. Stop on any mismatch, uncertain ownership,
+   storage role, extra disk, shared volume, active workload or retained data.
+   Move workloads separately and verify a restore from backup before retiring
+   a host that held data. Preserve a restorable disk copy, archive the profile,
+   detach the installer and confirm shutdown.
+2. **Review release and disk preparation separately.** Check the MAAS release
+   policy for erasure before authorizing release. Any destructive preparation
+   needs separate explicit approval for the single verified disk. A quick erase
+   cannot prove sanitization. Require a completed MAAS release event and
+   shutdown. If PXE stalls or release is interrupted, stop. Inspect the MAAS
+   status, last event, console and disk. Do not repeat release or deploy.
+3. **Inspect the disk before deployment.** Even a Ready machine can still have
+   a Proxmox LVM thin pool. Check both ends of the disk for old signatures and
+   inspect the partition and LVM layout read-only at a trusted console. Stop
+   on conflicting metadata such as `pve/data` or any uncertainty. Refer disk
+   preparation to the administrator. Never rely on Ubuntu to clear the layout.
+4. **Recommission the same record** after verified preparation. Recheck Ready
+   status, hardware tests, all identities above, subnet and sole DHCP authority.
+   Keep the existing node key. If unmanaged, obtain separate approval for
+   adoption by exact ID. Require a no-change `deploy: false` registration
+   plan in the authoritative `maas-machines` state. Review Ubuntu deployment
+   separately and recheck the saved selector against live inventory before
+   apply. Verify the installed system, SSH fingerprint and DNS at the console,
+   then confirm a no-change rerun.
+
+If allocation or installation fails, including a curtin failure clearing
+`/dev/pve/data`, **stop before retrying**. Preserve any allocation, current
+state, MAAS events and installer logs privately. Compare live inventory and
+disk contents with state. A tainted instance can cause a replacement plan.
+Require a separately approved recovery plan. Never clear taint, switch to
+empty state, import or force replacement to bypass the failure. Restoring
+VMs and application data requires a separate, authorized recovery from backup.
