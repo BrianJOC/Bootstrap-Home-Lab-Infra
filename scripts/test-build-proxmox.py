@@ -132,6 +132,34 @@ class MediaTests(unittest.TestCase):
             build.assert_not_called()
             self.assertFalse(self.output.exists())
 
+    def test_incomplete_or_ambiguous_disks_stop_before_build(self):
+        target, = self.machine["blockdevice_set"]
+        invalid = [None, {"serial": target["serial"]}, target | {"type": None},
+                   {"type": "sensitive-marker", "serial": "OTHER"}, {"type": "physical"},
+                   target, target | {"type": "virtual"}]
+        invalid.extend(target | {"serial": value} for value in (None, "", "  ", 123, "DEMO-001 "))
+        other = target | {"serial": "OTHER"}
+        for rows in [[extra] for extra in invalid] + [[other, other]]:
+            for devices in ([*rows, target], [target, *rows]):
+                self.inventory.write_text(json.dumps(self.machine | {"blockdevice_set": devices}))
+                with self.subTest(devices=devices), patch.object(media, "build") as build:
+                    with self.assertRaises(media.ReviewError) as error:
+                        self.invoke()
+                    self.assertNotIn("sensitive-marker", str(error.exception))
+                    self.assertNotIn(target["serial"], str(error.exception))
+                    build.assert_not_called()
+                    self.assertFalse(self.output.exists())
+
+    def test_other_physical_and_virtual_devices_allow_build(self):
+        target, = self.machine["blockdevice_set"]
+        devices = [target, {"type": "physical", "serial": "OTHER"},
+                   {"type": "virtual"}, {"type": "virtual", "serial": None}]
+        for order in (devices, devices[::-1]):
+            self.inventory.write_text(json.dumps(self.machine | {"blockdevice_set": order}))
+            with self.subTest(devices=order), patch.object(media, "build") as build:
+                self.invoke()
+                build.assert_called_once()
+
     def test_missing_inventory_stops_before_build(self):
         with patch.object(media, "build") as build:
             for field in self.machine:

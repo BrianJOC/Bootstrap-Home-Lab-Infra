@@ -63,6 +63,24 @@ def read_object(path):
     return result
 
 
+def check_disks(devices, target):
+    require(isinstance(devices, list), "expected a block device list")
+    physical = set()
+    for device in devices:
+        require(isinstance(device, dict) and device.get("type") in ("physical", "virtual"),
+                "missing or unknown block device type")
+        serial = device.get("serial")
+        if device["type"] == "virtual":
+            require(serial != target, "virtual device shares the reviewed disk serial")
+            continue
+        require(isinstance(serial, str) and serial and serial == serial.strip(),
+                "missing or malformed physical disk serial")
+        require(serial not in physical, "duplicate physical disk serial")
+        physical.add(serial)
+    require(re.fullmatch(r"[A-Za-z0-9_.:-]+", target) and target in physical,
+            "expected one physical disk with the exact reviewed serial")
+
+
 def check(p, machine, network):
     require(re.fullmatch(r"[a-zA-Z0-9-]+", p["system_id"])
             and machine["system_id"] == p["system_id"] and machine["status_name"] == "Allocated"
@@ -77,11 +95,7 @@ def check(p, machine, network):
     nic = machine["boot_interface"]
     require(re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", p["mac"])
             and nic["mac_address"] == p["mac"], "PXE MAC mismatch")
-    serial = p["disk_serial"]
-    require(re.fullmatch(r"[A-Za-z0-9_.:-]+", serial)
-            and sum(d["type"] == "physical" and d["serial"] == serial
-                    for d in machine["blockdevice_set"]) == 1,
-            "expected one physical disk with the exact reviewed serial")
+    check_disks(machine.get("blockdevice_set"), p["disk_serial"])
     ip = ipaddress.IPv4Interface(p["address"])
     gw = ipaddress.IPv4Address(p["gateway"])
     dns = ipaddress.IPv4Address(p["technitium"])
