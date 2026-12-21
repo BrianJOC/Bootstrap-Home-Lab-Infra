@@ -81,6 +81,37 @@ def check_disks(devices, target):
             "expected one physical disk with the exact reviewed serial")
 
 
+def interface_mac(nic, system_id):
+    require(isinstance(nic, dict) and type(nic.get("id")) is int and 0 < nic["id"] <= sys.maxsize
+            and nic.get("type") in ("physical", "vlan", "bond", "bridge")
+            and nic.get("system_id", system_id) == system_id, "invalid MAAS interface identity")
+    mac = nic.get("mac_address")
+    require(isinstance(mac, str) and re.fullmatch(
+        r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|"
+        r"(?:[0-9a-f]{2}-){5}[0-9a-f]{2}|"
+        r"(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}", mac, re.I), "invalid MAAS interface MAC")
+    return re.sub(r"[:.-]", "", mac).lower()
+
+
+def check_boot_interface(machine, target):
+    boot = machine.get("boot_interface")
+    mac = interface_mac(boot, machine["system_id"])
+    require(boot["type"] == "physical" and re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", target)
+            and mac == target.replace(":", ""), "physical PXE MAC mismatch")
+    interfaces = machine.get("interface_set")
+    require(isinstance(interfaces, list), "expected a MAAS interface list")
+    seen = set()
+    owners = []
+    for nic in interfaces:
+        address = interface_mac(nic, machine["system_id"])
+        require(nic["id"] not in seen, "duplicate MAAS interface ID")
+        seen.add(nic["id"])
+        if nic["type"] == "physical" and address == mac:
+            owners.append(nic["id"])
+    require(owners == [boot["id"]], "expected one matching physical MAAS boot interface")
+    return boot
+
+
 def check(p, machine, network):
     require(re.fullmatch(r"[a-zA-Z0-9-]+", p["system_id"])
             and machine["system_id"] == p["system_id"] and machine["status_name"] == "Allocated"
@@ -92,9 +123,7 @@ def check(p, machine, network):
             and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels),
             "FQDN must match the MAAS hostname")
     require(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", p["email"]), "invalid contact address")
-    nic = machine["boot_interface"]
-    require(re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", p["mac"])
-            and nic["mac_address"] == p["mac"], "PXE MAC mismatch")
+    nic = check_boot_interface(machine, p["mac"])
     check_disks(machine.get("blockdevice_set"), p["disk_serial"])
     ip = ipaddress.IPv4Interface(p["address"])
     gw = ipaddress.IPv4Address(p["gateway"])

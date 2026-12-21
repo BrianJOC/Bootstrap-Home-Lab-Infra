@@ -43,9 +43,10 @@ class MediaTests(unittest.TestCase):
         self.machine = {
             "system_id": "abc123", "hostname": "pve01", "architecture": "amd64/generic",
             "commissioning_status_name": "Passed", "status_name": "Allocated",
-            "boot_interface": {"mac_address": "52:54:00:aa:19:02",
+            "boot_interface": {"id": 42, "type": "physical", "mac_address": "52:54:00:aa:19:02",
                                "links": [{"mode": "static", "ip_address": "192.0.2.72",
                                           "subnet": {"cidr": "192.0.2.0/24"}}]},
+            "interface_set": [{"id": 42, "type": "physical", "mac_address": "52:54:00:aa:19:02"}],
             "blockdevice_set": [{"type": "physical", "serial": "DEMO-001"}],
         }
 
@@ -90,6 +91,55 @@ class MediaTests(unittest.TestCase):
             links[1:] = [links[0] | {"ip_address": ip}]
             with self.subTest(ip=ip), self.assertRaises(ValueError):
                 media.check(self.profile, self.machine, self.network)
+
+    def test_physical_boot_allows_inherited_virtual_macs(self):
+        boot = self.machine["boot_interface"] | {"mac_address": "52-54-00-AA-19-02"}
+        primary, = self.machine["interface_set"]
+        rows = [primary | {"mac_address": "5254.00aa.1902", "system_id": "abc123"},
+                primary | {"id": 43, "mac_address": "52:54:00:aa:19:03"}]
+        rows.extend(primary | {"id": i, "type": kind}
+                    for i, kind in enumerate(("vlan", "bridge", "bond"), 44))
+        for order in (rows, rows[::-1]):
+            self.inventory.write_text(json.dumps(self.machine | {"boot_interface": boot, "interface_set": order}))
+            with self.subTest(order=order), patch.object(media, "build") as build:
+                self.invoke()
+                build.assert_called_once()
+                answer = tomllib.loads(build.call_args.args[2])
+                self.assertEqual(answer["network"]["filter"], {"ID_NET_NAME_MAC": "*525400aa1902"})
+
+    def test_invalid_boot_ownership_stops_before_build(self):
+        boot = self.machine["boot_interface"]
+        primary, = self.machine["interface_set"]
+        second = primary | {"id": 43}
+        other = primary | {"mac_address": "52:54:00:aa:19:03"}
+        virtual = second | {"type": "bridge"}
+        cases = [{"boot_interface": None}, {"boot_interface": boot | {"type": "vlan"}},
+                 {"boot_interface": boot | {"system_id": "other"}},
+                 {"boot_interface": boot | {"mac_address": "52:54-00:aa:19:02"}}]
+        cases.extend({"boot_interface": boot | {"id": value}, "interface_set": [primary | {"id": value}]}
+                     for value in (None, True, 0, -1, "42", 42.0, 2**63))
+        cases.extend({"boot_interface": {k: v for k, v in boot.items() if k != field}}
+                     for field in primary)
+        cases.extend({"interface_set": rows} for rows in
+                     (None, {}, [], [second], [virtual], [virtual, other], [primary | {"type": "bridge"}],
+                      [primary | {"system_id": "other"}]))
+        invalid = [None, {}, primary, other, primary | {"type": "vlan"}, second,
+                   second | {"mac_address": "52-54-00-AA-19-02"},
+                   second | {"mac_address": "5254.00aa.1902"},
+                   second | {"type": "unknown"}, virtual | {"system_id": "other"},
+                   virtual | {"mac_address": "sensitive-marker"}, virtual | {"mac_address": None}]
+        invalid.extend(virtual | {"id": value} for value in (None, False, 0, -1, "43", 43.0))
+        invalid.extend({k: v for k, v in virtual.items() if k != field} for field in primary)
+        for row in invalid:
+            cases.extend([{"interface_set": [row, primary]}, {"interface_set": [primary, row]}])
+        for change in cases:
+            self.inventory.write_text(json.dumps(self.machine | change))
+            with self.subTest(change=change), patch.object(media, "build") as build:
+                with self.assertRaises(media.ReviewError) as error:
+                    self.invoke()
+                self.assertNotIn("sensitive-marker", str(error.exception))
+                build.assert_not_called()
+                self.assertFalse(self.output.exists())
 
     def test_network_mismatch_stops_before_build(self):
         with patch.object(media, "build") as build:
@@ -169,6 +219,7 @@ class MediaTests(unittest.TestCase):
                 with self.subTest(field=field), self.assertRaises((ValueError, KeyError)):
                     self.invoke()
             build.assert_not_called()
+            self.assertFalse(self.output.exists())
 
     def test_malformed_link_diagnostic_is_redacted(self):
         self.machine["boot_interface"]["links"][0]["ip_address"] = "sensitive-marker"
