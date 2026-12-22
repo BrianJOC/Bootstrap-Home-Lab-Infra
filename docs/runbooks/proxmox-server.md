@@ -130,6 +130,11 @@ Allow about 4 GiB for input and output. Build outside CI. Do not upload the
 ISO, machine JSON, keys or password hash to GitLab. Keep the working directory
 outside every checkout and use a new absolute output path.
 
+Start a fresh shell. Compare the Allocated system ID recorded in step 2
+with `system_id` in the reviewed profile. Stop on any difference. Enter
+that ID at the prompt below. The builder also compares the live snapshot
+with the profile before creating media.
+
 ```bash
 # Run from the repository root on the controller, in Bash.
 set -euo pipefail
@@ -140,8 +145,10 @@ profile="$project/infrastructure/proxmox/pve01.yaml"
 network="$project/platform/bootstrap-maas.tfvars.json"
 iso=/path/to/proxmox-ve_9.3-1.iso
 pubkey="$HOME/.ssh/pve01.pub"
-# Use the verified system ID from step 2.
+read -r -p 'Reviewed MAAS system ID from step 2: ' id
+[[ "$id" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]] || exit 1
 sudo maas maas-admin machine read "$id" > "$work/machine.json"
+jq -e --arg id "$id" '.system_id == $id and .status_name == "Allocated"' "$work/machine.json" >/dev/null
 # OpenSSL prompts without echo. Store the root password in your password manager.
 openssl passwd -6 | .venv/bin/python scripts/build-proxmox.py \
   "$profile" "$work/machine.json" "$pubkey" "$iso" "$work/pve01-auto.iso" \

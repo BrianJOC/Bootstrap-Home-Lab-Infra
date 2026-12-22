@@ -118,7 +118,7 @@ syntax-check-all:
     PLAYBOOK=.venv/bin/ansible-playbook; [ -x "$PLAYBOOK" ] || PLAYBOOK="$(command -v ansible-playbook)"; \
     ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local-$(id -u)" \
       ANSIBLE_REMOTE_TEMP=/tmp/.ansible-bootstrap \
-      "$PLAYBOOK" --syntax-check ansible/playbooks/site.yml \
+      "$PLAYBOOK" --syntax-check ansible/playbooks/site.yml ansible/playbooks/stage-7-images.yml \
       -i 'bootstrap_target,' \
       -e bootstrap_server_ip=127.0.0.1 \
       -e internal_domain=home.example.com

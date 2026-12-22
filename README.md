@@ -124,7 +124,7 @@ For an existing controller, [rehearse migration](#existing-maas-controllers) bef
 
 A separately authorized ownership review may find an existing manual machine whose imported state has an empty power-parameters string. Compare its exact system ID, architecture, hostname and boot MAC against the console and inventory. Rehearse import into isolated state at the intended node key, keeping `power_type: manual`, `power_parameters: null` and `deploy: false`. Require a no-change registration plan before any later deployment review. Keep `power_parameters: {}` for registrations that already use it. Never apply an update to reconcile these representations.
 
-Technitium owns DNS. The MAAS DHCP flag only prepares a dynamic range. Keep it off until a separate, verified lab VLAN cutover. UniFi serves ordinary home networks.
+Technitium owns DNS throughout. UniFi serves DHCP on the lab VLAN until a separate [manual cutover](docs/network-cutover.md) and continues serving ordinary home networks. Setting `maas_dhcp_enabled` only prepares a dynamic range and never switches DHCP authority.
 
 For a **blank server**, use [the MAAS commissioning and Proxmox installation guide](docs/runbooks/proxmox-server.md). PXE commissioning works before an OS exists. A Proxmox host uses a separate, operator-booted installer. Keep it out of the Ubuntu deployment path.
 

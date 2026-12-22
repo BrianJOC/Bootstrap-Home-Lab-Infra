@@ -17,7 +17,9 @@ import (
 )
 
 // MAASStage is Stage 7: MAAS bare metal provisioning deployment.
-type MAASStage struct{}
+type MAASStage struct {
+	runHealth func(cmd string) (stdout, stderr string, err error)
+}
 
 // Name returns the canonical stage identifier.
 func (s *MAASStage) Name() string { return "maas" }
@@ -28,13 +30,16 @@ func (s *MAASStage) Check(_ context.Context, cfg *config.Config, rc *runcontext.
 	if err != nil || !handoffComplete {
 		return false, err
 	}
-	client, err := ssh.New(cfg.TargetHost, cfg.SSHUser, cfg.SSHKeyPath, rc.KnownHostsPath)
-	if err != nil {
-		return false, err
+	run := s.runHealth
+	if run == nil {
+		client, err := ssh.New(cfg.TargetHost, cfg.SSHUser, cfg.SSHKeyPath, rc.KnownHostsPath)
+		if err != nil {
+			return false, err
+		}
+		defer client.Close()
+		run = client.Run
 	}
-	defer client.Close()
-
-	stdout, _, err := client.Run("sudo -n /usr/local/sbin/maas-dns-guard health " +
+	stdout, _, err := run("sudo -n /usr/local/sbin/maas-dns-guard health " +
 		shellSingleQuote(cfg.BootstrapServerIP) + " " + shellSingleQuote(cfg.InternalDomain) + " 5240")
 	check := strings.TrimSpace(stdout)
 	if err != nil || check != "healthy" {

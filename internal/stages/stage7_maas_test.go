@@ -12,6 +12,7 @@ import (
 
 	"github.com/homelab/bootstrap-home-infra/internal/config"
 	"github.com/homelab/bootstrap-home-infra/internal/gitops"
+	terraformrunner "github.com/homelab/bootstrap-home-infra/internal/terraform"
 )
 
 func TestMAASBootstrapMigration(t *testing.T) {
@@ -227,6 +228,73 @@ func TestMAASBootstrapVLANResume(t *testing.T) {
 			}
 			if recorder.calls == 1 && (recorder.variables["lab_vlan_id"] != "17" || recorder.variables["maas_dhcp_enabled"] != "false" || recorder.variables["maas_api_url"] != server.URL+"/MAAS") {
 				t.Fatal("applied different inputs than reviewed")
+			}
+		})
+	}
+}
+
+func TestMAASStageHandoff(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := &MAASStage{}
+	if ok, err := s.Check(t.Context(), nil, nil); ok || err != nil {
+		t.Fatalf("before handoff: got %t, %v", ok, err)
+	}
+
+	path, err := terraformrunner.StatePath("bootstrap-maas")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{path, strings.TrimSuffix(path, ".tfstate") + ".handoff.json"} {
+		if err := os.WriteFile(file, []byte("{}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Refuse even when no SSH settings or credentials are available.
+	err = s.Run(t.Context(), nil, nil, nil, nil)
+	if err == nil || err.Error() != "MAAS bootstrap is closed after GitLab handoff, use host reconciliation" {
+		t.Fatalf("expected post-handoff refusal, got %v", err)
+	}
+
+	const fallback = "MAAS runtime or missing DNS guard"
+	failure := fmt.Errorf("private command error")
+	for _, tc := range []struct {
+		stdout string
+		err    error
+		want   string
+	}{
+		{"healthy\n", nil, ""},
+		{"DNS guard\n", failure, "DNS guard"},
+		{"Technitium listeners", failure, "Technitium listeners"},
+		{"Technitium A answers", failure, "Technitium A answers"},
+		{"MAAS API", failure, "MAAS API"},
+		{"rackd", failure, "rackd"},
+		{"TFTP", failure, "TFTP"},
+		{"healthy", failure, fallback},
+		{"", failure, fallback},
+		{"MAAS API\nprivate output", nil, fallback},
+	} {
+		t.Run(tc.stdout, func(t *testing.T) {
+			cfg := &config.Config{BootstrapServerIP: "192.0.2.10", InternalDomain: "lab.example.com"}
+			s := &MAASStage{runHealth: func(cmd string) (string, string, error) {
+				if cmd != "sudo -n /usr/local/sbin/maas-dns-guard health '192.0.2.10' 'lab.example.com' 5240" {
+					t.Fatalf("unexpected probe %q", cmd)
+				}
+				return tc.stdout, "private stderr", tc.err
+			}}
+			ok, err := s.Check(t.Context(), cfg, nil)
+			if tc.want == "" {
+				if !ok || err != nil {
+					t.Fatalf("expected healthy, got %t, %v", ok, err)
+				}
+				return
+			}
+			want := tc.want + " check failed after GitLab handoff, use host reconciliation to repair the existing service"
+			if ok || err == nil || err.Error() != want {
+				t.Fatalf("expected %q, got %t, %v", want, ok, err)
 			}
 		})
 	}

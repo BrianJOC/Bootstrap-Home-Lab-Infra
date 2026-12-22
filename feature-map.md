@@ -14,17 +14,21 @@ Maps every verifiable system capability to its operator-facing entrypoint, expec
 | `disposable-bootstrap-standup` | End-to-end bootstrap on disposable ARM64 QEMU guest with mock ACME/Cloudflare | `vm-lifecycle` | `bin/just release-standup` | All bootstrap stages converge idempotently; SSH host trust verified fail-closed; Vault unsealed with synthetic recovery material; `logs/release-check/result.json` records passing `bootstrap` + `guest` gates | For clean-install proof, archive prior overlay if needed and boot a fresh overlay from the base image (never mutate real hosts) |
 | `disposable-gitops-lifecycle` | Full post-handoff GitLab MR plan → protected-main reconcile → DNS/TLS/app health → Authentik allow/deny → no-change rerun → interrupted reconcile → reviewed removal | `vm-lifecycle` | `bin/just release-verify` | Current-SHA MR plan succeeds, protected-main applies cleanly, deployed service resolves with trusted TLS and enforces Authentik allow/deny (200/403), unchanged rerun is a no-op, interrupted reconcile converges, removal cleans up | Unfinished lifecycle resumes saved MR/pipeline checkpoint; new run starts after clean completion |
 
-For `source-gates`, `bin/just test-maas-host` runs the loaded-unit, DNS and image
-checks. For `generated-gitops-project`, `bin/just test-maas-provider` requires
-the actual allocation, range and migration subtests. A plain Go unit test run
-can omit these provider exercises. Count only the generated-project gate as
-provider evidence.
+For `source-gates`, `bin/just test-maas-host` checks the loaded unit, DNS and
+images. Run `bin/just test-proxmox` for the private installer builder and
+`bin/just syntax-check-all` for the stage chain and separate Stage 7 image play.
+Run `bin/go test -count=1 ./internal/stages ./internal/gitops` and
+`bin/just tf-validate`. Require refusal on an unverified source, conflicting
+selection, managed key replacement or lost identity. After GitLab handoff,
+Stage 7 must report failed health checks and refuse bootstrap.
 
-For `source-gates`, run `bin/go test -count=1 ./internal/stages ./internal/gitops` and
-`bin/just tf-validate`. Require refusal on an unverified source, conflicting selection,
-managed key replacement or lost identity. For `generated-gitops-project`, run
-`GITOPS_TOOL_TEST=1 bin/go test -count=1 -v ./internal/gitops -run '^TestMAASMigrationPlan$'`.
-Require both subtests, unchanged copied state and no-op actions on the protected
+For `generated-gitops-project`, `bin/just test-maas-provider` requires 12
+subtest passes and a package pass. Four checks cover DHCP plans and two
+cover allocation. The six migration checks include all four top-level cases
+(`bootstrap-maas`, `key-create`, `protected-pool`, `maas-machines`) and both
+selection orders under `bootstrap-maas` (`focal-first`, `noble-first`).
+A plain Go test run can omit provider exercises. Count only the generated-project
+gate as provider evidence. Require unchanged copied state and no-op actions on the protected
 bootstrap resources and installed machine and instance. Record the SHA, exits and
 allocation counts privately. Automatic cleanup removes local fixtures. Follow the
 [controller migration procedure](README.md#existing-maas-controllers) for full plan

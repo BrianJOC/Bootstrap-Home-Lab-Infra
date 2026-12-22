@@ -159,6 +159,17 @@ unit. After GitLab handoff use day-two host reconciliation. Do not replay
 bootstrap initialization or create new credentials. Repeat the independent
 checks after recovery and reboot.
 
+**After a Docker outage.** A separate Docker stop and start can leave the
+MAAS supervisor down even after the Technitium container returns. Freeze
+provisioning. Leave UniFi in charge of DHCP until manual cutover and keep
+Technitium as the sole DNS service. Verify its listeners and direct A answers
+over both transports first. Check `systemctl is-active snap.maas.supervisor.service`
+and run the health command above. If MAAS is down after GitLab handoff,
+run day-two host reconciliation to restore the guarded supervisor. Never
+remove the inhibitor by hand or rerun bootstrap after handoff. Require
+`healthy` with exit zero, then repeat reconciliation and confirm zero changes
+and the same supervisor invocation ID before resuming provisioning.
+
 ### When MAAS already lists the Pi's subnet
 
 During initialization the rack can discover the directly connected subnet.
