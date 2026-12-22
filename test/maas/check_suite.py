@@ -86,12 +86,16 @@ def host_tests():
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(ProviderSuiteTests))
-    for module in ("test_dns_guard", "test_images"):
+    for module in ("test_dns_guard", "test_images", "test_network"):
         cases = loader.loadTestsFromName(module)
+        if loader.errors:
+            raise SystemExit("\n".join(loader.errors))
         if not cases.countTestCases():
             raise SystemExit(f"No checks found in {module}")
+        checks = {case.id() for group in cases for case in group}
+        if module == "test_network" and "test_network.NetworkTests.test_selected_address" not in checks:
+            raise SystemExit("Missing MAAS network check test_selected_address")
         if module == "test_dns_guard":
-            checks = {case.id() for group in cases for case in group}
             for name in ("failed_supervisor_repair_requires_verified_inhibitor",
                          "failed_supervisor_interrupted_repair_rechecks_state",
                          "bpf_attributes_have_zero_padded_storage"):
