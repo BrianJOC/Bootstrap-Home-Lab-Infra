@@ -92,6 +92,56 @@ class MediaTests(unittest.TestCase):
             with self.subTest(ip=ip), self.assertRaises(ValueError):
                 media.check(self.profile, self.machine, self.network)
 
+    def test_consistent_boot_links_allow_build(self):
+        boot = self.machine["boot_interface"]
+        primary, = self.machine["interface_set"]
+        static, = boot["links"]
+        subnet = {"cidr": "2001:db8::/64"}
+        v6 = {"mode": "static", "ip_address": "2001:db8::1", "subnet": subnet}
+        other = primary | {"id": 43, "mac_address": "52:54:00:aa:19:03", "links": [{"mode": "dhcp"}]}
+        for row in (primary, boot, primary | {"links": [v6, static]}):
+            for mode in ("auto", "dhcp"):
+                nic = boot | {"links": [static, {"mode": mode, "subnet": subnet}]}
+                machine = self.machine | {"boot_interface": nic, "interface_set": [other, row]}
+                self.inventory.write_text(json.dumps(machine))
+                with self.subTest(row=row, mode=mode), patch.object(media, "build") as build:
+                    self.invoke()
+                    build.assert_called_once()
+                    self.assertEqual(tomllib.loads(build.call_args.args[2])["network"]["cidr"], "192.0.2.72/24")
+
+    def test_conflicting_or_malformed_boot_links_stop_before_build(self):
+        boot = self.machine["boot_interface"]
+        static, = boot["links"]
+        cases = [None, {}, [], [static, static], [static | {"ip_address": "192.0.2.73"}],
+                 [static | {"subnet": {"cidr": "192.0.2.0/25"}}]]
+        extra = [None, {}, "static", {"mode": "static"}, {"mode": "unknown"},
+                 static | {"ip_address": "sensitive-marker"}, static | {"ip_address": 42},
+                 static | {"subnet": None}, static | {"subnet": {"cidr": None}},
+                 static | {"ip_address": "2001:db8::1"}]
+        for mode in ("auto", "dhcp"):
+            extra.extend([{"mode": mode}, {"mode": mode, "subnet": static["subnet"]},
+                          static | {"mode": mode, "subnet": {"cidr": "2001:db8::/64"}}])
+        for links in cases + [[static, link] for link in extra]:
+            changed = boot | {"links": links}
+            for nic, row in ((boot, changed), (changed, boot)):
+                machine = self.machine | {"boot_interface": nic, "interface_set": [row]}
+                self.inventory.write_text(json.dumps(machine))
+                with self.subTest(boot_changed=nic is changed, links=links), patch.object(media, "build") as build:
+                    with self.assertRaises(media.ReviewError) as error:
+                        self.invoke()
+                    self.assertNotIn("sensitive-marker", str(error.exception))
+                    build.assert_not_called()
+                    self.assertFalse(self.output.exists())
+
+    def test_invalid_installer_email_stops_before_build(self):
+        for email in ("bad\x01@lab.test", "bad@lab.\x7f", "bad😀@lab.test", "a b@lab.test", "a@b@lab.test"):
+            self.path.write_text(media.yaml.safe_dump(self.profile | {"email": email}))
+            with self.subTest(email=email), patch.object(media, "build") as build:
+                with self.assertRaisesRegex(media.ReviewError, "invalid contact address"):
+                    self.invoke()
+                build.assert_not_called()
+                self.assertFalse(self.output.exists())
+
     def test_physical_boot_allows_inherited_virtual_macs(self):
         boot = self.machine["boot_interface"] | {"mac_address": "52-54-00-AA-19-02"}
         primary, = self.machine["interface_set"]
@@ -186,7 +236,8 @@ class MediaTests(unittest.TestCase):
         target, = self.machine["blockdevice_set"]
         invalid = [None, {"serial": target["serial"]}, target | {"type": None},
                    {"type": "sensitive-marker", "serial": "OTHER"}, {"type": "physical"},
-                   target, target | {"type": "virtual"}]
+                   target, target | {"type": "virtual"}, {"type": "virtual", "serial": " DEMO-001 "},
+                   {"type": "virtual", "serial": 42}]
         invalid.extend(target | {"serial": value} for value in (None, "", "  ", 123, "DEMO-001 "))
         other = target | {"serial": "OTHER"}
         for rows in [[extra] for extra in invalid] + [[other, other]]:
@@ -422,6 +473,16 @@ class MediaTests(unittest.TestCase):
     def test_no_plaintext(self):
         with self.assertRaises(ValueError):
             media.answer(self.profile, "ssh-ed25519 fixture", "plaintext")
+
+    def test_dangling_output_symlink_stops_before_staging(self):
+        missing = self.output.with_name("missing.iso")
+        self.output.symlink_to(missing)
+        with patch.object(shutil, "copyfile") as copy:
+            with self.assertRaisesRegex(media.ReviewError, "new absolute ISO path"):
+                self.invoke()
+            copy.assert_not_called()
+        self.assertEqual(self.output.readlink(), missing)
+        self.assertFalse(missing.exists())
 
     def test_bad_digest_and_existing_destination(self):
         with self.assertRaisesRegex(ValueError, "absolute"):

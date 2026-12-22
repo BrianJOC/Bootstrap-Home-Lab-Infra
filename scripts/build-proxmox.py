@@ -71,7 +71,8 @@ def check_disks(devices, target):
                 "missing or unknown block device type")
         serial = device.get("serial")
         if device["type"] == "virtual":
-            require(serial != target, "virtual device shares the reviewed disk serial")
+            require(serial is None or (isinstance(serial, str) and serial.strip() != target),
+                    "invalid or conflicting virtual device serial")
             continue
         require(isinstance(serial, str) and serial and serial == serial.strip(),
                 "missing or malformed physical disk serial")
@@ -93,7 +94,31 @@ def interface_mac(nic, system_id):
     return re.sub(r"[:.-]", "", mac).lower()
 
 
-def check_boot_interface(machine, target):
+def check_links(links, reviewed):
+    require(isinstance(links, list), "expected a MAAS boot interface link list")
+    ipv4 = []
+    for link in links:
+        require(isinstance(link, dict) and link.get("mode") in ("static", "auto", "dhcp"),
+                "invalid MAAS boot interface link")
+        subnet = link.get("subnet")
+        require(isinstance(subnet, dict) and isinstance(subnet.get("cidr"), str)
+                and "/" in subnet["cidr"], "expected a MAAS link subnet and prefix")
+        address = link.get("ip_address")
+        require(isinstance(address, str) or (address is None and link["mode"] != "static"),
+                "invalid MAAS link address")
+        try:
+            network = ipaddress.ip_network(subnet["cidr"])
+            ip = ipaddress.ip_address(address) if address is not None else None
+        except ValueError:
+            raise ReviewError("invalid MAAS link address or subnet") from None
+        require(ip is None or ip in network, "MAAS link outside its subnet")
+        if network.version == 4:
+            ipv4.append((link["mode"], address, subnet["cidr"]))
+    require(ipv4 == [("static", str(reviewed.ip), str(reviewed.network))],
+            "expected one static IPv4 address and matching subnet on the MAAS boot NIC")
+
+
+def check_boot_interface(machine, target, reviewed):
     boot = machine.get("boot_interface")
     mac = interface_mac(boot, machine["system_id"])
     require(boot["type"] == "physical" and re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", target)
@@ -107,9 +132,13 @@ def check_boot_interface(machine, target):
         require(nic["id"] not in seen, "duplicate MAAS interface ID")
         seen.add(nic["id"])
         if nic["type"] == "physical" and address == mac:
-            owners.append(nic["id"])
-    require(owners == [boot["id"]], "expected one matching physical MAAS boot interface")
-    return boot
+            owners.append(nic)
+    require(len(owners) == 1 and owners[0]["id"] == boot["id"],
+            "expected one matching physical MAAS boot interface")
+    check_links(boot.get("links"), reviewed)
+    # MAAS can abbreviate the inventory row. A supplied second view must agree.
+    if "links" in owners[0]:
+        check_links(owners[0]["links"], reviewed)
 
 
 def check(p, machine, network):
@@ -122,8 +151,9 @@ def check(p, machine, network):
     require(len(labels) >= 3 and len(p["fqdn"]) <= 253 and labels[0] == machine["hostname"]
             and all(re.fullmatch("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", s) for s in labels),
             "FQDN must match the MAAS hostname")
-    require(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", p["email"]), "invalid contact address")
-    nic = check_boot_interface(machine, p["mac"])
+    email = p["email"]
+    require(email.isascii() and email.isprintable() and re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email),
+            "invalid contact address")
     check_disks(machine.get("blockdevice_set"), p["disk_serial"])
     ip = ipaddress.IPv4Interface(p["address"])
     gw = ipaddress.IPv4Address(p["gateway"])
@@ -135,15 +165,7 @@ def check(p, machine, network):
             and not {ip.ip, gw, dns} & {ip.network.network_address, ip.network.broadcast_address}
             and all(not (a.is_unspecified or a.is_loopback or a.is_multicast) for a in (ip.ip, gw, dns)),
             "invalid management IP, gateway or resolver")
-    static = []
-    for link in nic["links"]:
-        if link["mode"] == "static":
-            address = link["ip_address"]
-            require(isinstance(address, str), "expected a static IP address")
-            if ipaddress.ip_address(address).version == 4:
-                static.append((address, link["subnet"]["cidr"]))
-    require(static == [(str(ip.ip), str(ip.network))],
-            "expected one static IPv4 address and matching subnet on the MAAS boot NIC")
+    check_boot_interface(machine, p["mac"], ip)
 
 
 def answer(p, pubkey, password_hash):
@@ -191,7 +213,7 @@ def warn(message):
 def build(source, destination, content, console):
     # Follow the upstream assistant's ISO mode on ARM64, where the amd64
     # assistant binary is unavailable. Keep the hybrid boot metadata and UUID.
-    require(destination.is_absolute() and not destination.exists(), "choose a new absolute ISO path")
+    require(destination.is_absolute() and not os.path.lexists(destination), "choose a new absolute ISO path")
     stage = Path(tempfile.mkdtemp(prefix=".pve-", dir=destination.parent))
     try:
         iso = stage / IMAGE
