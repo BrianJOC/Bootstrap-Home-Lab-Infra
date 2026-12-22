@@ -35,39 +35,10 @@
         maas_dns_state is not defined or maas_dns_state.failed | default(true) or
         maas_dns_state.rc | default(-1) != 0
       block:
-        - name: Create MAAS supervisor override directory
-          ansible.builtin.file:
-            path: /etc/systemd/system/snap.maas.supervisor.service.d
-            state: directory
-            owner: root
-            group: root
-            mode: "0755"
-
-        - name: Inhibit automatic starts across interruption and reboot
-          ansible.builtin.copy:
-            dest: /etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
-            owner: root
-            group: root
-            mode: "0644"
-            content: |
-              [Unit]
-              ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
-              {% if maas_already_installed %}
-              Requires=maas-dns-repair-blocked.target
-              {% endif %}
-
-        - name: Load the inhibitor and stop the old MAAS supervisor
-          ansible.builtin.systemd_service:
-            name: snap.maas.supervisor.service
-            daemon_reload: true
-            state: stopped
-          when: maas_already_installed
-
-        - name: Verify the repair block and clear any stopped supervisor failure
-          ansible.builtin.script: maas-dns-guard.py blocked
-          register: maas_dns_block
-          changed_when: maas_dns_block.stdout | default('') | trim == 'reset-failed'
-          when: maas_already_installed
+        - name: Prevent supervisor starts during installation or repair
+          ansible.builtin.include_tasks: inhibit.yml
+          vars:
+            maas_supervisor_exists: "{{ maas_already_installed }}"
 
         - name: Keep an existing supervisor blocked if snap inventory failed
           ansible.builtin.assert:

@@ -14,6 +14,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 
 UNIT = "snap.maas.supervisor.service"
 BLOCKER = "maas-dns-repair-blocked.target"
@@ -38,9 +39,13 @@ PROGRAM = b"".join(struct.pack("<BBhi", *insn) for insn in (
 ))
 
 
+class GuardMismatch(RuntimeError):
+    """A completed guard check found a mismatch, distinct from a failed probe."""
+
+
 def require(condition, reason):
     if not condition:
-        raise RuntimeError(reason)
+        raise GuardMismatch(reason)
 
 
 def bpf(command, layout, *fields):
@@ -132,8 +137,31 @@ def attach():
     require(group.name == UNIT, "attach must run in the MAAS supervisor cgroup")
     ids = install(group)
     subprocess.run(["unshare", "--net", "--", GUARD, "probe"], check=True)
-    RECEIPT.write_text(json.dumps({"programs": ids, "invocation": os.environ["INVOCATION_ID"],
-                                   "files": fingerprints()}))
+    data = {"programs": ids, "invocation": os.environ["INVOCATION_ID"], "files": fingerprints()}
+    temp = tempfile.NamedTemporaryFile(mode="w", dir=RECEIPT.parent, delete=False)
+    try:
+        with temp:
+            json.dump(data, temp)
+        os.replace(temp.name, RECEIPT)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def read_receipt():
+    try:
+        receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
+        ids, files = receipt["programs"], receipt["files"]
+        require(isinstance(ids, list) and len(ids) == 2 and ids[0] != ids[1] and
+                all(type(i) is int and 0 < i < 2**32 for i in ids) and
+                re.fullmatch("[0-9a-f]{32}", receipt["invocation"]) and
+                isinstance(files, list) and len(files) == 3 and
+                all(re.fullmatch("[0-9a-f]{64}", digest) for digest in files),
+                "corrupt DNS guard receipt")
+    except FileNotFoundError:
+        raise GuardMismatch("missing DNS guard receipt") from None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise GuardMismatch("corrupt DNS guard receipt") from None
+    return receipt
 
 
 def output(*args):
@@ -158,29 +186,50 @@ def reviewed(ready, override):
 
 def children(pid):
     # A child can belong to any thread in this process.
-    for path in Path(f"/proc/{pid}/task").glob("*/children"):
+    for thread in Path(f"/proc/{pid}/task").iterdir():
         try:
-            yield from path.read_text().split()
+            yield from (thread / "children").read_text().split()
         except (FileNotFoundError, ProcessLookupError):
+            if thread.name == pid:
+                raise
             continue
 
 
 def check_tree(main, root, ids):
+    if not Path(f"/proc/{main}/task/{main}/children").is_file():
+        raise OSError("cannot inspect supervisor children")
+
+    # Reparented workers can no longer be reached through MainPID. Seed
+    # the process walk from each subgroup too, without hiding read errors.
     pending = [main]
+    groups = [root]
     verified = set()
+    while groups:
+        group = groups.pop()
+        members = (group / "cgroup.procs").read_text().split()
+        if members or group == root:
+            effective(group, ids)
+            verified.add(group)
+            pending.extend(members)
+        groups.extend(path for path in group.iterdir() if path.is_dir())
+
+    seen = set()
     while pending:
         pid = pending.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
         try:
             group = cgroup(pid)
+            require(group.is_relative_to(root), f"MAAS PID {pid} outside guarded cgroup")
+            pending.extend(children(pid))
         except (FileNotFoundError, ProcessLookupError):
             if pid == main:
                 raise
             continue
-        require(group.is_relative_to(root), f"MAAS PID {pid} outside guarded cgroup")
         if group not in verified:
             effective(group, ids)
             verified.add(group)
-        pending.extend(children(pid))
 
 
 def preinstall():
@@ -199,7 +248,8 @@ def preinstall():
             for path in files:
                 if path.suffix != ".conf" or path in (OVERRIDE, inhibitor):
                     continue
-                require(not re.search(r"^\s*(?:Condition\w+|ExecStartPre)\s*=", path.read_text(), re.M),
+                conflict = r"^\s*(?:Condition\w+|ExecStartPre|SocketBindAllow|SocketBindDeny)\s*="
+                require(not re.search(conflict, path.read_text(), re.M),
                         f"review conflicting MAAS startup drop-in before installation: {path}")
 
 
@@ -287,11 +337,11 @@ def listeners():
             missing["[::]:53"] = "::"
         for row in rows:
             fields = row.split()
-            require(len(fields) >= 4, f"invalid {proto} listener response")
+            require(len(fields) == 6, f"invalid {proto} listener response")
             address = fields[3]
-            pids = re.findall(r'\("docker-proxy",pid=(\d+),', row)
-            require(address in missing and len(pids) == 1, f"unexpected {proto} listener on port 53")
-            command = Path(f"/proc/{pids[0]}/cmdline").read_text().split("\0")
+            owner = re.fullmatch(r'users:\(\("docker-proxy",pid=(\d+),fd=\d+\)\)', fields[-1])
+            require(address in missing and owner, f"unexpected {proto} listener on port 53")
+            command = Path(f"/proc/{owner[1]}/cmdline").read_text().split("\0")
             require(proxy_matches(command, proto, missing.pop(address), ips),
                     f"{proto} {address} does not forward to Technitium")
         require(not missing, f"missing Technitium {proto} listeners: {list(missing)}")
@@ -331,16 +381,19 @@ def tftp(pid):
 
 
 def verify():
-    running(properties(), json.loads(RECEIPT.read_text()))
+    running(properties(), read_receipt())
 
 
 def inspect(ready, override):
     # Only a known guard mismatch can request repair. A generic script
     # failure (including exit 1) is not evidence that inspection ran.
     try:
-        reviewed(ready, override)
+        try:
+            reviewed(ready, override)
+        except (FileNotFoundError, RuntimeError) as error:
+            raise GuardMismatch("missing or stale DNS guard files") from error
         verify()
-    except (FileNotFoundError, RuntimeError):
+    except GuardMismatch:
         print("repair-required")
         sys.exit(1)
 

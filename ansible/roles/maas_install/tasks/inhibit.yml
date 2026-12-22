@@ -1,0 +1,34 @@
+---
+- name: Create MAAS supervisor override directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/snap.maas.supervisor.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Inhibit automatic starts across interruption and reboot
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      ConditionPathExists=!/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf
+      {% if maas_supervisor_exists %}
+      Requires=maas-dns-repair-blocked.target
+      {% endif %}
+
+- name: Load the inhibitor and stop the old MAAS supervisor
+  ansible.builtin.systemd_service:
+    name: snap.maas.supervisor.service
+    daemon_reload: true
+    state: stopped
+  when: maas_supervisor_exists
+
+- name: Verify the repair block and clear any stopped supervisor failure
+  ansible.builtin.script: maas-dns-guard.py blocked
+  register: maas_dns_block
+  changed_when: maas_dns_block.stdout | default('') | trim == 'reset-failed'
+  when: maas_supervisor_exists

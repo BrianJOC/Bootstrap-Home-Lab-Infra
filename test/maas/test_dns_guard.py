@@ -27,10 +27,56 @@ class WiringTests(unittest.TestCase):
         wait = next(t for t in blocks[0]["block"] if t.get("register") == "maas_runtime_ready")
         self.assertIn("DNS guard", wait["until"])
         self.assertIn("healthy", wait["until"])
-        stop, fail = blocks[0]["rescue"]
-        self.assertEqual(stop["ansible.builtin.systemd_service"],
-                         {"name": "snap.maas.supervisor.service", "state": "stopped"})
-        self.assertIn("ansible.builtin.fail", fail)
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        wait_for = env.compile_expression(wait["until"])
+        failed = env.compile_expression(wait.get("failed_when", "maas_runtime_ready.rc != 0"))
+        self.assertTrue(failed(maas_runtime_ready={"rc": 0, "stdout": "DNS guard"}))
+        self.assertFalse(failed(maas_runtime_ready={"rc": 0, "stdout": "healthy"}))
+        protect = env.compile_expression(blocks[0]["rescue"][0].get("when", "true"))
+        for label in ("Technitium listeners", "Technitium A answers", "MAAS API", "rackd", "TFTP"):
+            result = {"rc": 1, "stdout": label + "\r\n"}
+            self.assertFalse(wait_for(maas_runtime_ready=result))
+            self.assertFalse(protect(maas_runtime_ready=result))
+        self.assertTrue(wait_for(maas_runtime_ready={"rc": 1, "stdout": "DNS guard\r\n"}))
+        for result in ({}, {"stdout": "DNS guard"}, {"stdout": "unexpected"}):
+            self.assertTrue(protect(maas_runtime_ready=result))
+
+    def test_both_guard_failures_reinhibit_before_failure(self):
+        tasks = yaml.safe_load((ROLE / "tasks/verify.yml").read_text())
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        rescues = [t["rescue"] for t in tasks if "rescue" in t]
+        self.assertEqual(len(rescues), 2)
+        for index, (inhibit, fail) in enumerate(rescues):
+            with self.subTest(index=index):
+                self.assertIn("ansible.builtin.fail", fail)
+                if index == 0:
+                    self.assertNotIn("when", inhibit)
+                self.assertEqual(inhibit["ansible.builtin.include_tasks"], "inhibit.yml")
+                self.assertIs(inhibit["vars"]["maas_supervisor_exists"], True)
+                directory, copy, stop, check = yaml.safe_load((ROLE / "tasks/inhibit.yml").read_text())
+                dest = "/etc/systemd/system/snap.maas.supervisor.service.d/inhibit.conf"
+                self.assertEqual(directory["ansible.builtin.file"]["path"], str(Path(dest).parent))
+                self.assertEqual(copy["ansible.builtin.copy"]["dest"], dest)
+                # Bootstrap can still have maas_already_installed=False after installation.
+                context = dict(inhibit["vars"], maas_already_installed=False)
+                content = env.from_string(copy["ansible.builtin.copy"]["content"]).render(context)
+                self.assertIn("ConditionPathExists=!" + dest, content)
+                self.assertIn("Requires=maas-dns-repair-blocked.target", content)
+                self.assertEqual(stop["ansible.builtin.systemd_service"],
+                                 {"name": "snap.maas.supervisor.service", "state": "stopped",
+                                  "daemon_reload": True})
+                self.assertEqual(check["ansible.builtin.script"], "maas-dns-guard.py blocked")
+                for task in (directory, copy, stop, check):
+                    self.assertTrue(env.compile_expression(task.get("when", "true"))(**context))
+                    self.assertNotIn("ignore_errors", task)
+                    self.assertNotIn("failed_when", task)
+
+    def test_admin_queries_are_censored(self):
+        tasks = yaml.safe_load((ROLE / "tasks/configure.yml").read_text())
+        queries = [t for t in tasks if "maas apikey" in t.get("ansible.builtin.command", "")]
+        self.assertEqual({t["register"] for t in queries}, {"maas_admin_check", "maas_api_key_result"})
+        for query in queries:
+            self.assertIs(query.get("no_log"), True)
 
     def test_supervisor_gets_enforcement_before_snap_install(self):
         tasks = [task.get("ansible.builtin.include_tasks") for task in self.startup_tasks(False)]
@@ -49,7 +95,12 @@ class WiringTests(unittest.TestCase):
     def test_stop_and_inhibit_before_install_until_loaded(self):
         tasks = yaml.safe_load((ROLE / "tasks/dns.yml").read_text())
         repair = next(t for t in tasks[0]["block"] if "block" in t and "maas_dns_state.rc" in t.get("when", ""))
-        sequence = repair["block"]
+        sequence = []
+        for task in repair["block"]:
+            if task.get("ansible.builtin.include_tasks") == "inhibit.yml":
+                sequence.extend(yaml.safe_load((ROLE / "tasks/inhibit.yml").read_text()))
+            else:
+                sequence.append(task)
         actions = []
         for task in sequence:
             if "ansible.builtin.copy" in task:
@@ -127,6 +178,9 @@ class WiringTests(unittest.TestCase):
                     context[key] = env.compile_expression(value[2:-2])(**context)
                 if include:
                     context.update(task.get("vars", {}))
+                    if include == "inhibit.yml":
+                        value = context["maas_supervisor_exists"]
+                        context["maas_supervisor_exists"] = env.compile_expression(value[2:-2])(**context)
                 yield task
                 if "ansible.builtin.fail" in task:
                     raise ValueError(task["ansible.builtin.fail"]["msg"])
@@ -323,11 +377,11 @@ class WiringTests(unittest.TestCase):
                     if t.get("ansible.builtin.copy", {}).get("dest") == str(inhibitor))
         template = jinja2.Template(copy["content"], undefined=jinja2.StrictUndefined)
         target = "maas-dns-repair-blocked.target"
-        self.assertNotIn(target, template.render(maas_already_installed=False))
+        self.assertNotIn(target, template.render(maas_supervisor_exists=False, maas_already_installed=False))
         override = next(t["vars"]["maas_dns_override"] for t in tasks if "maas_dns_override" in t.get("vars", {}))
         # Apply the two empty assignments from a later zz-stale.conf.
         directives = {}
-        for dropin in (template.render(maas_already_installed=True), override,
+        for dropin in (template.render(maas_supervisor_exists=True, maas_already_installed=True), override,
                        "[Unit]\nConditionPathExists=\n[Service]\nExecStartPre=\n"):
             for line in dropin.splitlines():
                 if line.startswith("["):
@@ -478,7 +532,8 @@ class GuardTests(unittest.TestCase):
                 guard.OVERRIDE.with_name("inhibit.conf").touch()
                 guard.preinstall()
                 for folder in (specific, generic):
-                    for reset in ("[Service]\nExecStartPre=\n", "[Unit]\nConditionPathExists=\n"):
+                    for reset in ("[Service]\nExecStartPre=\n", "[Unit]\nConditionPathExists=\n",
+                                  "[Service]\nSocketBindAllow = tcp:80", "[Service]\n SocketBindDeny=53"):
                         conflict = folder / "zz-stale.conf"
                         conflict.write_text(reset)
                         with self.subTest(path=folder, reset=reset), self.assertRaises(RuntimeError):
@@ -563,8 +618,46 @@ class GuardTests(unittest.TestCase):
                 with self.subTest(change=change, stale=stale), self.assertRaises(RuntimeError):
                     guard.running(unit | change, receipt | stale)
 
+    def process_fixture(self):
+        self.enterContext(patch.object(Path, "is_file", return_value=True))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name) / guard.UNIT
+        root.mkdir()
+        (root / "cgroup.procs").write_text("12\n")
+        return root
+
+    def test_supervisor_requires_children_view(self):
+        root = self.process_fixture()
+        with patch.object(guard, "cgroup", return_value=root), patch.object(guard, "effective"), \
+             patch.object(Path, "is_file", return_value=False):
+            with self.assertRaisesRegex(OSError, "children"):
+                guard.check_tree("12", root, [42, 43])
+
+    def test_orphan_and_nested_cgroups_are_checked_once(self):
+        root = self.process_fixture()
+        nested = root / "worker"
+        nested.mkdir()
+        (nested / "cgroup.procs").write_text("14\n14\n")
+        (root / "cgroup.procs").write_text("12\n13\n")
+        groups = {"12": root, "13": root, "14": nested, "15": root.parent}
+        with patch.object(guard, "cgroup", side_effect=groups.__getitem__) as group, \
+             patch.object(guard, "children", return_value=[]) as children, \
+             patch.object(guard, "effective") as effective:
+            guard.check_tree("12", root, [42, 43])
+            self.assertCountEqual([c.args[0] for c in group.call_args_list], ["12", "13", "14"])
+            self.assertCountEqual([c.args[0] for c in effective.call_args_list], [root, nested])
+            for orphan in ("13", "14"):
+                children.side_effect = lambda pid: ["15"] if pid == orphan else []
+                with self.assertRaisesRegex(RuntimeError, "outside guarded"):
+                    guard.check_tree("12", root, [42, 43])
+            children.side_effect = None
+            effective.side_effect = lambda path, ids: guard.require(path != nested, "missing subgroup hook")
+            with self.assertRaisesRegex(RuntimeError, "missing subgroup hook"):
+                guard.check_tree("12", root, [42, 43])
+
     def test_exited_child_is_benign_but_supervisor_and_permissions_are_required(self):
-        root = guard.CGROUP / "system.slice" / guard.UNIT
+        root = self.process_fixture()
         with patch.object(guard, "children", return_value=["13"]), \
              patch.object(guard, "effective"), patch.object(guard, "cgroup") as groups:
             groups.side_effect = [root, ProcessLookupError()]
@@ -575,12 +668,12 @@ class GuardTests(unittest.TestCase):
             groups.side_effect = [root, PermissionError()]
             with self.assertRaises(PermissionError):
                 guard.check_tree("12", root, [42, 43])
-        with patch.object(guard.Path, "glob", return_value=[guard.Path("gone")]), \
+        with patch.object(guard.Path, "iterdir", return_value=[guard.Path("gone")]), \
              patch.object(guard.Path, "read_text", side_effect=ProcessLookupError):
             self.assertEqual(list(guard.children("13")), [])
 
     def test_unprotected_descendant_blocks_verification(self):
-        root = guard.CGROUP / "system.slice" / guard.UNIT
+        root = self.process_fixture()
         with patch.object(guard, "children", side_effect=lambda p: ["13"] if p == "12" else []), \
              patch.object(guard, "cgroup", side_effect=[root, root.parent / "other"]), \
              patch.object(guard, "effective"):
@@ -624,7 +717,9 @@ class GuardTests(unittest.TestCase):
             output.side_effect = [info, "private-fixture"]
             with self.assertRaisesRegex(RuntimeError, "^invalid tcp listener response$"):
                 guard.listeners()
-            for tcp, udp in ((good, v4), (v6, good), (good.replace("docker-proxy", "named"), good)):
+            shared = good.replace("fd=4))", 'fd=4),("named",pid=9,fd=7))')
+            for tcp, udp in ((good, v4), (v6, good), (good.replace("docker-proxy", "named"), good),
+                             (shared, good), (good, shared)):
                 output.side_effect = [info, tcp, udp]
                 with self.assertRaises(RuntimeError):
                     guard.listeners()
@@ -681,16 +776,65 @@ class GuardTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     guard.reviewed("ready", "override")
 
+    def test_only_bad_receipts_request_repair(self):
+        receipt = {"invocation": "a" * 32, "programs": [42, 43], "files": ["b" * 64] * 3}
+        with tempfile.TemporaryDirectory() as root, patch.object(guard, "RECEIPT", Path(root) / "guard.json"), \
+             patch.object(guard, "reviewed"), patch.object(guard, "properties"), \
+             patch.object(guard, "running") as running, patch("builtins.print") as report:
+            malformed = [b"", b"{", b"null", b"[]", b"{}", b"\xff"]
+            for field, bad in (("invocation", [None, "", "invalid"]), ("files", [None, [], ["bad"] * 3]),
+                               ("programs", [None, "12", [], [1], [1, 2, 3], [1, 1], [True, 2],
+                                             [0, 1], [-1, 5], [1.0, 2], ["42", 43], [2**32, 43]])):
+                malformed.extend(json.dumps(receipt | {field: value}).encode() for value in bad)
+            for raw in malformed:
+                guard.RECEIPT.write_bytes(raw)
+                with self.subTest(raw=raw):
+                    with self.assertRaisesRegex(RuntimeError, "^corrupt DNS guard receipt$"):
+                        guard.verify()
+                    with self.assertRaises(SystemExit) as refusal:
+                        guard.inspect("ready", "override")
+                    self.assertEqual(refusal.exception.code, 1)
+                    report.assert_called_once_with("repair-required")
+                    report.reset_mock()
+            running.assert_not_called()
+
+    def test_interrupted_receipt_replacement_and_retry(self):
+        receipt = {"invocation": "a" * 32, "programs": [42, 43], "files": ["b" * 64] * 3}
+        with tempfile.TemporaryDirectory() as root, patch.object(guard, "RECEIPT", Path(root) / "guard.json"), \
+             patch.object(guard, "reviewed"), patch.object(guard, "properties") as unit, \
+             patch.object(guard, "running") as running, patch("builtins.print") as report:
+            guard.RECEIPT.write_bytes(b"{")
+            with patch.object(guard, "cgroup", return_value=Path(root) / guard.UNIT), \
+                 patch.object(guard, "install", return_value=[42, 43]), patch.object(guard.subprocess, "run"), \
+                 patch.dict(guard.os.environ, INVOCATION_ID=receipt["invocation"]), \
+                 patch.object(guard, "fingerprints", return_value=receipt["files"]):
+                with patch.object(guard.os, "replace", side_effect=OSError("interrupted")):
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        guard.attach()
+                self.assertEqual(guard.RECEIPT.read_bytes(), b"{")
+                self.assertEqual(list(Path(root).iterdir()), [guard.RECEIPT])
+                guard.attach()
+            self.assertEqual(guard.RECEIPT.stat().st_mode & 0o777, 0o600)
+            guard.inspect("ready", "override")
+            running.assert_called_once_with(unit.return_value, receipt)
+            for error in (FileNotFoundError(), PermissionError(), ValueError(), RuntimeError(),
+                          subprocess.TimeoutExpired("show", 10)):
+                unit.side_effect = error
+                with self.assertRaises(type(error)):
+                    guard.inspect("ready", "override")
+                report.assert_not_called()
+
     def test_guard_failure_prevents_startup_receipt(self):
         group = guard.CGROUP / "system.slice" / guard.UNIT
         with patch.object(guard, "cgroup", return_value=group), \
              patch.object(guard, "install", return_value=[42, 43]), \
              patch.object(guard.subprocess, "run", side_effect=RuntimeError("ineffective")) as run, \
-             patch.object(Path, "write_text") as write:
+             patch.object(Path, "write_text") as write, patch.object(guard.os, "replace") as publish:
             with self.assertRaisesRegex(RuntimeError, "ineffective"):
                 guard.attach()
             run.assert_called_once_with(["unshare", "--net", "--", guard.GUARD, "probe"], check=True)
             write.assert_not_called()
+            publish.assert_not_called()
 
 
 if __name__ == "__main__":

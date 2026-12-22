@@ -44,6 +44,7 @@
 - name: Check if MAAS admin user exists
   ansible.builtin.command: "maas apikey --username={{ maas_admin_user }}"
   register: maas_admin_check
+  no_log: true
   changed_when: false
   failed_when: false
 
