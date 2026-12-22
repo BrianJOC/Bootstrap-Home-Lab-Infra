@@ -177,41 +177,49 @@ Stage 7 checks the MAAS inventory before running Terraform, even with DHCP
 off. A fresh plan that tries to create the same CIDR will fail. Leave UniFi
 DHCP running. Never delete the discovered subnet to let bootstrap proceed.
 
-1. On the controller, inspect `sudo maas maas-admin subnets read` and
-   `sudo maas maas-admin rack-controllers read`. Match the actual Pi
-   interface, prefix, rack, fabric ID, VLAN resource ID and VLAN tag.
+1. On the controller, inspect `sudo maas maas-admin subnets read`,
+   `sudo maas maas-admin fabrics read` and `sudo maas maas-admin rack-controllers read`.
+   For one unambiguous match on fresh state, compare the IDs and tag in
+   the Stage 7 refusal with the actual Pi interface, prefix, rack, subnet
+   ID, fabric ID, VLAN resource ID and VLAN tag.
    An untagged interface has tag 0 even when its VLAN resource ID is 9.
 2. Freeze provisioning and review ownership of the entire fabric and its
    other users. Stop on a shared fabric, ambiguous ownership, overlap or
    any mismatch. No automatic import or takeover is authorized. Keep
    protected copies of existing state. After GitLab handoff, use the
-   GitLab state owner exclusively.
+   GitLab state owner exclusively. Check the current names against the
+   module's intended names `homelab-fabric` and `lab-subnet`. If another
+   object already has either name, stop and preserve the prior state.
+   Never select a different ID, rename or delete an object to free a name.
 3. For a dedicated **untagged** network, the following is a rehearsal
    in an isolated copy of the bootstrap root with private local state.
    Use the pinned provider, the same reviewed inputs and the matching
-   controller. Supply credentials privately. These example IDs come
-   from a disposable controller. Never paste them into production.
+   controller. Supply credentials privately. Set `fabric_id` and `subnet_id`
+   to the independently reviewed IDs. Neither takes a VLAN ID or tag.
    From the repository root, set `root` to the absolute path of the
    initialized disposable copy of `terraform/environments/bootstrap/maas`.
    Check that it has no remote backend or shared state.
 
    ```sh
-   bin/terraform -chdir="${root:?set the isolated root first}" import module.maas.maas_fabric.homelab 7
-   bin/terraform -chdir="$root" import module.maas.maas_subnet.lab 9
-   bin/terraform -chdir="$root" plan
+   bin/terraform -chdir="${root:?set the isolated root first}" import module.maas.maas_fabric.homelab "${fabric_id:?review fabric ID}" &&
+     bin/terraform -chdir="$root" import module.maas.maas_subnet.lab "${subnet_id:?review subnet ID}" &&
+     bin/terraform -chdir="$root" plan
    ```
 
    The untagged VLAN is read from the fabric. A tagged network also
    requires a reviewed binding for `module.maas.maas_vlan.lab[0]`.
-   Review names, gateway, reservations and DNS changes. Stop on any
-   unexpected modification, new copy of the subnet, replacement,
-   deletion, VLAN move or change of DHCP authority.
+   An in-place rename of the reviewed IDs to the agreed names can be an
+   intentional metadata change. Review gateway, reservations and Technitium
+   DNS settings separately. Stop on any unexpected modification, duplicate
+   subnet, replacement, deletion, CIDR change, fabric or VLAN move, or
+   change of DHCP authority. Never apply from the rehearsal copy.
 4. Only after explicit approval may the state owner repeat the reviewed
    imports against the authoritative state. Before handoff that is
    `~/.local/share/bootstrap-home-infra/terraform-state/bootstrap-maas.tfstate`
    on the bootstrap workstation. Keep the state private. Do not copy a
-   rehearsal state over it. Recheck the plan and IDs, then resume Stage 7.
-   Require an unchanged repeat before proceeding with DHCP.
+   rehearsal state over it. Require the same IDs and plan as the rehearsal
+   before resuming Stage 7. After the approved changes, require a fresh plan
+   with no changes before proceeding with DHCP.
 
 ### Existing ranges and migration hold
 

@@ -67,6 +67,41 @@ func TestConnectedSubnetOwnership(t *testing.T) {
 	}
 }
 
+func TestDiscoveredSubnetReview(t *testing.T) {
+	const subnet = `{"id":31,"cidr":"192.0.2.0/24","vlan":{"id":9,"vid":0,"fabric_id":7}}`
+	const other = `{"id":32,"cidr":"192.0.3.0/24","vlan":{"id":10,"vid":0,"fabric_id":8}}`
+	const overlap = `{"id":33,"cidr":"192.0.2.128/25"}`
+	for _, tc := range []struct {
+		name, rows, observed string
+	}{
+		{"untagged", subnet + "," + other, "observed subnet ID 31, fabric ID 7, VLAN resource ID 9, tag 0"},
+		{"different live tag", strings.Replace(subnet, `"vid":0`, `"vid":17`, 1), "observed subnet ID 31, fabric ID 7, VLAN resource ID 9, tag 17"},
+		{"duplicate CIDR", subnet + "," + strings.Replace(subnet, "31", "32", 1), ""},
+		{"duplicate ID", strings.Replace(other, "32", "31", 1) + "," + subnet, ""},
+		{"overlap last", subnet + "," + overlap, ""},
+		{"overlap first", overlap + "," + subnet, ""},
+		{"invalid row", subnet + ",null", ""},
+		{"reserved tag", strings.Replace(subnet, `"vid":0`, `"vid":4095`, 1), ""},
+		{"missing fabric", strings.Replace(subnet, `,"fabric_id":7`, "", 1), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, responses := maasFixture(t, t.TempDir())
+			responses["subnets/"] = "[" + tc.rows + "]"
+			err := r.verifySubnet(t.Context(), maasOwnership{}, "192.0.2.0/24", 0)
+			if err == nil {
+				t.Fatal("accepted unowned subnet")
+			}
+			if tc.observed == "" {
+				if strings.Contains(err.Error(), "observed") || strings.Contains(err.Error(), "import") {
+					t.Fatalf("offered an unsafe candidate: %v", err)
+				}
+			} else if !strings.Contains(err.Error(), tc.observed) || !strings.Contains(err.Error(), "ownership review") {
+				t.Fatalf("expected refusal with %q, got %v", tc.observed, err)
+			}
+		})
+	}
+}
+
 func TestBootstrapRangeOwnership(t *testing.T) {
 	const subnet = `{"module":"module.maas","mode":"managed","type":"maas_subnet","name":"lab","instances":[{"attributes":{"id":"5","gateway_ip":"192.0.2.1","ip_ranges":[]}}]}`
 	const reserved = `{"module":"module.maas","mode":"managed","type":"maas_subnet_ip_range","name":"reserved","instances":[{"attributes":{"id":"6","subnet":"5",` + rangeAttrs + `}}]}`

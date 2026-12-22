@@ -182,12 +182,18 @@ func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string,
 		return fmt.Errorf("missing MAAS subnet inventory")
 	}
 	review := fmt.Errorf("MAAS subnet %s needs ownership review before Terraform, see docs/network-cutover.md", cidr)
+	seen := make(map[int]bool)
+	var discovered error
 	found := false
 	for _, s := range inventory {
 		p, err := netip.ParsePrefix(s.CIDR)
 		if err != nil || p != p.Masked() || s.ID <= 0 {
 			return fmt.Errorf("invalid MAAS subnet identity")
 		}
+		if seen[s.ID] {
+			return fmt.Errorf("ambiguous MAAS subnet identity")
+		}
+		seen[s.ID] = true
 		if p != prefix {
 			if strconv.Itoa(s.ID) == m.subnet.ID || p.Overlaps(prefix) {
 				return review
@@ -199,8 +205,13 @@ func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string,
 		}
 		found = true
 		v := s.VLAN
-		if v.ID <= 0 || v.Fabric == nil || *v.Fabric < 0 || v.VID == nil {
+		if v.ID <= 0 || v.Fabric == nil || *v.Fabric < 0 || v.VID == nil || *v.VID < 0 || *v.VID > 4094 {
 			return fmt.Errorf("invalid MAAS VLAN identity")
+		}
+		if m.subnet.ID == "" && m.fabric.ID == "" {
+			// A later duplicate or overlap invalidates the observed identity.
+			discovered = fmt.Errorf("%w (observed subnet ID %d, fabric ID %d, VLAN resource ID %d, tag %d)", review, s.ID, *v.Fabric, v.ID, *v.VID)
+			continue
 		}
 		if m.subnet.ID != strconv.Itoa(s.ID) || m.subnet.CIDR != cidr || m.fabric.ID != strconv.Itoa(*v.Fabric) || m.subnet.Fabric != m.fabric.ID || *v.VID != vid {
 			return review
@@ -218,5 +229,5 @@ func (r *Runner) verifySubnet(ctx context.Context, m maasOwnership, cidr string,
 	if !found && m.vlan.ID != "" {
 		return r.verifyPartialVLAN(ctx, m.vlan, vid)
 	}
-	return nil
+	return discovered
 }
