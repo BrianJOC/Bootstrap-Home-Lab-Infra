@@ -6,6 +6,36 @@ import (
 	"testing"
 )
 
+func TestMAASLocalStateAddresses(t *testing.T) {
+	const untagged = `{"module":"module.maas","mode":"data","type":"maas_vlan","name":"untagged","instances":[{"index_key":0,"attributes":{"id":"9"}}]}`
+	const space = `{"module":"module.maas","mode":"managed","type":"maas_space","name":"homelab","instances":[{"attributes":{"id":"7"}}]}`
+	const optional = `{"module":"module.maas","mode":"managed","type":"maas_ssh_keys","name":"deployment","instances":[]}`
+	for _, tc := range []struct {
+		name, resources string
+		allow           bool
+	}{
+		{"reviewed controller", untagged + "," + space + "," + optional, true},
+		{"empty data", strings.Replace(untagged, `[{"index_key":0,"attributes":{"id":"9"}}]`, "[]", 1), true},
+		{"other provider", `{"mode":"managed","type":"terraform_data","name":"other","instances":[{"index_key":"0"}]}`, true},
+		{"foreign VLAN", strings.Replace(untagged, "module.maas", "module.other", 1), false},
+		{"string VLAN index", strings.Replace(untagged, `"index_key":0`, `"index_key":"0"`, 1), false},
+		{"nonzero VLAN index", strings.Replace(untagged, `"index_key":0`, `"index_key":1`, 1), false},
+		{"unknown MAAS type", strings.Replace(space, "maas_space", "maas_machine", 1), false},
+		{"unreviewed space", strings.Replace(space, "homelab", "other", 1), false},
+		{"foreign space", strings.Replace(space, "module.maas", "module.other", 1), false},
+		{"foreign count zero", strings.Replace(optional, "module.maas", "module.other", 1), false},
+		{"duplicate count zero", optional + "," + optional, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := []byte(`{"version":4,"lineage":"fixture","resources":[` + tc.resources + `]}`)
+			var m maasOwnership
+			if err := m.localState(state, MAASRangeInputs{Gateway: "192.0.2.1"}); (err == nil) != tc.allow {
+				t.Fatalf("allow=%v, got %v", tc.allow, err)
+			}
+		})
+	}
+}
+
 func TestMAASPlanRequiresProtectedResources(t *testing.T) {
 	r, responses := maasFixture(t, t.TempDir())
 	key := migrationInventory(t, r, responses)

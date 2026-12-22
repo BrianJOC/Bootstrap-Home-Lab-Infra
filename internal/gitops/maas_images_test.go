@@ -47,6 +47,8 @@ func TestMAASUnselectedArchitecture(t *testing.T) {
 func TestMAASIncompleteImageIdentity(t *testing.T) {
 	for _, tc := range []struct{ name, row string }{
 		{"missing architecture", missingImageArch},
+		{"duplicate image ID", detail},
+		{"duplicate unrelated ID", `{"id":16,"name":"ubuntu/jammy","architecture":"arm64/generic"}`},
 		{"missing name", `{"id":17,"architecture":"amd64/ga-24.04"}`},
 		{"missing unrelated ID", `{"name":"ubuntu/jammy","architecture":"arm64/generic"}`},
 		{"invalid unrelated ID", `{"id":0,"name":"ubuntu/jammy","architecture":"arm64/generic"}`},

@@ -83,7 +83,11 @@ type reviewedNode struct {
 }
 
 func (r *Runner) reviewedNodes() (map[string]reviewedNode, error) {
-	dir := filepath.Join(r.Project, "infrastructure/nodes")
+	const nodeDir = "infrastructure/nodes"
+	dir, err := LocalPath(r.Project, nodeDir)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -93,7 +97,11 @@ func (r *Runner) reviewedNodes() (map[string]reviewedNode, error) {
 		if !strings.HasSuffix(entry.Name(), ".yaml") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		path, err := LocalPath(r.Project, filepath.Join(nodeDir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(path)
 		if err != nil {
 			return nil, err
 		}
@@ -448,11 +456,16 @@ func (r *Runner) verifyDeployment(ctx context.Context, installs []machineIdentit
 	if err := r.maasRead(ctx, "boot-resources", &images); err != nil {
 		return err
 	}
+	if images == nil {
+		return fmt.Errorf("missing MAAS boot resources")
+	}
+	seen := make(map[int]bool, len(images))
 	for _, image := range images {
-		if image.ID <= 0 || image.Name == "" || image.Architecture == "" ||
+		if image.ID <= 0 || seen[image.ID] || image.Name == "" || image.Architecture == "" ||
 			strings.TrimSpace(image.Name) != image.Name || strings.TrimSpace(image.Architecture) != image.Architecture {
-			return fmt.Errorf("incomplete image identity")
+			return fmt.Errorf("incomplete or duplicate image identity")
 		}
+		seen[image.ID] = true
 	}
 	for _, m := range installs {
 		arch, _, _ := strings.Cut(m.Architecture, "/")

@@ -86,52 +86,62 @@ func (m *maasOwnership) localState(data []byte, review MAASRangeInputs) error {
 	if json.Unmarshal(data, &state) != nil || state.Version != 4 || state.Lineage == "" || state.Resources == nil {
 		return fmt.Errorf("invalid bootstrap-maas state")
 	}
-	seenRanges := map[string]bool{}
-	seenVLAN := false
+	seen := map[string]bool{}
 	for _, res := range state.Resources {
+		if !strings.HasPrefix(res.Type, "maas_") {
+			continue
+		}
+		identityErr := fmt.Errorf("unexpected or duplicate MAAS resource identity requires ownership review")
 		switch res.Type {
-		case "maas_boot_source_selection", "maas_ssh_keys", "maas_fabric", "maas_subnet", "maas_vlan":
-		case "maas_subnet_ip_range":
-			if res.Module != "module.maas" || res.Mode != "managed" || seenRanges[res.Name] {
-				return errRangeReview
-			}
-			seenRanges[res.Name] = true
 		case "maas_vlan_dhcp":
 			return fmt.Errorf("DHCP ownership requires manual cutover")
-		default:
-			continue
+		case "maas_vlan":
+			identityErr = errVLANReview
+		case "maas_subnet_ip_range":
+			identityErr = errRangeReview
 		}
-		if res.Mode == "data" && res.Type == "maas_vlan" && res.Name == "untagged" {
-			continue
+		if res.Module != "module.maas" || strings.ContainsAny(res.Name, "[]") {
+			return identityErr
 		}
-		if res.Type == "maas_vlan" {
-			if seenVLAN || len(res.Instances) == 1 && res.Instances[0].Index != float64(0) {
-				return errVLANReview
-			}
-			seenVLAN = true
+		address := res.Module + "."
+		if res.Mode == "data" {
+			address += "data."
+		} else if res.Mode != "managed" {
+			return identityErr
 		}
+		address += res.Type + "." + res.Name
+		// Match the plan guard's fixed addresses without coercing a for_each
+		// string key into a numeric count index.
+		counted := controllerMAASResources[address+"[0]"] == res.Type
+		if counted {
+			address += "[0]"
+		}
+		if controllerMAASResources[address] != res.Type || seen[address] {
+			return identityErr
+		}
+		seen[address] = true
 		// Terraform retains the resource with instances: [] when count is zero.
-		if res.Module == "module.maas" && res.Mode == "managed" && res.Instances != nil && len(res.Instances) == 0 &&
-			(res.Type == "maas_ssh_keys" && res.Name == "deployment" || res.Type == "maas_vlan" && res.Name == "lab" ||
-				res.Type == "maas_subnet_ip_range" && res.Name == "pool") {
+		if counted && res.Instances != nil && len(res.Instances) == 0 {
 			continue
 		}
-		if res.Mode != "managed" || len(res.Instances) != 1 {
+		if len(res.Instances) != 1 {
 			return fmt.Errorf("ambiguous MAAS ownership")
 		}
 		i := res.Instances[0]
+		if counted && i.Index != float64(0) || !counted && i.Index != nil {
+			return identityErr
+		}
 		if i.Status != "" || i.Deposed != "" {
 			return fmt.Errorf("inspect interrupted MAAS state before resuming")
+		}
+		if res.Mode == "data" || res.Type == "maas_configuration" || res.Type == "maas_space" {
+			continue
 		}
 		if res.Type == "maas_subnet_ip_range" {
 			if err := m.recordRange(res.Name, i.Index, i.Attributes); err != nil {
 				return err
 			}
 			continue
-		}
-		address := res.Module + "." + res.Type + "." + res.Name
-		if i.Index != nil {
-			address += fmt.Sprintf("[%v]", i.Index)
 		}
 		if res.Type == "maas_subnet" || res.Type == "maas_fabric" || res.Type == "maas_vlan" {
 			if err := m.recordNetwork(address, i.Attributes); err != nil {

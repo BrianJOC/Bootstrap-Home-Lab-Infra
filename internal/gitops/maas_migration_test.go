@@ -74,6 +74,7 @@ func TestMAASMigrationOwnership(t *testing.T) {
 		want                      string
 	}{
 		{"managed", "", "", key, state, ""},
+		{"string key index", "", "", key, bytes.Replace(state, []byte(`"index_key":0`), []byte(`"index_key":"0"`), 1), "identity"},
 		{"fresh optional key", selectionPath, "[" + focal + "]", "", nil, ""},
 		{"unmanaged", "", "", key, nil, "ownership review"},
 		{"missing source", "boot-sources/", "[]", key, state, "source"},

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -69,6 +71,28 @@ func maasFixture(t *testing.T, project string) (*Runner, maasResponses) {
 	return &Runner{Project: project, HTTP: &http.Client{Transport: responses}, credentials: map[string]string{"maas_api_key": "a:b:c"}, platform: Platform{Roots: []Root{{State: "bootstrap-maas", Variables: "vars.json"}}}}, responses
 }
 
+func TestReviewedNodesRejectSymlinks(t *testing.T) {
+	for _, path := range []string{"infrastructure", "infrastructure/nodes", "infrastructure/nodes/pilot.yaml"} {
+		t.Run(path, func(t *testing.T) {
+			r := Runner{Project: t.TempDir()}
+			outside := t.TempDir()
+			if err := writeFile(outside, "infrastructure/nodes/pilot.yaml", []byte(deployYaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(r.Project, path)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(outside, path), link); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.reviewedNodes(); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected symlink refusal, got %v", err)
+			}
+		})
+	}
+}
+
 func TestMAASPreflight(t *testing.T) {
 	deployed := strings.Replace(inventory, "Ready", "Deployed", 1)
 	legacyParams := strings.Replace(params, `"system_id":"pilot1"`, `"system_id":""`, 1)
@@ -96,6 +120,7 @@ func TestMAASPreflight(t *testing.T) {
 		{"malformed key", install, deployYaml, "account/prefs/sshkeys/", `[{"key":"ssh-ed25519 fixtureextra"}]`, "maas_ssh_public_key"},
 		{"wrong rack", install, deployYaml, "rackcontrollers/", "[" + strings.Replace(healthyRack, "192.0.2.1", "10.0.0.1", 1) + "]", "rack"},
 		{"empty image", install, deployYaml, "boot-resources/", "[]", "complete"},
+		{"null images", install, deployYaml, "boot-resources/", "null", "missing MAAS boot resources"},
 		{"incomplete", install, deployYaml, "boot-resources/16/", strings.Replace(detail, "true", "false", 1), "complete"},
 		{"busy", install, deployYaml, "machines/", strings.Replace(inventory, "Ready", "Allocated", 1), "Ready"},
 		{"wrong MAC", install, deployYaml, "machines/", strings.ReplaceAll(inventory, "cd:01", "cd:02"), "MAC"},
