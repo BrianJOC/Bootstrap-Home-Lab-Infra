@@ -6,16 +6,38 @@ variable "internal_domain" {
 variable "lab_subnet" {
   type        = string
   description = "CIDR of the lab VLAN subnet (e.g. 10.10.10.0/24)"
+  nullable    = false
+
+  validation {
+    condition = try(
+      local.ipv4.network != null &&
+      var.lab_subnet == format("%s/%d", local.lab_addresses.network, tonumber(split("/", var.lab_subnet)[1])),
+      false
+    )
+    error_message = "lab_subnet must be a canonical IPv4 network CIDR."
+  }
 }
 
 variable "lab_vlan_id" {
   type        = number
   description = "VLAN ID for the lab segment as configured on Unifi"
+  nullable    = false
+
+  validation {
+    condition     = var.lab_vlan_id >= 0 && var.lab_vlan_id <= 4094 && floor(var.lab_vlan_id) == var.lab_vlan_id
+    error_message = "lab_vlan_id must be an integer from 0 (untagged) through 4094."
+  }
 }
 
 variable "dns_server" {
   type        = string
   description = "IP address of the Technitium DNS server to configure as MAAS upstream"
+  nullable    = false
+
+  validation {
+    condition     = local.ipv4.server != null && !contains([local.ipv4.network, local.ipv4.broadcast, local.ipv4.gateway], local.ipv4.server)
+    error_message = "dns_server must be a usable Technitium IPv4 address distinct from the lab gateway."
+  }
 }
 
 variable "maas_boot_source_id" {
@@ -40,6 +62,12 @@ variable "maas_ssh_public_key" {
 variable "lab_gateway" {
   type        = string
   description = "Default gateway IP for the lab subnet"
+  nullable    = false
+
+  validation {
+    condition     = try(local.ipv4.network < local.ipv4.gateway && local.ipv4.gateway < local.ipv4.broadcast, false)
+    error_message = "lab_gateway must be a usable IPv4 address inside lab_subnet."
+  }
 }
 
 variable "dhcp_range_low" {
@@ -80,14 +108,10 @@ variable "maas_dhcp_enabled" {
 
   validation {
     condition = !var.maas_dhcp_enabled || try(
-      var.lab_vlan_id >= 0 && var.lab_vlan_id <= 4094 && floor(var.lab_vlan_id) == var.lab_vlan_id &&
-      split("/", var.lab_subnet)[0] == local.lab_addresses.network &&
       local.ipv4.network < local.ipv4.low && local.ipv4.low < local.ipv4.high && local.ipv4.high < local.ipv4.broadcast &&
-      local.ipv4.network < local.ipv4.gateway && local.ipv4.gateway < local.ipv4.broadcast &&
-      !contains([local.ipv4.network, local.ipv4.broadcast, local.ipv4.gateway], local.ipv4.server) &&
       alltrue([for ip in [local.ipv4.gateway, local.ipv4.server] : ip < local.ipv4.low || ip > local.ipv4.high]),
       false
     )
-    error_message = "maas_dhcp_enabled requires VLAN 0–4094, an IPv4 network, a usable lab gateway and increasing usable in-subnet endpoints excluding the gateway and Technitium."
+    error_message = "maas_dhcp_enabled requires increasing usable in-subnet endpoints excluding the gateway and Technitium."
   }
 }

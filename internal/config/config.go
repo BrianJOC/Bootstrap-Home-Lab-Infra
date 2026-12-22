@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -297,15 +296,20 @@ func Load(configPath, envPath string) (*RunConfig, error) {
 	if err == nil {
 		// A bool field alone also accepts YAML 1.1 aliases such as "yes"
 		// and treats an explicit null like an omitted value.
+		// Decoding straight into an int would also truncate fractional VLAN IDs.
 		var flags struct {
 			DHCP any `yaml:"maas_dhcp_enabled"`
+			VLAN any `yaml:"lab_vlan_id"`
 		}
-		flags.DHCP = false
+		flags.DHCP, flags.VLAN = false, 0
 		if err := yaml.Unmarshal(data, &flags); err != nil {
 			return nil, fmt.Errorf("parsing config file %q: %w", configPath, err)
 		}
 		if _, ok := flags.DHCP.(bool); !ok {
 			return nil, fmt.Errorf("maas_dhcp_enabled must be a boolean")
+		}
+		if _, ok := flags.VLAN.(int); !ok {
+			return nil, fmt.Errorf("lab_vlan_id must be an integer")
 		}
 		decoder := yaml.NewDecoder(bytes.NewReader(data))
 		decoder.KnownFields(true)
@@ -399,17 +403,8 @@ func Validate(rc *RunConfig) error {
 		return fmt.Errorf("vault_init_output_path must be absolute")
 	}
 
-	serverIP := net.ParseIP(rc.BootstrapServerIP)
-	if serverIP == nil {
-		return fmt.Errorf("bootstrap_server_ip %q is not a valid IP address", rc.BootstrapServerIP)
-	}
-	_, labNet, err := net.ParseCIDR(rc.LabVLANSubnet)
-	if err != nil {
-		return fmt.Errorf("lab_vlan_subnet %q is not a valid CIDR: %w", rc.LabVLANSubnet, err)
-	}
-	gateway := net.ParseIP(rc.LabGateway)
-	if gateway == nil || !labNet.Contains(gateway) {
-		return fmt.Errorf("lab_gateway %q must be an IP inside lab_vlan_subnet", rc.LabGateway)
+	if err := rc.ValidateLabNetwork(); err != nil {
+		return err
 	}
 	if _, err := rc.MAASBootSource(); err != nil {
 		return err
@@ -418,11 +413,6 @@ func Validate(rc *RunConfig) error {
 		key, _, _, _, err := gossh.ParseAuthorizedKey([]byte(rc.MAASDeploymentPublicKey))
 		if err != nil || key.Type() != gossh.KeyAlgoED25519 || strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))) != rc.MAASDeploymentPublicKey {
 			return fmt.Errorf("maas_ssh_public_key must be a single Ed25519 public key without a comment")
-		}
-	}
-	if rc.MAASDHCPEnabled {
-		if err := validateDHCPRange(rc.Config); err != nil {
-			return err
 		}
 	}
 
@@ -530,10 +520,9 @@ func Validate(rc *RunConfig) error {
 	return nil
 }
 
-func validateDHCPRange(c *Config) error {
-	if !labInterfaceRE.MatchString(c.LabVLANInterface) || c.LabVLANInterface == "lo" {
-		return fmt.Errorf("lab_vlan_interface must name one non-loopback lab interface")
-	}
+// ValidateLabNetwork checks the MAAS subnet even when UniFi serves DHCP.
+// Only dynamic range preparation requires an interface and pool endpoints.
+func (c *Config) ValidateLabNetwork() error {
 	if c.LabVLANID < 0 || c.LabVLANID > 4094 {
 		return fmt.Errorf("lab_vlan_id must be 0 (untagged) or 1 through 4094")
 	}
@@ -545,15 +534,21 @@ func validateDHCPRange(c *Config) error {
 	usable := func(ip netip.Addr) bool {
 		return ip.Is4() && network.Contains(ip.Prev()) && network.Contains(ip.Next())
 	}
-	low, _ := netip.ParseAddr(c.DHCPRangeLow)
-	high, _ := netip.ParseAddr(c.DHCPRangeHigh)
-	if !usable(low) || !usable(high) || !low.Less(high) {
-		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be increasing usable IPv4 addresses inside lab_vlan_subnet")
-	}
 	gateway, _ := netip.ParseAddr(c.LabGateway)
 	server, _ := netip.ParseAddr(c.BootstrapServerIP)
 	if !usable(gateway) || !server.Is4() || gateway == server || (network.Contains(server) && !usable(server)) {
 		return fmt.Errorf("lab_gateway and bootstrap_server_ip must be distinct usable IPv4 addresses with the gateway on the lab subnet")
+	}
+	if !c.MAASDHCPEnabled {
+		return nil
+	}
+	if !labInterfaceRE.MatchString(c.LabVLANInterface) || c.LabVLANInterface == "lo" {
+		return fmt.Errorf("lab_vlan_interface must name one non-loopback lab interface")
+	}
+	low, _ := netip.ParseAddr(c.DHCPRangeLow)
+	high, _ := netip.ParseAddr(c.DHCPRangeHigh)
+	if !usable(low) || !usable(high) || !low.Less(high) {
+		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be increasing usable IPv4 addresses inside lab_vlan_subnet")
 	}
 	for _, reserved := range []netip.Addr{gateway, server} {
 		if !reserved.Less(low) && !high.Less(reserved) {

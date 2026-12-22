@@ -49,13 +49,29 @@
             subnet = ipaddress.IPv4Network(sys.argv[1])
             low, high, gateway = map(ipaddress.IPv4Address, sys.argv[2:5])
             selected = sys.argv[5]
+            seen = set()
             connected = False
             for link in json.load(sys.stdin):
+                name = link["ifname"]
+                if not name or name in seen or link["ifindex"] <= 0:
+                    sys.exit("Incomplete or ambiguous local interface data")
+                seen.add(name)
+                if name == selected:
+                    flags = set(link["flags"])
+                    if not {"UP", "LOWER_UP"} <= flags or "LOOPBACK" in flags:
+                        sys.exit("Selected interface is down or loopback")
                 for row in link["addr_info"]:
-                    addr = ipaddress.IPv4Interface(f"{row['local']}/{row['prefixlen']}")
-                    if low <= addr.ip <= high or addr.ip == gateway:
+                    addr = ipaddress.IPv4Address(row["local"])
+                    prefix = row["prefixlen"]
+                    if row["family"] != "inet" or type(prefix) is not int or not 0 <= prefix <= 32:
+                        sys.exit("Invalid local interface address")
+                    if low <= addr <= high or addr == gateway:
                         sys.exit("Dynamic range or gateway overlaps a local address")
-                    if link["ifname"] == selected and addr.network == subnet:
+                    if name == selected and addr in subnet:
+                        if (connected or prefix != subnet.prefixlen
+                                or addr in (subnet.network_address, subnet.broadcast_address)
+                                or any(row.get(flag) for flag in ("tentative", "deprecated", "dadfailed"))):
+                            sys.exit("Selected interface has an ambiguous or unusable subnet address")
                         connected = True
             if not connected:
                 sys.exit("Selected interface has no address on the specified lab subnet")

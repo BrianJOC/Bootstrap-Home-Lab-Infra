@@ -544,3 +544,53 @@ func TestMAASDHCPRange(t *testing.T) {
 		t.Fatalf("rejected valid range across octets: %v", err)
 	}
 }
+
+func TestLabNetwork(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		newConfig := func() *RunConfig {
+			rc := validRunConfig()
+			if enabled {
+				rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "eth0.17"
+				rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			}
+			return rc
+		}
+		for _, id := range []int{0, 4094} {
+			rc := newConfig()
+			rc.LabVLANID = id
+			if err := Validate(rc); err != nil {
+				t.Errorf("DHCP %t VLAN %d: %v", enabled, id, err)
+			}
+		}
+		for name, edit := range map[string]func(*RunConfig){
+			"negative VLAN": func(c *RunConfig) { c.LabVLANID = -1 },
+			"reserved VLAN": func(c *RunConfig) { c.LabVLANID = 4095 },
+			"host bits":     func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.2/24" },
+			"padded prefix": func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.0/024" },
+			"IPv6":          func(c *RunConfig) { c.LabVLANSubnet, c.LabGateway = "fd00::/64", "fd00::1" },
+			"network":       func(c *RunConfig) { c.LabGateway = "10.0.0.0" },
+			"broadcast":     func(c *RunConfig) { c.LabGateway = "10.0.0.255" },
+			"mapped":        func(c *RunConfig) { c.LabGateway = "::ffff:10.0.0.1" },
+			"outside":       func(c *RunConfig) { c.LabGateway = "10.0.1.1" },
+			"DNS collision": func(c *RunConfig) { c.BootstrapServerIP = c.LabGateway },
+		} {
+			rc := newConfig()
+			edit(rc)
+			if err := Validate(rc); err == nil {
+				t.Errorf("DHCP %t accepted %s", enabled, name)
+			}
+		}
+	}
+}
+
+func TestLabNetworkVLANType(t *testing.T) {
+	for _, value := range []string{"-0.5", "1.5", "null", "true", `"1"`} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("lab_vlan_id: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path, ""); err == nil {
+			t.Errorf("accepted non-integer VLAN %s", value)
+		}
+	}
+}

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
-	"regexp"
 	"slices"
-	"strings"
 	"time"
+
+	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
 
 type plannedVariable struct {
@@ -21,8 +21,6 @@ type labInterface struct {
 	index   int
 	address netip.Addr
 }
-
-var labInterfaceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$`)
 
 func dhcpEnabled(inputs map[string]any) (bool, error) {
 	flag, present := inputs["maas_dhcp_enabled"]
@@ -190,38 +188,30 @@ func (r *Runner) checkDHCP(ctx context.Context, inputs map[string]any, saved map
 	if err != nil {
 		return selected, err
 	}
-	if !enabled && saved == nil && !slices.ContainsFunc(changes, func(c resourceChange) bool { return strings.HasPrefix(c.Type, "maas_") }) {
-		return selected, nil
-	}
 	if r.platform.Address != "" && r.platform.Address != inputs["dns_server"] {
 		return selected, fmt.Errorf("MAAS DNS must use the Technitium server")
 	}
-	if err := checkDHCPPlan(inputs, saved, changes, enabled); err != nil || !enabled {
+	if err := checkDHCPPlan(inputs, saved, changes, enabled); err != nil {
 		return selected, err
 	}
-	name, _ := inputs["lab_vlan_interface"].(string)
-	readIP := func(key string) netip.Addr {
-		s, _ := inputs[key].(string)
-		ip, _ := netip.ParseAddr(s)
-		return ip
+	// checkDHCPPlan has already checked the numeric VLAN before conversion.
+	vid, _ := inputs["lab_vlan_id"].(float64)
+	lab := config.Config{LabVLANID: int(vid), MAASDHCPEnabled: enabled}
+	lab.LabVLANInterface, _ = inputs["lab_vlan_interface"].(string)
+	lab.LabVLANSubnet, _ = inputs["lab_subnet"].(string)
+	lab.LabGateway, _ = inputs["lab_gateway"].(string)
+	lab.BootstrapServerIP, _ = inputs["dns_server"].(string)
+	lab.DHCPRangeLow, _ = inputs["dhcp_range_low"].(string)
+	lab.DHCPRangeHigh, _ = inputs["dhcp_range_high"].(string)
+	if err := lab.ValidateLabNetwork(); err != nil || !enabled {
+		return selected, err
 	}
-	cidr, _ := inputs["lab_subnet"].(string)
-	network, err := netip.ParsePrefix(cidr)
-	low, high := readIP("dhcp_range_low"), readIP("dhcp_range_high")
-	gateway, dns := readIP("lab_gateway"), readIP("dns_server")
-	usable := func(ip netip.Addr) bool {
-		return ip.Is4() && network.Contains(ip.Prev()) && network.Contains(ip.Next())
-	}
+	network, _ := netip.ParsePrefix(lab.LabVLANSubnet)
+	gateway, _ := netip.ParseAddr(lab.LabGateway)
+	low, _ := netip.ParseAddr(lab.DHCPRangeLow)
+	high, _ := netip.ParseAddr(lab.DHCPRangeHigh)
 	inPool := func(ip netip.Addr) bool { return !ip.Less(low) && !high.Less(ip) }
-	vlan, validID := inputs["lab_vlan_id"].(float64)
-	if err != nil || network.Masked() != network || !labInterfaceName.MatchString(name) || name == "lo" ||
-		!validID || vlan < 0 || vlan > 4094 || vlan != float64(int(vlan)) ||
-		!usable(low) || !usable(high) || !low.Less(high) || !usable(gateway) || inPool(gateway) ||
-		!dns.Is4() || network.Contains(dns) && !usable(dns) || inPool(dns) || gateway == dns {
-		return selected, fmt.Errorf("invalid DHCP interface, subnet, range, gateway or DNS address")
-	}
-
-	return r.checkLabInterface(ctx, name, network, gateway, inPool)
+	return r.checkLabInterface(ctx, lab.LabVLANInterface, network, gateway, inPool)
 }
 
 func (r *Runner) checkLabInterface(ctx context.Context, name string, network netip.Prefix, gateway netip.Addr, inPool func(netip.Addr) bool) (labInterface, error) {

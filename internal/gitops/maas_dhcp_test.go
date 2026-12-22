@@ -60,9 +60,10 @@ func TestMAASDHCPPlans(t *testing.T) {
 				t.Fatal(err)
 			}
 			rc.InternalDomain, rc.BootstrapServerIP = "home.example.com", "192.0.2.10"
-			rc.LabVLANID, rc.LabVLANInterface = 17, "eth0.17"
+			rc.LabVLANID = 17
 			rc.LabVLANSubnet, rc.LabGateway = "192.0.2.0/24", "192.0.2.1"
 			if tc.enabled {
+				rc.LabVLANInterface = "eth0.17"
 				rc.DHCPRangeLow, rc.DHCPRangeHigh = "192.0.2.100", "192.0.2.199"
 			}
 			if err := SeedProject("../..", project, rc.Config); err != nil {
@@ -99,7 +100,7 @@ func TestMAASDHCPPlans(t *testing.T) {
 			}
 			if tc.name == "omitted" {
 				// Also exercise the Terraform defaults on a project without any DHCP inputs.
-				for _, key := range []string{"maas_dhcp_enabled", "dhcp_range_low", "dhcp_range_high"} {
+				for _, key := range []string{"maas_dhcp_enabled", "dhcp_range_low", "dhcp_range_high", "lab_vlan_interface"} {
 					delete(inputs, key)
 				}
 				writeInputs()
@@ -141,6 +142,26 @@ func TestMAASDHCPPlans(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			for name, override := range map[string]string{
+				"negative VLAN":   "lab_vlan_id=-1",
+				"VLAN":            "lab_vlan_id=4095",
+				"fractional VLAN": "lab_vlan_id=7.5",
+				"host bits":       "lab_subnet=192.0.2.10/24",
+				"padded prefix":   "lab_subnet=192.0.2.0/024",
+				"IPv6":            "lab_subnet=fd00::/64",
+				"network gateway": "lab_gateway=192.0.2.0",
+				"invalid gateway": "lab_gateway=192.0.2.255",
+				"outside gateway": "lab_gateway=192.0.3.1",
+				"DNS collision":   "dns_server=192.0.2.1",
+			} {
+				t.Run(name, func(t *testing.T) {
+					out := f.tf(t, true, append(args, "-var="+override)...)
+					key, _, _ := strings.Cut(override, "=")
+					if !strings.Contains(string(out), "Invalid value for variable") || !strings.Contains(string(out), key) {
+						t.Fatalf("expected %s validation diagnostic", key)
+					}
+				})
+			}
 			if tc.name == "false" {
 				// Exercise an edited module with the locked provider, including
 				// a value Terraform cannot resolve until the fabric is created.
@@ -168,18 +189,15 @@ func TestMAASDHCPPlans(t *testing.T) {
 				return
 			}
 			for name, override := range map[string]string{
-				"missing":         "dhcp_range_low=",
-				"outside":         "dhcp_range_high=192.0.3.1",
-				"wrong family":    "dhcp_range_high=2001:db8::1",
-				"unordered":       "dhcp_range_high=192.0.2.99",
-				"equal":           "dhcp_range_high=192.0.2.100",
-				"network":         "dhcp_range_low=192.0.2.0",
-				"broadcast":       "dhcp_range_high=192.0.2.255",
-				"gateway":         "lab_gateway=192.0.2.150",
-				"invalid gateway": "lab_gateway=192.0.2.255",
-				"server":          "dns_server=192.0.2.100",
-				"host bits":       "lab_subnet=192.0.2.10/24",
-				"VLAN":            "lab_vlan_id=4095",
+				"missing":      "dhcp_range_low=",
+				"outside":      "dhcp_range_high=192.0.3.1",
+				"wrong family": "dhcp_range_high=2001:db8::1",
+				"unordered":    "dhcp_range_high=192.0.2.99",
+				"equal":        "dhcp_range_high=192.0.2.100",
+				"network":      "dhcp_range_low=192.0.2.0",
+				"broadcast":    "dhcp_range_high=192.0.2.255",
+				"gateway":      "lab_gateway=192.0.2.150",
+				"server":       "dns_server=192.0.2.100",
 			} {
 				t.Run(name, func(t *testing.T) {
 					out := f.tf(t, true, append(args, "-var="+override)...)
@@ -315,7 +333,23 @@ func (f *dhcpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f.fixtureTransport.RoundTrip(req)
 }
 
+func TestMAASDHCPMissingPlan(t *testing.T) {
+	r := Runner{platform: Platform{Address: "192.0.2.10"}}
+	for _, dns := range []string{"192.0.2.10", "192.0.2.11"} {
+		inputs := map[string]any{"maas_dhcp_enabled": false, "dns_server": dns}
+		if _, err := r.checkDHCP(t.Context(), inputs, nil, nil); err == nil {
+			t.Errorf("missing saved plan accepted for DNS %s", dns)
+		}
+	}
+}
+
 func TestMAASDHCPDayTwo(t *testing.T) {
+	secondAddress := func(host, prefix int) func(map[string]any, *dhcpExecutor) {
+		return func(_ map[string]any, e *dhcpExecutor) {
+			second := fmt.Sprintf(`,{"family":"inet","local":"192.0.2.%d","prefixlen":%d}`, host, prefix)
+			e.addresses = strings.Replace(labAddresses, "}]", "}"+second+"]", 1)
+		}
+	}
 	editPlan := func(old, replacement string, enabled bool) func(map[string]any, *dhcpExecutor) {
 		return func(v map[string]any, e *dhcpExecutor) {
 			if !enabled {
@@ -371,6 +405,14 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 		{"null flag", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = nil }, "boolean"},
 		{"false bypass", func(v map[string]any, _ *dhcpExecutor) { v["maas_dhcp_enabled"] = false }, "DHCP"},
 		{"missing interface", func(v map[string]any, _ *dhcpExecutor) { delete(v, "lab_vlan_interface") }, "DHCP"},
+		{"two", secondAddress(11, 24), "ambiguous"},
+		{"overlap", secondAddress(101, 24), "overlap"},
+		{"mixed prefix", secondAddress(11, 25), "subnet"},
+		{"disabled host bits", func(v map[string]any, e *dhcpExecutor) {
+			v["lab_subnet"] = "192.0.2.10/24"
+			editPlan("", "", false)(v, e)
+			e.plan = strings.ReplaceAll(e.plan, "192.0.2.0/24", "192.0.2.10/24")
+		}, "subnet"},
 		{"wrong link", func(_ map[string]any, e *dhcpExecutor) {
 			e.addresses = strings.Replace(labAddresses, "eth0.17", "eth1", 1)
 		}, "interface"},
