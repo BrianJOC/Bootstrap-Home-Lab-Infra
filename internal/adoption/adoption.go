@@ -182,7 +182,7 @@ func MergeRequestDescription(audit Audit) string {
 
 This review authorizes registration and commissioning with manual power and
 deploy: false. Verify the PXE NIC first. Commissioning can change hardware
-state. Add reviewed BMC credentials through Vault before changing power type.
+state. Changing the power type requires separate review outside this workflow.
 
 Only a separate review of the Ready system_id and boot MAC may set deploy: true
 to replace its current operating system with Ubuntu 24.04 (noble). Verify the

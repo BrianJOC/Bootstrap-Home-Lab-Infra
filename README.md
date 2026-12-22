@@ -118,7 +118,14 @@ break-glass interface. Normal changes are driven by GitLab.
 
 `just adopt-server <ip>` audits a server over pinned SSH and proposes a registration-only draft MR. Verify the PXE NIC, hostname, architecture and manual power settings. Merging with `deploy: false` authorizes MAAS commissioning, which can reboot the machine and change hardware state. Resolve conflicts through explicit ownership review. Never import by name.
 
+Keep `power_type: manual` even if the audit detects a BMC. Changing the power type requires separate review outside this workflow.
+
 Once commissioning finishes, compare the console and boot NIC with exactly one Ready MAAS machine. In a separate MR set `deploy: true` and add its quoted `system_id` to the same node YAML. Confirm the account SSH key and Ubuntu 24.04 (`noble`) image before authorizing OS replacement and possible disk erasure. Verify the installed OS, machine identity and new SSH fingerprint at the console. Use strict SSH verification and stop on any mismatch. No cluster creation or join follows.
+
+**If provisioning stops**, a machine in Failed commissioning or left Allocated during an interrupted Ubuntu deployment blocks the entire `maas-machines` root, including unrelated nodes. The registration check rejects Failed commissioning. A new deployment requires Ready, even if the previous attempt allocated the correct machine.
+
+- **Before apply**, retry only if you can confirm no operation started and inventory still matches the reviewed state. Discard the rejected plan, correct the preflight issue and run a fresh full plan. For deployment, verify the same unique Ready system ID and boot MAC again.
+- **If commissioning failed, apply started or the outcome is uncertain**, pause reconciliation for the root and request owner review. Preserve current state and any allocation. Compare MAAS events, system ID and boot MAC with Terraform state and the console. Check the OS and disks before deciding how to recover. Do not release the machine, edit state, bypass the check with a targeted apply or replay installation. Resume automation only after the owner confirms recovery and a full plan shows no changes.
 
 For an existing controller, [rehearse migration](#existing-maas-controllers) before enabling the updated project.
 

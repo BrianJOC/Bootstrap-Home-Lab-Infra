@@ -58,6 +58,18 @@ func TestParseAndRenderNode(t *testing.T) {
 	}
 }
 
+func TestAdoptionKeepsPowerManualWithDetectedBMC(t *testing.T) {
+	description := MergeRequestDescription(Audit{BMCStatus: "detected", BMCAddress: "192.0.2.11"})
+	if strings.Contains(description, "Vault") {
+		t.Error("adoption must not suggest configuring BMC power through Vault")
+	}
+	for _, expected := range []string{"manual power", "Changing the power type requires separate review outside this workflow"} {
+		if !strings.Contains(description, expected) {
+			t.Errorf("merge request description missing %q", expected)
+		}
+	}
+}
+
 func TestParseRejectsIncompleteAudit(t *testing.T) {
 	if _, err := Parse("192.0.2.10", "hostname=node1\narchitecture=x86_64\n"); err == nil {
 		t.Fatal("expected incomplete audit to fail")
