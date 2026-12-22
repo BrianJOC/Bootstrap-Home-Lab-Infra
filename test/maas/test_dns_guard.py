@@ -27,6 +27,12 @@ class WiringTests(unittest.TestCase):
         wait = next(t for t in blocks[0]["block"] if t.get("register") == "maas_runtime_ready")
         self.assertIn("DNS guard", wait["until"])
         self.assertIn("healthy", wait["until"])
+        inhibit, fail = blocks[0]["rescue"]
+        sequence = yaml.safe_load((ROLE / "tasks" / inhibit["ansible.builtin.include_tasks"]).read_text())
+        stop = next(task for task in sequence if "ansible.builtin.systemd_service" in task)
+        self.assertEqual(stop["ansible.builtin.systemd_service"],
+                         {"name": "snap.maas.supervisor.service", "state": "stopped", "daemon_reload": True})
+        self.assertIn("ansible.builtin.fail", fail)
         env = jinja2.Environment(undefined=jinja2.StrictUndefined)
         wait_for = env.compile_expression(wait["until"])
         failed = env.compile_expression(wait.get("failed_when", "maas_runtime_ready.rc != 0"))
@@ -371,17 +377,21 @@ class WiringTests(unittest.TestCase):
 
     def test_installed_supervisor_survives_combined_resets(self):
         SPEC.loader.exec_module(guard)
-        tasks = list(self.startup_tasks(True))
+        installed, fresh = {}, {}
+        tasks = list(self.startup_tasks(True, context=installed))
+        list(self.startup_tasks(False, context=fresh))
         inhibitor = guard.OVERRIDE.with_name("inhibit.conf")
         copy = next(t["ansible.builtin.copy"] for t in tasks
                     if t.get("ansible.builtin.copy", {}).get("dest") == str(inhibitor))
         template = jinja2.Template(copy["content"], undefined=jinja2.StrictUndefined)
         target = "maas-dns-repair-blocked.target"
-        self.assertNotIn(target, template.render(maas_supervisor_exists=False, maas_already_installed=False))
+        template.globals.update(fresh)
+        self.assertNotIn(target, template.render(maas_already_installed=False))
+        template.globals.update(installed)
         override = next(t["vars"]["maas_dns_override"] for t in tasks if "maas_dns_override" in t.get("vars", {}))
         # Apply the two empty assignments from a later zz-stale.conf.
         directives = {}
-        for dropin in (template.render(maas_supervisor_exists=True, maas_already_installed=True), override,
+        for dropin in (template.render(maas_already_installed=True), override,
                        "[Unit]\nConditionPathExists=\n[Service]\nExecStartPre=\n"):
             for line in dropin.splitlines():
                 if line.startswith("["):
