@@ -10,8 +10,8 @@ variable "lab_subnet" {
 
   validation {
     condition = try(
-      local.ipv4.network != null &&
-      var.lab_subnet == format("%s/%d", local.lab_addresses.network, tonumber(split("/", var.lab_subnet)[1])),
+      can(cidrnetmask(var.lab_subnet)) &&
+      var.lab_subnet == format("%s/%d", cidrhost(var.lab_subnet, 0), tonumber(split("/", var.lab_subnet)[1])),
       false
     )
     error_message = "lab_subnet must be a canonical IPv4 network CIDR."
@@ -35,7 +35,12 @@ variable "dns_server" {
   nullable    = false
 
   validation {
-    condition     = local.ipv4.server != null && !contains([local.ipv4.network, local.ipv4.broadcast, local.ipv4.gateway], local.ipv4.server)
+    condition = try(
+      can(cidrnetmask("${var.dns_server}/32")) &&
+      cidrhost("${var.dns_server}/32", 0) == var.dns_server &&
+      !contains([local.network, local.broadcast, var.lab_gateway], var.dns_server),
+      false
+    )
     error_message = "dns_server must be a usable Technitium IPv4 address distinct from the lab gateway."
   }
 }
@@ -65,7 +70,12 @@ variable "lab_gateway" {
   nullable    = false
 
   validation {
-    condition     = try(local.ipv4.network < local.ipv4.gateway && local.ipv4.gateway < local.ipv4.broadcast, false)
+    condition = try(
+      cidrhost("${var.lab_gateway}/32", 0) == var.lab_gateway &&
+      cidrhost("${var.lab_gateway}/${local.lab_prefix}", 0) == local.network &&
+      !contains([local.network, local.broadcast], var.lab_gateway),
+      false
+    )
     error_message = "lab_gateway must be a usable IPv4 address inside lab_subnet."
   }
 }
@@ -83,10 +93,14 @@ variable "dhcp_range_high" {
 }
 
 locals {
+  lab_prefix = try(split("/", var.lab_subnet)[1], "")
+  network    = try(cidrhost(var.lab_subnet, 0), "")
+  broadcast  = try(cidrhost(var.lab_subnet, -1), "")
+
   # Compare unsigned IPv4 values, including ranges crossing octet boundaries.
   lab_addresses = {
-    network   = try(cidrhost(var.lab_subnet, 0), "")
-    broadcast = try(cidrhost(var.lab_subnet, -1), "")
+    network   = local.network
+    broadcast = local.broadcast
     gateway   = var.lab_gateway
     server    = var.dns_server
     low       = var.dhcp_range_low

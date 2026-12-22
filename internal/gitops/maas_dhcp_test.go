@@ -130,6 +130,19 @@ func TestMAASDHCPPlans(t *testing.T) {
 			if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, tc.enabled); err != nil {
 				t.Fatal(err)
 			}
+			t.Run("external lab resolver", func(t *testing.T) {
+				inputs["dns_server"] = "198.51.100.10"
+				writeInputs()
+				plan, err := savedPlan()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := checkDHCPPlan(inputs, plan.Variables, plan.Changes, tc.enabled); err != nil {
+					t.Fatal(err)
+				}
+			})
+			inputs["dns_server"] = rc.BootstrapServerIP
+			writeInputs()
 			if tc.name == "omitted" {
 				// MAAS supplies the untagged VLAN. Only a deferred data read is safe.
 				inputs["lab_vlan_id"] = float64(0)
@@ -153,6 +166,9 @@ func TestMAASDHCPPlans(t *testing.T) {
 				"invalid gateway": "lab_gateway=192.0.2.255",
 				"outside gateway": "lab_gateway=192.0.3.1",
 				"DNS collision":   "dns_server=192.0.2.1",
+				"DNS IPv6":        "dns_server=2001:db8::1",
+				"DNS network":     "dns_server=192.0.2.0",
+				"DNS broadcast":   "dns_server=192.0.2.255",
 			} {
 				t.Run(name, func(t *testing.T) {
 					out := f.tf(t, true, append(args, "-var="+override)...)
