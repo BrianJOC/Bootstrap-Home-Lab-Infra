@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
 
 const (
@@ -252,9 +254,8 @@ func (r *Runner) verifyOwnership(ctx context.Context, m maasOwnership) error {
 // An empty ID means the key is absent from a complete inventory. Only
 // bootstrap can create it. Deployment requires a match.
 func (r *Runner) accountKeyID(ctx context.Context, expected string) (string, error) {
-	parsed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(expected))
-	if err != nil || parsed.Type() != ssh.KeyAlgoED25519 || strings.TrimSpace(string(ssh.MarshalAuthorizedKey(parsed))) != expected {
-		return "", fmt.Errorf("expected a single comment-free Ed25519 maas_ssh_public_key")
+	if err := config.ValidateMAASDeploymentKey(expected); err != nil {
+		return "", err
 	}
 	var keys []struct {
 		ID  int

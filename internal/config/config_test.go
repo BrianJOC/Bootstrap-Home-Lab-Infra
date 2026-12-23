@@ -54,7 +54,7 @@ func TestMAASDeploymentPublicKey(t *testing.T) {
 	if err := Validate(rc); err != nil {
 		t.Fatal(err)
 	}
-	for _, invalid := range []string{"ssh-ed25519 bad", value + " extra", "not a public key", value + "\n" + value} {
+	for _, invalid := range []string{"ssh-ed25519 bad", value + " extra", "not a public key", value + "\n" + value, "restrict " + value} {
 		rc.MAASDeploymentPublicKey = invalid
 		if err := Validate(rc); err == nil {
 			t.Fatal("accepted invalid deployment key")

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -52,12 +53,17 @@ const (
 
 func maasFixture(t *testing.T, project string) (*Runner, maasResponses) {
 	t.Helper()
+	return maasFixtureOnSubnet(t, project, "192.0.2.0/24")
+}
+
+func maasFixtureOnSubnet(t *testing.T, project, subnet string) (*Runner, maasResponses) {
+	t.Helper()
 	key, err := ssh.NewPublicKey(make(ed25519.PublicKey, ed25519.PublicKeySize))
 	if err != nil {
 		t.Fatal(err)
 	}
 	expected := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
-	if err = writeFile(project, "vars.json", []byte(`{"lab_subnet":"192.0.2.0/24","maas_ssh_public_key":"`+expected+`"}`), 0600); err != nil {
+	if err = writeFile(project, "vars.json", []byte(`{"lab_subnet":"`+subnet+`","maas_ssh_public_key":"`+expected+`"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	responses := maasResponses{
@@ -177,6 +183,47 @@ func TestMAASPreflight(t *testing.T) {
 				t.Fatalf("wanted %q, got %v", tc.want, err)
 			}
 		})
+	}
+}
+
+func TestMAASRackHost(t *testing.T) {
+	for _, tc := range []struct {
+		name, subnet, addresses string
+		usable                  bool
+	}{
+		{"network", "192.0.2.0/26", `"192.0.2.0"`, false},
+		{"broadcast", "192.0.2.0/26", `"192.0.2.63"`, false},
+		{"mixed", "192.0.2.0/26", `"192.0.2.0","192.0.2.62","192.0.2.63"`, true},
+		{"mapped IPv4", "192.0.2.0/26", `"::ffff:192.0.2.1"`, false},
+		{"zero block", "0.0.0.0/0", `"0.0.0.1"`, false},
+		{"loopback", "0.0.0.0/0", `"127.0.0.1"`, false},
+		{"link local", "0.0.0.0/0", `"169.254.1.1"`, false},
+		{"multicast", "0.0.0.0/0", `"224.1.1.1"`, false},
+		{"reserved", "0.0.0.0/0", `"240.1.1.1"`, false},
+	} {
+		for i, stage := range []string{"preflight", "pre-apply"} {
+			t.Run(tc.name+"/"+stage, func(t *testing.T) {
+				r, responses := maasFixtureOnSubnet(t, t.TempDir(), tc.subnet)
+				if err := writeFile(r.Project, "infrastructure/nodes/pilot.yaml", []byte(deployYaml), 0600); err != nil {
+					t.Fatal(err)
+				}
+				rack := strings.Replace(healthyRack, `"192.0.2.1"`, tc.addresses, 1)
+				probe := &maasReadProbe{maasResponses: responses, path: "rackcontrollers/", failAt: i + 1, replacement: "[" + rack + "]"}
+				r.HTTP.Transport = probe
+				e := &migrationExecutor{fixtureExecutor: fixtureExecutor{applied: map[string]bool{}}, plan: `{"resource_changes":[` + install + `]}`}
+				r.work, r.Output, r.Executor = t.TempDir(), io.Discard, e
+				root := Root{State: "maas-machines", Directory: "terraform"}
+				err := r.terraform(t.Context(), "apply", root, nil)
+				if tc.usable {
+					if err != nil || probe.reads != 2 || !e.applied[root.State] {
+						t.Fatalf("usable rack did not reach apply: %v, %d reads, %v", err, probe.reads, e.calls)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), stage) || !strings.Contains(err.Error(), "rack") ||
+					probe.reads != i+1 || slices.Contains(e.calls, root.State+":apply") {
+					t.Fatalf("expected %s rack refusal before apply: %v, %d reads, %v", stage, err, probe.reads, e.calls)
+				}
+			})
+		}
 	}
 }
 

@@ -93,6 +93,8 @@ func TestMAASMigrationOwnership(t *testing.T) {
 		{"clear", "", "", "", state, "refusing"},
 		{"replace", "", "", key[:len(key)-1] + "B", state, "refusing"},
 		{"comment", selectionPath, "[]", key + " secret-canary", nil, "Ed25519"},
+		{"options", selectionPath, "[]", "restrict " + key, nil, "Ed25519"},
+		{"inventory options", "account/prefs/sshkeys/", `[{"id":33,"key":"restrict ` + key + `"}]`, key, state, "invalid MAAS account key"},
 		{"two keys", selectionPath, "[]", key + "\n" + key, nil, "Ed25519"},
 		{"invalid state", "", "", key, []byte("secret-canary"), "state"},
 		{"interrupted", "", "", key, bytes.Replace(state, []byte(`"schema_version":0`), []byte(`"status":"tainted"`), 1), "interrupted"},

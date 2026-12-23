@@ -410,9 +410,8 @@ func Validate(rc *RunConfig) error {
 		return err
 	}
 	if rc.MAASDeploymentPublicKey != "" {
-		key, _, _, _, err := gossh.ParseAuthorizedKey([]byte(rc.MAASDeploymentPublicKey))
-		if err != nil || key.Type() != gossh.KeyAlgoED25519 || strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))) != rc.MAASDeploymentPublicKey {
-			return fmt.Errorf("maas_ssh_public_key must be a single Ed25519 public key without a comment")
+		if err := ValidateMAASDeploymentKey(rc.MAASDeploymentPublicKey); err != nil {
+			return err
 		}
 	}
 
@@ -520,6 +519,26 @@ func Validate(rc *RunConfig) error {
 	return nil
 }
 
+// ValidateMAASDeploymentKey requires the canonical key configured for deployment.
+// MAAS inventory entries may separately include comments.
+func ValidateMAASDeploymentKey(value string) error {
+	key, _, _, _, err := gossh.ParseAuthorizedKey([]byte(value))
+	if err != nil || key.Type() != gossh.KeyAlgoED25519 || strings.TrimSpace(string(gossh.MarshalAuthorizedKey(key))) != value {
+		return fmt.Errorf("maas_ssh_public_key must be a single Ed25519 public key without a comment")
+	}
+	return nil
+}
+
+func usableIPv4(ip netip.Addr) bool {
+	// IsGlobalUnicast still allows most of 0/8 and 240/4.
+	return ip.Is4() && ip.IsGlobalUnicast() && ip.As4()[0] > 0 && ip.As4()[0] < 224
+}
+
+// IsLabHost requires both neighbours in the subnet to exclude network and broadcast.
+func IsLabHost(network netip.Prefix, ip netip.Addr) bool {
+	return usableIPv4(ip) && network.Contains(ip.Prev()) && network.Contains(ip.Next())
+}
+
 // ValidateLabNetwork checks the MAAS subnet even when UniFi serves DHCP.
 // Only dynamic range preparation requires an interface and pool endpoints.
 func (c *Config) ValidateLabNetwork() error {
@@ -530,17 +549,9 @@ func (c *Config) ValidateLabNetwork() error {
 	if err != nil || !network.Addr().Is4() || network != network.Masked() {
 		return fmt.Errorf("lab_vlan_subnet must be an IPv4 network CIDR")
 	}
-	// IsGlobalUnicast still allows most of 0/8 and 240/4.
-	usable := func(ip netip.Addr) bool {
-		return ip.Is4() && ip.IsGlobalUnicast() && ip.As4()[0] > 0 && ip.As4()[0] < 224
-	}
-	// Both neighbours must be in the subnet, excluding network and broadcast.
-	onLab := func(ip netip.Addr) bool {
-		return network.Contains(ip.Prev()) && network.Contains(ip.Next())
-	}
 	gateway, _ := netip.ParseAddr(c.LabGateway)
 	server, _ := netip.ParseAddr(c.BootstrapServerIP)
-	if !usable(gateway) || !onLab(gateway) || !usable(server) || gateway == server || (network.Contains(server) && !onLab(server)) {
+	if !IsLabHost(network, gateway) || !usableIPv4(server) || gateway == server || (network.Contains(server) && !IsLabHost(network, server)) {
 		return fmt.Errorf("lab_gateway and bootstrap_server_ip must be distinct usable IPv4 addresses with the gateway on the lab subnet")
 	}
 	if !c.MAASDHCPEnabled {
@@ -551,7 +562,7 @@ func (c *Config) ValidateLabNetwork() error {
 	}
 	low, _ := netip.ParseAddr(c.DHCPRangeLow)
 	high, _ := netip.ParseAddr(c.DHCPRangeHigh)
-	if !usable(low) || !onLab(low) || !usable(high) || !onLab(high) || !low.Less(high) {
+	if !IsLabHost(network, low) || !IsLabHost(network, high) || !low.Less(high) {
 		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be increasing usable IPv4 addresses inside lab_vlan_subnet")
 	}
 	// Even usable endpoints can straddle the loopback or link-local block.

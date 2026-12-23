@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/homelab/bootstrap-home-infra/internal/config"
 )
 
 const localMAAS = "http://127.0.0.1:5240/MAAS"
@@ -383,8 +386,8 @@ func (r *Runner) verifyInventory(ctx context.Context, checks []inventoryCheck) e
 }
 
 func (r *Runner) verifyRack(ctx context.Context, cidr string) error {
-	_, network, err := net.ParseCIDR(cidr)
-	if err != nil {
+	network, err := netip.ParsePrefix(cidr)
+	if err != nil || !network.Addr().Is4() || network != network.Masked() {
 		return fmt.Errorf("invalid MAAS lab subnet")
 	}
 	var racks []struct {
@@ -410,17 +413,17 @@ func (r *Runner) verifyRack(ctx context.Context, cidr string) error {
 			status[s.Name] = s.Status
 		}
 		for _, address := range rack.Addresses {
-			ip := net.ParseIP(address)
-			if ip == nil {
+			ip, err := netip.ParseAddr(address)
+			if err != nil || ip.Zone() != "" {
 				return fmt.Errorf("invalid MAAS rack address")
 			}
-			if network.Contains(ip) && status["rackd"] == "running" && status["tftp"] == "running" {
+			if config.IsLabHost(network, ip) && status["rackd"] == "running" && status["tftp"] == "running" {
 				ready = true
 			}
 		}
 	}
 	if !ready {
-		return fmt.Errorf("no running MAAS rack with TFTP and an address on %s", cidr)
+		return fmt.Errorf("no running MAAS rack with TFTP and a usable IPv4 host address on %s", cidr)
 	}
 	return nil
 }
