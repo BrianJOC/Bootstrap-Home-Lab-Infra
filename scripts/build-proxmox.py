@@ -161,9 +161,10 @@ def check(p, machine, network):
     require(str(ip) == p["address"] and network.get("lab_subnet") == str(ip.network)
             and network.get("lab_gateway") == str(gw) and network.get("dns_server") == str(dns),
             "management subnet, gateway and resolver must match bootstrap-maas variables")
-    require(ip.ip != gw and ip.ip != dns and gw in ip.network
-            and not {ip.ip, gw, dns} & {ip.network.network_address, ip.network.broadcast_address}
-            and all(not (a.is_unspecified or a.is_loopback or a.is_multicast) for a in (ip.ip, gw, dns)),
+    addresses = {ip.ip, gw, dns}
+    require(len(addresses) == 3 and gw in ip.network
+            and addresses.isdisjoint({ip.network.network_address, ip.network.broadcast_address})
+            and all(0 < a.packed[0] < 224 and not a.is_loopback and not a.is_link_local for a in addresses),
             "invalid management IP, gateway or resolver")
     check_boot_interface(machine, p["mac"], ip)
 

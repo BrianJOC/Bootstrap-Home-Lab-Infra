@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import shutil
@@ -190,6 +191,45 @@ class MediaTests(unittest.TestCase):
                 self.assertNotIn("sensitive-marker", str(error.exception))
                 build.assert_not_called()
                 self.assertFalse(self.output.exists())
+
+    def write_matching_network(self, address, gateway, dns):
+        ip = ipaddress.IPv4Interface(address)
+        self.path.write_text(media.yaml.safe_dump(self.profile | {
+            "address": address, "gateway": gateway, "technitium": dns}))
+        self.variables.write_text(json.dumps(self.network | {
+            "lab_subnet": str(ip.network), "lab_gateway": gateway, "dns_server": dns}))
+        link, = self.machine["boot_interface"]["links"]
+        link.update(ip_address=str(ip.ip), subnet={"cidr": str(ip.network)})
+        self.inventory.write_text(json.dumps(self.machine))
+
+    def test_unusable_matching_network_stops_before_build(self):
+        cases = [
+            ("192.0.2.72/24", "192.0.2.72", "192.0.2.10"),
+            ("192.0.2.72/24", "192.0.2.1", "192.0.2.72"),
+            ("192.0.2.72/24", "192.0.2.1", "192.0.2.1"),
+            ("169.254.1.72/15", "169.255.1.1", "10.0.0.10"),
+            ("169.255.1.72/15", "169.254.1.1", "10.0.0.10"),
+        ]
+        for dns in ("0.0.0.0", "0.1.2.3", "127.0.0.2", "169.254.1.10", "224.0.0.1",
+                    "240.0.0.1", "255.255.255.255", "192.0.2.0", "192.0.2.255"):
+            cases.append(("192.0.2.72/24", "192.0.2.1", dns))
+        for address, gateway, dns in cases:
+            self.write_matching_network(address, gateway, dns)
+            with self.subTest(address=address, gateway=gateway, dns=dns), patch.object(media, "build") as build:
+                with self.assertRaisesRegex(media.ReviewError, "invalid management IP, gateway or resolver"):
+                    self.invoke()
+                build.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_matching_private_network_allows_off_subnet_technitium(self):
+        self.write_matching_network("10.0.0.72/24", "10.0.0.1", "172.16.1.10")
+        with patch.object(media, "build") as build:
+            self.invoke()
+            build.assert_called_once()
+            network = tomllib.loads(build.call_args.args[2])["network"]
+            self.assertEqual(network["cidr"], "10.0.0.72/24")
+            self.assertEqual(network["gateway"], "10.0.0.1")
+            self.assertEqual(network["dns"], "172.16.1.10")
 
     def test_network_mismatch_stops_before_build(self):
         with patch.object(media, "build") as build:
