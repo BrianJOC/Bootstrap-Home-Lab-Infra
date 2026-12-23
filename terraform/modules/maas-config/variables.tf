@@ -38,6 +38,7 @@ variable "dns_server" {
     condition = try(
       can(cidrnetmask("${var.dns_server}/32")) &&
       cidrhost("${var.dns_server}/32", 0) == var.dns_server &&
+      alltrue([for base, bits in local.unusable_ipv4 : cidrhost("${var.dns_server}/${bits}", 0) != base]) &&
       !contains([local.network, local.broadcast, var.lab_gateway], var.dns_server),
       false
     )
@@ -73,6 +74,7 @@ variable "lab_gateway" {
     condition = try(
       cidrhost("${var.lab_gateway}/32", 0) == var.lab_gateway &&
       cidrhost("${var.lab_gateway}/${local.lab_prefix}", 0) == local.network &&
+      alltrue([for base, bits in local.unusable_ipv4 : cidrhost("${var.lab_gateway}/${bits}", 0) != base]) &&
       !contains([local.network, local.broadcast], var.lab_gateway),
       false
     )
@@ -97,6 +99,14 @@ locals {
   network    = try(cidrhost(var.lab_subnet, 0), "")
   broadcast  = try(cidrhost(var.lab_subnet, -1), "")
 
+  # Network address and prefix length. The final /3 covers multicast and reserved space.
+  unusable_ipv4 = {
+    "0.0.0.0"     = 8
+    "127.0.0.0"   = 8
+    "169.254.0.0" = 16
+    "224.0.0.0"   = 3
+  }
+
   # Compare unsigned IPv4 values, including ranges crossing octet boundaries.
   lab_addresses = {
     network   = local.network
@@ -107,7 +117,7 @@ locals {
     high      = var.dhcp_range_high
   }
   ipv4 = {
-    for name, ip in local.lab_addresses : name => try(
+    for name, ip in merge(local.lab_addresses, { for base in keys(local.unusable_ipv4) : base => base }) : name => try(
       cidrhost("${ip}/32", 0) == ip && can(cidrnetmask("${ip}/32")) ?
       sum([for i, octet in split(".", ip) : tonumber(octet) * pow(256, 3 - i)]) : null,
       null
@@ -123,6 +133,9 @@ variable "maas_dhcp_enabled" {
   validation {
     condition = !var.maas_dhcp_enabled || try(
       local.ipv4.network < local.ipv4.low && local.ipv4.low < local.ipv4.high && local.ipv4.high < local.ipv4.broadcast &&
+      alltrue([for base, bits in local.unusable_ipv4 :
+        local.ipv4.high < local.ipv4[base] || local.ipv4.low >= local.ipv4[base] + pow(2, 32 - bits)
+      ]) &&
       alltrue([for ip in [local.ipv4.gateway, local.ipv4.server] : ip < local.ipv4.low || ip > local.ipv4.high]),
       false
     )

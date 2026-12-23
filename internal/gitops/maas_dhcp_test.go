@@ -155,6 +155,21 @@ func TestMAASDHCPPlans(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			rejectEndpoint := func(t *testing.T, key string, overrides ...string) {
+				t.Helper()
+				out := f.tf(t, true, append(args, overrides...)...)
+				if !strings.Contains(string(out), "Invalid value for variable") || !strings.Contains(string(out), key) {
+					t.Fatalf("expected %s validation to reject %v", key, overrides)
+				}
+			}
+			for _, ip := range []string{"0.0.0.0", "0.1.2.3", "127.0.0.1", "169.254.1.2", "224.0.0.1", "240.0.0.1", "255.255.255.255"} {
+				t.Run("DNS "+ip, func(t *testing.T) {
+					rejectEndpoint(t, "dns_server", "-var=dns_server="+ip)
+				})
+				t.Run("gateway "+ip, func(t *testing.T) {
+					rejectEndpoint(t, "lab_gateway", "-var=lab_subnet=0.0.0.0/0", "-var=lab_gateway="+ip)
+				})
+			}
 			for name, override := range map[string]string{
 				"negative VLAN":   "lab_vlan_id=-1",
 				"VLAN":            "lab_vlan_id=4095",
@@ -203,6 +218,15 @@ func TestMAASDHCPPlans(t *testing.T) {
 			}
 			if !tc.enabled {
 				return
+			}
+			for name, pool := range map[string][2]string{
+				"loopback inside":   {"126.255.255.254", "128.0.0.1"},
+				"link-local inside": {"169.253.255.254", "169.255.0.1"},
+				"multicast high":    {"223.255.255.254", "224.0.0.1"},
+			} {
+				t.Run(name, func(t *testing.T) {
+					rejectEndpoint(t, "maas_dhcp_enabled", "-var=lab_subnet=0.0.0.0/0", "-var=dhcp_range_low="+pool[0], "-var=dhcp_range_high="+pool[1])
+				})
 			}
 			for name, override := range map[string]string{
 				"missing":      "dhcp_range_low=",
@@ -393,6 +417,12 @@ func TestMAASDHCPDayTwo(t *testing.T) {
 			delete(v, "lab_vlan_interface")
 			e.plan = strings.Replace(strings.Replace(e.plan, labPool, "", 1), `"maas_dhcp_enabled":{"value":true}`, `"maas_dhcp_enabled":{"value":false}`, 1)
 		}, ""},
+		{"disabled loopback gateway", func(v map[string]any, e *dhcpExecutor) {
+			v["lab_subnet"], v["lab_gateway"] = "127.0.0.0/24", "127.0.0.1"
+			editPlan("192.0.2.0/24", "127.0.0.0/24", false)(v, e)
+			e.plan = strings.Replace(e.plan, `"cidr":"192.0.2.0/24"`, `"cidr":"127.0.0.0/24"`, 1)
+			e.plan = strings.ReplaceAll(e.plan, `"192.0.2.1"`, `"127.0.0.1"`)
+		}, "usable IPv4"},
 		{"dedicated DHCP resource", editPlan(`"resource_changes":[`, `"resource_changes":[{"address":"module.maas.maas_vlan_dhcp.lab","type":"maas_vlan_dhcp","change":{"actions":["create"],"after":{"primary_rack":"rack1"}}},`, false), "DHCP"},
 		{"unrequested cutover", editPlan(`"after":`+off, `"after":`+on, false), "DHCP"},
 		{"range only", editPlan(`"after":`+off, `"after":`+on, true), "DHCP"},

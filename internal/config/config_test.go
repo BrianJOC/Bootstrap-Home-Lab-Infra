@@ -583,6 +583,49 @@ func TestLabNetwork(t *testing.T) {
 	}
 }
 
+func TestLabIPv4Endpoints(t *testing.T) {
+	for name, yaml := range map[string]string{"omitted": "{}", "false": "maas_dhcp_enabled: false", "true": "maas_dhcp_enabled: true"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rc, err := Load(path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.LabVLANSubnet, rc.LabGateway, rc.BootstrapServerIP = "10.0.0.0/24", "10.0.0.1", "198.51.100.10"
+			rc.LabVLANInterface = "eth0.17"
+			rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			if err := rc.ValidateLabNetwork(); err != nil {
+				t.Fatalf("off-subnet Technitium rejected: %v", err)
+			}
+			for _, ip := range []string{"0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.254", "169.254.1.2", "224.0.0.1", "239.1.2.3", "240.0.0.1", "255.255.255.255"} {
+				lab := *rc.Config
+				lab.BootstrapServerIP = ip
+				if lab.ValidateLabNetwork() == nil {
+					t.Errorf("accepted DNS %s", ip)
+				}
+				// Isolate gateway usability from subnet and pool membership.
+				lab.LabVLANSubnet, lab.LabGateway, lab.BootstrapServerIP = "0.0.0.0/0", ip, rc.BootstrapServerIP
+				if lab.ValidateLabNetwork() == nil {
+					t.Errorf("accepted gateway %s", ip)
+				}
+			}
+			rc.LabVLANSubnet = "0.0.0.0/0"
+			for _, pool := range [][2]string{
+				{"0.1.2.3", "1.0.0.1"}, {"126.255.255.254", "128.0.0.1"},
+				{"169.253.255.254", "169.255.0.1"}, {"223.255.255.254", "224.0.0.1"},
+			} {
+				rc.DHCPRangeLow, rc.DHCPRangeHigh = pool[0], pool[1]
+				if err := rc.ValidateLabNetwork(); (err != nil) != rc.MAASDHCPEnabled {
+					t.Errorf("unexpected result for pool %v: %v", pool, err)
+				}
+			}
+		})
+	}
+}
+
 func TestLabNetworkVLANType(t *testing.T) {
 	for _, value := range []string{"-0.5", "1.5", "null", "true", `"1"`} {
 		path := filepath.Join(t.TempDir(), "config.yaml")

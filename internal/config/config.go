@@ -530,13 +530,17 @@ func (c *Config) ValidateLabNetwork() error {
 	if err != nil || !network.Addr().Is4() || network != network.Masked() {
 		return fmt.Errorf("lab_vlan_subnet must be an IPv4 network CIDR")
 	}
-	// Both neighbours must be in the subnet, excluding network and broadcast.
+	// IsGlobalUnicast still allows most of 0/8 and 240/4.
 	usable := func(ip netip.Addr) bool {
-		return ip.Is4() && network.Contains(ip.Prev()) && network.Contains(ip.Next())
+		return ip.Is4() && ip.IsGlobalUnicast() && ip.As4()[0] > 0 && ip.As4()[0] < 224
+	}
+	// Both neighbours must be in the subnet, excluding network and broadcast.
+	onLab := func(ip netip.Addr) bool {
+		return network.Contains(ip.Prev()) && network.Contains(ip.Next())
 	}
 	gateway, _ := netip.ParseAddr(c.LabGateway)
 	server, _ := netip.ParseAddr(c.BootstrapServerIP)
-	if !usable(gateway) || !server.Is4() || gateway == server || (network.Contains(server) && !usable(server)) {
+	if !usable(gateway) || !onLab(gateway) || !usable(server) || gateway == server || (network.Contains(server) && !onLab(server)) {
 		return fmt.Errorf("lab_gateway and bootstrap_server_ip must be distinct usable IPv4 addresses with the gateway on the lab subnet")
 	}
 	if !c.MAASDHCPEnabled {
@@ -547,8 +551,14 @@ func (c *Config) ValidateLabNetwork() error {
 	}
 	low, _ := netip.ParseAddr(c.DHCPRangeLow)
 	high, _ := netip.ParseAddr(c.DHCPRangeHigh)
-	if !usable(low) || !usable(high) || !low.Less(high) {
+	if !usable(low) || !onLab(low) || !usable(high) || !onLab(high) || !low.Less(high) {
 		return fmt.Errorf("dhcp_range_low and dhcp_range_high must be increasing usable IPv4 addresses inside lab_vlan_subnet")
+	}
+	// Even usable endpoints can straddle the loopback or link-local block.
+	for _, start := range []netip.Addr{netip.MustParseAddr("127.0.0.0"), netip.MustParseAddr("169.254.0.0")} {
+		if low.Less(start) && start.Less(high) {
+			return fmt.Errorf("DHCP range must exclude loopback and link-local IPv4 addresses")
+		}
 	}
 	for _, reserved := range []netip.Addr{gateway, server} {
 		if !reserved.Less(low) && !high.Less(reserved) {
