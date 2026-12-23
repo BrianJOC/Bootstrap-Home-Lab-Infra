@@ -6,16 +6,19 @@
     maas_db_uri: "postgres://maas:{{ maas_db_password }}@{{ bootstrap_server_ip }}/maas"
   no_log: true
 
-# Check if MAAS is already initialized
-- name: Check MAAS initialization status
-  ansible.builtin.command: maas status
+# A restarting supervisor may have zero RUNNING services. Never reinitialize
+# its database based on that transient status.
+- name: Read persistent MAAS snap mode
+  ansible.builtin.command: cat /var/snap/maas/common/snap_mode
   register: maas_status_check
   changed_when: false
-  failed_when: false
+  failed_when: >-
+    (maas_status_check.rc != 0 and 'No such file' not in maas_status_check.stderr) or
+    maas_status_check.stdout | trim not in ['', 'none', 'region+rack']
 
 - name: Set maas_initialized fact
   ansible.builtin.set_fact:
-    maas_initialized: "{{ 'running' in maas_status_check.stdout | lower }}"
+    maas_initialized: "{{ maas_status_check.stdout | trim == 'region+rack' }}"
 
 # Initialize MAAS region+rack controller
 - name: Initialize MAAS region+rack
@@ -28,10 +31,20 @@
   failed_when: maas_init_result.rc != 0
   register: maas_init_result
 
+- name: Wait for the region after initialization or restart
+  ansible.builtin.uri:
+    url: "http://localhost:{{ maas_port }}/MAAS/api/2.0/version/"
+    status_code: 200
+  register: maas_api_check
+  retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
+  delay: "{{ maas_health_interval }}"
+  until: maas_api_check.status == 200
+
 # Create MAAS admin user
 - name: Check if MAAS admin user exists
   ansible.builtin.command: "maas apikey --username={{ maas_admin_user }}"
   register: maas_admin_check
+  no_log: true
   changed_when: false
   failed_when: false
 
@@ -46,18 +59,6 @@
     --email={{ admin_email }}
   when: maas_admin_check.rc != 0
   no_log: true
-
-# Wait for MAAS API to be ready
-- name: Wait for MAAS API to be ready
-  ansible.builtin.uri:
-    url: "http://localhost:{{ maas_port }}/MAAS/api/2.0/version/"
-    method: GET
-    status_code: [200]
-    validate_certs: false
-  register: maas_api_check
-  retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
-  delay: "{{ maas_health_interval }}"
-  until: maas_api_check.status == 200
 
 # Get MAAS API key for subsequent CLI calls
 - name: Get MAAS API key for admin user
@@ -83,7 +84,12 @@
   become: false
   no_log: true
 
-# Login to MAAS CLI (writes ~/.maas.d profile used by subsequent maas commands)
+- name: Inspect configured MAAS CLI profiles
+  ansible.builtin.command: maas list
+  register: maas_cli_check
+  changed_when: false
+  no_log: true
+
 - name: Log into MAAS CLI
   ansible.builtin.command: >
     maas login {{ maas_admin_user }}
@@ -91,17 +97,6 @@
     {{ maas_api_key }}
   no_log: true
   changed_when: true
-
-# Import Ubuntu OS images — fire and forget (async: 3600, poll: 0).
-# The import runs in the background; MAAS will serve images once the sync completes.
-- name: Import Ubuntu OS images (background operation)
-  ansible.builtin.command: >
-    maas {{ maas_admin_user }} boot-resources import
-  async: 3600
-  poll: 0
-  changed_when: true
-  register: image_import_job
-
-- name: Log image import started
-  ansible.builtin.debug:
-    msg: "MAAS: importing OS images in background — may take several minutes."
+  when: >-
+    (maas_admin_user ~ ' http://localhost:' ~ maas_port ~ '/MAAS/api/2.0/ ' ~ maas_api_key)
+    not in maas_cli_check.stdout_lines

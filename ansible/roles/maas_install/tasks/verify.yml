@@ -5,6 +5,54 @@
   changed_when: false
   failed_when: maas_snap_verify.rc != 0
 
+- name: Require effective MAAS DNS protection
+  block:
+    - name: Check the running supervisor and all descendants
+      ansible.builtin.command: /usr/local/sbin/maas-dns-guard verify
+      changed_when: false
+  rescue:
+    - name: Stop and inhibit the unprotected supervisor
+      ansible.builtin.include_tasks: inhibit.yml
+      vars:
+        maas_supervisor_exists: true
+
+    - name: Block MAAS when protection is ineffective
+      ansible.builtin.fail:
+        msg: MAAS DNS guard verification failed. Keep MAAS stopped and reconcile the host.
+
+- name: Require continued protection while MAAS becomes ready
+  block:
+    - name: Wait for Technitium ownership, both A answers, MAAS API, rackd and TFTP
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/maas-dns-guard
+          - health
+          - "{{ bootstrap_server_ip }}"
+          - "{{ internal_domain }}"
+          - "{{ maas_port }}"
+      register: maas_runtime_ready
+      changed_when: false
+      retries: "{{ (maas_health_timeout / maas_health_interval) | int }}"
+      delay: "{{ maas_health_interval }}"
+      failed_when: >-
+        maas_runtime_ready.rc | default(1) != 0 or
+        maas_runtime_ready.stdout | default('') | trim != 'healthy'
+      until: >-
+        (maas_runtime_ready.rc | default(1) == 0 and maas_runtime_ready.stdout | default('') | trim == 'healthy') or
+        maas_runtime_ready.stdout | default('') | trim == 'DNS guard'
+  rescue:
+    - name: Stop and inhibit the supervisor if its protection failed during startup
+      ansible.builtin.include_tasks: inhibit.yml
+      vars:
+        maas_supervisor_exists: true
+      when: >-
+        maas_runtime_ready.stdout | default('') | trim not in
+        ['Technitium listeners', 'Technitium A answers', 'MAAS API', 'rackd', 'TFTP']
+
+    - name: Report the failed readiness check
+      ansible.builtin.fail:
+        msg: "MAAS readiness failed. Check DNS protection, Technitium, the API, rackd and TFTP before retrying."
+
 - name: Assert MAAS API responds
   ansible.builtin.uri:
     url: "http://localhost:{{ maas_port }}/MAAS/"

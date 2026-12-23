@@ -1,0 +1,17 @@
+---
+- name: Query snap inventory before deciding whether MAAS can start
+  block:
+    - name: Check if MAAS snap is installed
+      ansible.builtin.command: snap list maas
+      register: maas_snap_check
+      changed_when: false
+  rescue:
+    - name: Report the need to check for a retained supervisor
+      ansible.builtin.debug:
+        msg: Snap inventory failed. Any existing MAAS supervisor must remain blocked.
+
+- name: Check the MAAS supervisor independently of snap inventory
+  ansible.builtin.command:
+    argv: [systemctl, show, -p, LoadState, --value, snap.maas.supervisor.service]
+  register: maas_supervisor_load
+  changed_when: false

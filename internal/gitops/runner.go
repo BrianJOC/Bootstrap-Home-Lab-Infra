@@ -255,7 +255,15 @@ func (r *Runner) variables(root Root) (map[string]any, error) {
 	if err = json.Unmarshal(data, &v); err != nil {
 		return nil, err
 	}
+	if v == nil {
+		return nil, fmt.Errorf("expected a Terraform variables object")
+	}
 	switch root.State {
+	case "bootstrap-maas":
+		if err := checkMAASInputs(data, v); err != nil {
+			return nil, err
+		}
+		v["maas_api_url"] = localMAAS
 	case "bootstrap-gitlab":
 		v["iac_source_dir"] = r.Project
 	case "bootstrap-dns":
@@ -319,7 +327,7 @@ func (r *Runner) command(ctx context.Context, root Root, args []string, extra ma
 			env["TF_VAR_"+variable] = value
 		}
 	}
-	env["MAAS_API_URL"] = "http://" + r.platform.Address + ":5240/MAAS"
+	env["MAAS_API_URL"] = localMAAS
 	for key, value := range extra {
 		env[key] = value
 	}
@@ -381,15 +389,46 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 		return err
 	}
 	var summary struct {
-		ResourceChanges []struct {
-			Address string `json:"address"`
-			Change  struct {
-				Actions []string `json:"actions"`
-			} `json:"change"`
-		} `json:"resource_changes"`
+		Variables       map[string]plannedVariable `json:"variables"`
+		ResourceChanges []resourceChange           `json:"resource_changes"`
+		Drift           []resourceChange           `json:"resource_drift"`
 	}
 	if err = json.Unmarshal(output, &summary); err != nil {
 		return fmt.Errorf("invalid saved-plan JSON")
+	}
+	var reviewed labInterface
+	checkMAAS := func() error {
+		if err := checkMAASRoot(root.State, summary.ResourceChanges); err != nil {
+			return err
+		}
+		if err := checkMAASRoot(root.State, summary.Drift); err != nil {
+			return err
+		}
+		switch root.State {
+		case "maas-machines":
+			return r.checkMachineMigration(ctx, summary.ResourceChanges, summary.Drift)
+		case "bootstrap-maas":
+			for _, drift := range summary.Drift {
+				if drift.Type == "maas_boot_source_selection" || drift.Type == "maas_ssh_keys" {
+					return fmt.Errorf("MAAS selection or key drift detected, review ownership before resuming")
+				}
+			}
+			if err := r.checkMAASPlan(ctx, variables, summary.ResourceChanges); err != nil {
+				return err
+			}
+			current, err := r.checkDHCP(ctx, variables, summary.Variables, summary.ResourceChanges)
+			if err != nil {
+				return err
+			}
+			if reviewed.index != 0 && reviewed != current {
+				return fmt.Errorf("DHCP interface changed after planning")
+			}
+			reviewed = current
+		}
+		return nil
+	}
+	if err = checkMAAS(); err != nil {
+		return fmt.Errorf("MAAS preflight: %w", err)
 	}
 	for _, change := range summary.ResourceChanges {
 		if len(change.Change.Actions) == 1 && change.Change.Actions[0] == "no-op" {
@@ -400,6 +439,15 @@ func (r *Runner) terraform(ctx context.Context, mode string, root Root, variable
 	if mode == "apply" {
 		if _, err = r.Executor.Run(ctx, r.Project, []string{"sudo", "-n", "/usr/local/sbin/bootstrap-gitlab-freeze-guard"}, nil, nil); err != nil {
 			return err
+		}
+		if root.State == "bootstrap-maas" || root.State == "maas-machines" {
+			current, showErr := r.command(ctx, root, []string{"show", "-json", plan}, nil)
+			if showErr != nil || !bytes.Equal(output, current) {
+				return fmt.Errorf("MAAS pre-apply: saved plan missing or changed")
+			}
+		}
+		if err = checkMAAS(); err != nil {
+			return fmt.Errorf("MAAS pre-apply: %w", err)
 		}
 		_, err = r.command(ctx, root, []string{"apply", "-input=false", "-no-color", plan}, nil)
 		if err == nil && root.State == "bootstrap-authentik" && len(r.services) > 0 {

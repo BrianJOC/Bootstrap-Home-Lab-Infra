@@ -56,16 +56,29 @@ vault_init_output_path: "/home/user/.local/share/bootstrap-home-infra/recovery/v
 # VLAN ID (0 = untagged)
 # lab_vlan_id: 0
 
-# Target interface that receives the lab VLAN
+# Stage 7 requires a working cgroup DNS guard. Keep MAAS stopped if it fails.
+# See docs/network-cutover.md for Technitium, MAAS API, rack and TFTP checks.
+#
+# True prepares only a dynamic range. Neither value changes DHCP authority.
+# For true, use the lab IPv4 interface that reaches lab_gateway and supply
+# increasing usable endpoints outside all reservations and static addresses,
+# including the gateway, interface and Technitium. Exclude active leases.
+# UniFi serves the Pi and clients during bootstrap. Give the Pi a persistent
+# static address before disabling UniFi DHCP on this subnet only. Confirm
+# offers have stopped before manually enabling MAAS DHCP on the Pi.
+# Keep Technitium as the only DNS server throughout.
+# maas_dhcp_enabled: false
 # lab_vlan_interface: "enp1s0"
-
-# MAAS dynamic range. Required only when MAAS DHCP is explicitly enabled.
 # dhcp_range_low: "10.0.0.100"
 # dhcp_range_high: "10.0.0.199"
 #
-# MAAS is installed with DHCP disabled by default. Enabling this initiates an
-# interactive cutover for the dedicated lab VLAN; it never changes UniFi.
-# maas_dhcp_enabled: false
+# Verify the Ubuntu boot source ID on this controller before using the default.
+# Override with the correct positive integer when needed.
+# maas_boot_source_id: 1
+#
+# Optional at bootstrap, required for Ubuntu deployment. Supply the first two
+# fields of one Ed25519 .pub file without a comment. Never use a private key.
+# maas_ssh_public_key: "ssh-ed25519 ..."
 
 # ── Backup and recovery ─────────────────────────────────────────────────────
 #

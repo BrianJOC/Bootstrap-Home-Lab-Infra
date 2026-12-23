@@ -1,0 +1,13 @@
+---
+- name: Check all AMD64 Noble GA sets and request an import if idle and incomplete
+  ansible.builtin.script:
+    cmd: "maas-image-ready.py {{ maas_admin_user | quote }}"
+    executable: /usr/bin/python3
+  register: maas_images
+  changed_when: maas_images.stdout | trim == 'requested'
+
+- name: Report image status independently of API availability
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'Ubuntu Noble AMD64 GA is available.' if maas_images.stdout | trim == 'ready' else
+         'MAAS image sync pending. GitOps will block Ubuntu deployment until the image is complete.' }}

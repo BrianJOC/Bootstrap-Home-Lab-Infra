@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.6"
+  required_version = ">= 1.9"
   required_providers {
     maas = {
       source  = "canonical/maas"
@@ -18,6 +18,28 @@ resource "maas_configuration" "upstream_dns" {
 resource "maas_configuration" "site_name" {
   key   = "maas_name"
   value = "maas.${var.internal_domain}"
+}
+
+# A fresh 3.4 snap selects Focal for commissioning. Keep that selection
+# intact and explicitly select the day-two Ubuntu deployment image too.
+resource "maas_boot_source_selection" "noble" {
+  boot_source = var.maas_boot_source_id
+  os          = "ubuntu"
+  release     = "noble"
+  arches      = ["amd64"]
+  subarches   = ["*"]
+  labels      = ["*"]
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "maas_ssh_keys" "deployment" {
+  count = var.maas_ssh_public_key == "" ? 0 : 1
+  keys  = [var.maas_ssh_public_key]
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "maas_space" "homelab" {
@@ -39,6 +61,12 @@ resource "maas_vlan" "lab" {
   name   = "lab-vlan"
   space  = maas_space.homelab.name
   mtu    = 1500
+
+  # UniFi serves new VLANs. Preserve a later manual cutover on refresh.
+  dhcp_on = false
+  lifecycle {
+    ignore_changes = [dhcp_on]
+  }
 }
 
 data "maas_vlan" "untagged" {
@@ -58,21 +86,14 @@ resource "maas_subnet" "lab" {
   name        = "lab-subnet"
   gateway_ip  = var.lab_gateway
   dns_servers = [var.dns_server]
-
-  dynamic "ip_ranges" {
-    for_each = var.maas_dhcp_enabled ? [1] : []
-    content {
-      type     = "dynamic"
-      start_ip = var.dhcp_range_low
-      end_ip   = var.dhcp_range_high
-      comment  = "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"
-    }
-  }
+  allow_dns   = false
+  rdns_mode   = 0
+  allow_proxy = true
 }
 
 # ── DHCP ──────────────────────────────────────────────────────────────────────
-# MAAS owns DHCP on the lab VLAN; Unifi must be configured to NOT serve DHCP
-# on this segment and to trunk the VLAN to the MAAS server's network interface.
+# Inline ranges let the subnet provider delete standalone reservations.
+# Manage each range separately. DHCP activation still requires manual cutover.
 
 resource "maas_subnet_ip_range" "reserved" {
   subnet   = maas_subnet.lab.id
@@ -80,4 +101,19 @@ resource "maas_subnet_ip_range" "reserved" {
   start_ip = var.lab_gateway
   end_ip   = var.lab_gateway
   comment  = "Reserved: lab gateway IP"
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "maas_subnet_ip_range" "pool" {
+  count    = var.maas_dhcp_enabled ? 1 : 0
+  subnet   = maas_subnet.lab.id
+  type     = "dynamic"
+  start_ip = var.dhcp_range_low
+  end_ip   = var.dhcp_range_high
+  comment  = "MAAS-managed DHCP dynamic range for the explicitly approved lab VLAN"
+  lifecycle {
+    prevent_destroy = true
+  }
 }

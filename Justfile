@@ -18,6 +18,9 @@ release-standup:
 release-verify:
     bin/python scripts/release-check.py verify
 
+test-proxmox:
+    .venv/bin/python -B scripts/test-build-proxmox.py
+
 test-release-check:
     bin/python scripts/test-release-check.py
     bin/python scripts/test-dev-authorized.py
@@ -64,8 +67,17 @@ conflict-check:
 test-go:
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go test ./cmd/... ./internal/...
 
+test-maas-host:
+    .venv/bin/python -B test/maas/check_suite.py host
+
+# Require actual provider subtests, including on a clean checkout without a local mirror.
+test-maas-provider:
+    GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_TOOL_TEST=1 \
+      go test -count=1 -json ./internal/gitops -run '^TestMAAS(DHCPPlans|MigrationPlan|ProviderAllocation)$' \
+      | bin/python -B test/maas/check_suite.py provider
+
 # Render the actual seeded project and validate it with pinned Helm/Terraform.
-test-gitops-generated:
+test-gitops-generated: test-maas-provider
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" GITOPS_TOOL_TEST=1 go test -v ./internal/gitops -run 'TestGeneratedProjectToolsAndCharts|TestTerraformHTTPStateLifecycle'
 
 # Exercise the shipped access proxy with synthetic allowed/denied OIDC users.
@@ -106,13 +118,13 @@ syntax-check-all:
     PLAYBOOK=.venv/bin/ansible-playbook; [ -x "$PLAYBOOK" ] || PLAYBOOK="$(command -v ansible-playbook)"; \
     ANSIBLE_LOCAL_TEMP="${TMPDIR:-/tmp}/bootstrap-home-infra-ansible-local-$(id -u)" \
       ANSIBLE_REMOTE_TEMP=/tmp/.ansible-bootstrap \
-      "$PLAYBOOK" --syntax-check ansible/playbooks/site.yml \
+      "$PLAYBOOK" --syntax-check ansible/playbooks/site.yml ansible/playbooks/stage-7-images.yml \
       -i 'bootstrap_target,' \
       -e bootstrap_server_ip=127.0.0.1 \
       -e internal_domain=home.example.com
 
 # Run all inexpensive source gates.
-lint-all: conflict-check fmt-check test-go syntax-check-all
+lint-all: conflict-check fmt-check test-go syntax-check-all test-proxmox test-maas-host
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go build ./cmd/... ./internal/...
     GOCACHE="${TMPDIR:-/tmp}/bootstrap-home-infra-go-cache-$(id -u)" go vet ./cmd/... ./internal/...
     LINTER=.venv/bin/ansible-lint; [ -x "$LINTER" ] || LINTER="$(command -v ansible-lint)"; \

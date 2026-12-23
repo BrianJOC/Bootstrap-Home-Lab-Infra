@@ -1,0 +1,10 @@
+---
+- name: Import the selected MAAS images after Terraform configures sources
+  hosts: bootstrap_target
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Check the default deployment image
+      ansible.builtin.include_role:
+        name: maas_install
+        tasks_from: images.yml

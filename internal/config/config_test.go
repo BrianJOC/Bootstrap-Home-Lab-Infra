@@ -1,11 +1,66 @@
 package config
 
 import (
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
+
+func TestLoadMAASBootSourceID(t *testing.T) {
+	for _, value := range []string{"1", "17", "0", "-1", "2.5", "2.0", "null", "", "true", `"2"`, "[]", "9223372036854775808"} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("maas_boot_source_id: "+value+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path, "")
+			if value == "1" || value == "17" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "maas_boot_source_id") {
+				t.Fatalf("expected boot source diagnostic, got %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateMAASBootSource(t *testing.T) {
+	rc := validRunConfig()
+	for _, id := range []BootSourceID{0, -1} {
+		rc.MAASBootSourceID = &id
+		if err := Validate(rc); err == nil || !strings.Contains(err.Error(), "maas_boot_source_id") {
+			t.Fatalf("expected boot source diagnostic for %d, got %v", id, err)
+		}
+	}
+}
+
+func TestMAASDeploymentPublicKey(t *testing.T) {
+	rc := validRunConfig()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	rc.MAASDeploymentPublicKey = value
+	if err := Validate(rc); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"ssh-ed25519 bad", value + " extra", "not a public key", value + "\n" + value, "restrict " + value} {
+		rc.MAASDeploymentPublicKey = invalid
+		if err := Validate(rc); err == nil {
+			t.Fatal("accepted invalid deployment key")
+		}
+	}
+}
 
 // validRunConfig returns a RunConfig with all required fields populated.
 func validRunConfig() *RunConfig {
@@ -427,5 +482,158 @@ func TestLoad_SecretsFromEnv(t *testing.T) {
 	}
 	if rc.Secrets.AdminPassword != "test-admin-pass" {
 		t.Errorf("AdminPassword = %q", rc.Secrets.AdminPassword)
+	}
+}
+
+func TestMAASDHCPBoolean(t *testing.T) {
+	for _, value := range []string{"true", "false", "null", "yes", "1", `"true"`} {
+		t.Run(value, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte("maas_dhcp_enabled: "+value+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rc, err := Load(path, "")
+			if value == "true" || value == "false" {
+				if err != nil || rc.MAASDHCPEnabled != (value == "true") {
+					t.Fatalf("boolean flag failed to round-trip: %v", err)
+				}
+			} else if err == nil {
+				t.Fatal("accepted a non-boolean DHCP flag")
+			}
+		})
+	}
+}
+
+func TestMAASDHCPRange(t *testing.T) {
+	for name, edit := range map[string]func(*RunConfig){
+		"interface argument": func(c *RunConfig) { c.LabVLANInterface = "eth0 up" },
+		"loopback":           func(c *RunConfig) { c.LabVLANInterface = "lo" },
+		"invalid VLAN":       func(c *RunConfig) { c.LabVLANID = 4095 },
+		"host bits":          func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.2/24" },
+		"IPv6":               func(c *RunConfig) { c.LabVLANSubnet, c.LabGateway = "fd00::/64", "fd00::1" },
+		"mapped":             func(c *RunConfig) { c.DHCPRangeLow = "::ffff:10.0.0.100" },
+		"empty low":          func(c *RunConfig) { c.DHCPRangeLow = "" },
+		"outside":            func(c *RunConfig) { c.DHCPRangeHigh = "10.0.1.1" },
+		"network":            func(c *RunConfig) { c.DHCPRangeLow, c.LabGateway = "10.0.0.0", "10.0.0.220" },
+		"broadcast":          func(c *RunConfig) { c.DHCPRangeHigh = "10.0.0.255" },
+		"reversed":           func(c *RunConfig) { c.DHCPRangeLow = "10.0.0.200" },
+		"equal":              func(c *RunConfig) { c.DHCPRangeLow = c.DHCPRangeHigh },
+		"gateway network":    func(c *RunConfig) { c.LabGateway = "10.0.0.0" },
+		"gateway broadcast":  func(c *RunConfig) { c.LabGateway = "10.0.0.255" },
+		"gateway inside":     func(c *RunConfig) { c.LabGateway = "10.0.0.157" },
+		"gateway endpoint":   func(c *RunConfig) { c.LabGateway = c.DHCPRangeLow },
+		"DNS endpoint":       func(c *RunConfig) { c.BootstrapServerIP = c.DHCPRangeHigh },
+		"DNS inside":         func(c *RunConfig) { c.BootstrapServerIP = "10.0.0.151" },
+		"shared address":     func(c *RunConfig) { c.BootstrapServerIP = c.LabGateway },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rc := validRunConfig()
+			rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "enp1s0.37"
+			rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			edit(rc)
+			if err := Validate(rc); err == nil {
+				t.Fatal("unsafe MAAS range accepted")
+			}
+		})
+	}
+	rc := validRunConfig()
+	rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "enp1s0.37"
+	rc.LabVLANSubnet, rc.BootstrapServerIP = "10.0.0.0/23", "10.0.1.2"
+	rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.254", "10.0.1.1"
+	if err := Validate(rc); err != nil {
+		t.Fatalf("rejected valid range across octets: %v", err)
+	}
+}
+
+func TestLabNetwork(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		newConfig := func() *RunConfig {
+			rc := validRunConfig()
+			if enabled {
+				rc.MAASDHCPEnabled, rc.LabVLANInterface = true, "eth0.17"
+				rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			}
+			return rc
+		}
+		for _, id := range []int{0, 4094} {
+			rc := newConfig()
+			rc.LabVLANID = id
+			if err := Validate(rc); err != nil {
+				t.Errorf("DHCP %t VLAN %d: %v", enabled, id, err)
+			}
+		}
+		for name, edit := range map[string]func(*RunConfig){
+			"negative VLAN": func(c *RunConfig) { c.LabVLANID = -1 },
+			"reserved VLAN": func(c *RunConfig) { c.LabVLANID = 4095 },
+			"host bits":     func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.2/24" },
+			"padded prefix": func(c *RunConfig) { c.LabVLANSubnet = "10.0.0.0/024" },
+			"IPv6":          func(c *RunConfig) { c.LabVLANSubnet, c.LabGateway = "fd00::/64", "fd00::1" },
+			"network":       func(c *RunConfig) { c.LabGateway = "10.0.0.0" },
+			"broadcast":     func(c *RunConfig) { c.LabGateway = "10.0.0.255" },
+			"mapped":        func(c *RunConfig) { c.LabGateway = "::ffff:10.0.0.1" },
+			"outside":       func(c *RunConfig) { c.LabGateway = "10.0.1.1" },
+			"DNS collision": func(c *RunConfig) { c.BootstrapServerIP = c.LabGateway },
+		} {
+			rc := newConfig()
+			edit(rc)
+			if err := Validate(rc); err == nil {
+				t.Errorf("DHCP %t accepted %s", enabled, name)
+			}
+		}
+	}
+}
+
+func TestLabIPv4Endpoints(t *testing.T) {
+	for name, yaml := range map[string]string{"omitted": "{}", "false": "maas_dhcp_enabled: false", "true": "maas_dhcp_enabled: true"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rc, err := Load(path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.LabVLANSubnet, rc.LabGateway, rc.BootstrapServerIP = "10.0.0.0/24", "10.0.0.1", "198.51.100.10"
+			rc.LabVLANInterface = "eth0.17"
+			rc.DHCPRangeLow, rc.DHCPRangeHigh = "10.0.0.100", "10.0.0.199"
+			if err := rc.ValidateLabNetwork(); err != nil {
+				t.Fatalf("off-subnet Technitium rejected: %v", err)
+			}
+			for _, ip := range []string{"0.0.0.0", "0.1.2.3", "127.0.0.1", "127.255.255.254", "169.254.1.2", "224.0.0.1", "239.1.2.3", "240.0.0.1", "255.255.255.255"} {
+				lab := *rc.Config
+				lab.BootstrapServerIP = ip
+				if lab.ValidateLabNetwork() == nil {
+					t.Errorf("accepted DNS %s", ip)
+				}
+				// Isolate gateway usability from subnet and pool membership.
+				lab.LabVLANSubnet, lab.LabGateway, lab.BootstrapServerIP = "0.0.0.0/0", ip, rc.BootstrapServerIP
+				if lab.ValidateLabNetwork() == nil {
+					t.Errorf("accepted gateway %s", ip)
+				}
+			}
+			rc.LabVLANSubnet = "0.0.0.0/0"
+			for _, pool := range [][2]string{
+				{"0.1.2.3", "1.0.0.1"}, {"126.255.255.254", "128.0.0.1"},
+				{"169.253.255.254", "169.255.0.1"}, {"223.255.255.254", "224.0.0.1"},
+			} {
+				rc.DHCPRangeLow, rc.DHCPRangeHigh = pool[0], pool[1]
+				if err := rc.ValidateLabNetwork(); (err != nil) != rc.MAASDHCPEnabled {
+					t.Errorf("unexpected result for pool %v: %v", pool, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLabNetworkVLANType(t *testing.T) {
+	for _, value := range []string{"-0.5", "1.5", "null", "true", `"1"`} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte("lab_vlan_id: "+value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path, ""); err == nil {
+			t.Errorf("accepted non-integer VLAN %s", value)
+		}
 	}
 }

@@ -6,27 +6,39 @@ locals {
   }
   deploy_nodes = {
     for name, node in local.nodes : name => node
-    if try(node.deploy, true)
+    if try(node.deploy == true, false)
   }
 }
 
 resource "maas_machine" "adopted" {
   for_each = local.nodes
 
+  lifecycle {
+    prevent_destroy = true
+    precondition {
+      condition     = try(each.value.deploy == true || each.value.deploy == false, false)
+      error_message = "Set deploy explicitly to true or false. Never toggle an installed node to false to power it off."
+    }
+  }
+
   hostname         = each.value.hostname
   architecture     = each.value.architecture
   pxe_mac_address  = each.value.pxe_mac_address
   power_type       = each.value.power_type
-  power_parameters = jsonencode(each.value.power_parameters)
+  power_parameters = each.value.power_type == "manual" && each.value.power_parameters == null ? "" : jsonencode(each.value.power_parameters)
 }
 
-# maas_machine registers and commissions the reviewed hardware. maas_instance
-# is the provider's separate allocation/deployment lifecycle, so retaining both
-# resources prevents a merged adoption definition from stopping at Ready.
+# Keep the selector unset only for existing legacy instances. The runner
+# rejects creates without a reviewed ID and any change to a managed selector.
 resource "maas_instance" "adopted" {
   for_each = local.deploy_nodes
 
+  lifecycle {
+    prevent_destroy = true
+  }
+
   allocate_params {
+    system_id    = try(each.value.system_id, null)
     hostname     = maas_machine.adopted[each.key].hostname
     architecture = each.value.architecture
   }
