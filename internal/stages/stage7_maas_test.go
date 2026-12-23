@@ -54,6 +54,58 @@ func TestMAASBootstrapMigration(t *testing.T) {
 	}
 }
 
+func TestMAASBootstrapFreshDiscoveredSubnet(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(home)
+	current, err := terraformrunner.StatePath("bootstrap-maas")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const legacy = "terraform/environments/bootstrap/maas/terraform.tfstate"
+	state, err := maasBootstrapState(current, legacy)
+	if err != nil || state != nil {
+		t.Fatalf("expected no local MAAS state, got %v", err)
+	}
+	const key = "a:b:private-key"
+	keyPath := filepath.Join(home, ".bootstrap", "maas-api-key")
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, []byte(key), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.RequestURI() != "/MAAS/api/2.0/subnets/" || !strings.HasPrefix(r.Header.Get("Authorization"), "OAuth ") {
+			t.Errorf("unexpected MAAS request %s %s", r.Method, r.URL.Path)
+		}
+		fmt.Fprint(w, `[{"id":9,"cidr":"192.0.2.0/24","vlan":{"id":9,"vid":0,"fabric_id":7,"dhcp_on":false}}]`)
+	}))
+	defer server.Close()
+
+	cfg := config.Config{LabVLANSubnet: "192.0.2.0/24", LabGateway: "192.0.2.1", LabVLANID: 0}
+	var recorder maasApplyRecorder
+	err = applyMAASBootstrap(t.Context(), &cfg, server.URL+"/MAAS", key, 1, state, &recorder)
+	const observed = "observed subnet ID 9, fabric ID 7, VLAN resource ID 9, tag 0"
+	if recorder.calls != 0 {
+		t.Errorf("unowned subnet reached Terraform %d times", recorder.calls)
+	}
+	if err == nil || !strings.Contains(err.Error(), "ownership review") || !strings.Contains(err.Error(), observed) || strings.Contains(err.Error(), "private-key") {
+		t.Errorf("expected redacted ownership refusal with %s", observed)
+	}
+	for _, path := range []string{current, legacy, strings.TrimSuffix(current, ".tfstate") + ".handoff.json"} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("expected %s to remain absent, got %v", path, err)
+		}
+	}
+	if data, err := os.ReadFile(keyPath); err != nil || string(data) != key {
+		t.Error("MAAS API key changed")
+	}
+	if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0600 {
+		t.Error("MAAS API key permissions changed")
+	}
+}
+
 func TestMAASBootstrapRetainedRanges(t *testing.T) {
 	const fabric = `{"module":"module.maas","mode":"managed","type":"maas_fabric","name":"homelab","instances":[{"attributes":{"id":"7"}}]}`
 	const subnet = `{"module":"module.maas","mode":"managed","type":"maas_subnet","name":"lab","instances":[{"attributes":{"id":"5","fabric":"7","cidr":"192.0.2.0/24","gateway_ip":"192.0.2.1","ip_ranges":[]}}]}`

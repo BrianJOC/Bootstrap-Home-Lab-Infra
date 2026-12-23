@@ -96,10 +96,6 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 		if raw, err := os.ReadFile(countFile); err == nil {
 			count, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
 		}
-		// Model a slow first process startup before the helper records its attempt.
-		if count == 0 && scenario == "init-hang-then-succeed" {
-			time.Sleep(300 * time.Millisecond)
-		}
 		count++
 		if err := os.WriteFile(countFile, []byte(strconv.Itoa(count)), 0600); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -113,6 +109,8 @@ func TestTerraformRunnerHelperProcess(t *testing.T) {
 			}
 		case "init-hang-then-succeed":
 			if count == 1 {
+				// Record the attempt before a timeout can interrupt simulated startup.
+				time.Sleep(300 * time.Millisecond)
 				time.Sleep(10 * time.Second)
 				os.Exit(1)
 			}

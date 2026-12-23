@@ -30,7 +30,7 @@ func controllerFixture(t *testing.T, keyAction string, dhcpOn bool) (*maasProvid
 	}
 	responses[selectionPath] = "[" + focal + "]"
 	delete(responses, selectionPath+"17/")
-	responses["version/"] = `{"version":"3.6.0","capabilities":[]}`
+	responses["version/"] = `{"version":"3.4.12","capabilities":[]}`
 	responses["spaces/2/"] = space
 	responses["fabrics/3/"] = fabric
 	responses["fabrics/"] = "[" + fabric + "]"
