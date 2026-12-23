@@ -29,6 +29,8 @@ def reconcile(profile):
     found = False
     complete = True
     identities = [image_identity(image) for image in resources]
+    if len({image_id for image_id, _, _ in identities}) != len(identities):
+        raise ValueError("duplicate resource ID")
     for image_id, name, arch in identities:
         if name != "ubuntu/noble" or arch != "amd64/ga-24.04":
             continue

@@ -26,7 +26,7 @@ class ImageTests(unittest.TestCase):
         self.imports = 0
         self.inspected = []
         fake = patch.object(images.subprocess, "run", side_effect=self.cli)
-        fake.start()
+        self.run_cli = fake.start()
         self.addCleanup(fake.stop)
 
     def cli(self, args, **kwargs):
@@ -77,6 +77,28 @@ class ImageTests(unittest.TestCase):
         self.details[17]["sets"] = {"new": COMPLETE}
         self.assertEqual(images.reconcile("admin"), "ready")
         self.assertEqual(self.imports, 1)
+
+    def test_duplicate_ids_stop_after_list_read(self):
+        jammy = dict(NOBLE, name="ubuntu/jammy")
+        arm = dict(SECOND, architecture="arm64/ga-24.04")
+        for rows in (
+            [NOBLE, NOBLE],
+            [NOBLE, jammy],
+            [jammy, NOBLE],
+            [jammy, jammy],
+            [jammy, dict(jammy, architecture="arm64/ga-24.04")],
+            [NOBLE, arm, arm],
+        ):
+            with self.subTest(rows=rows):
+                self.resources = rows
+                self.status = False
+                self.run_cli.reset_mock()
+                with self.assertRaises(ValueError):
+                    images.reconcile("admin")
+                self.assertEqual(
+                    [call.args[0] for call in self.run_cli.call_args_list],
+                    [["maas", "admin", "boot-resources", "read"]],
+                )
 
     def test_absent_or_unrelated(self):
         for resources in ([], [dict(NOBLE, name="ubuntu/jammy")],
