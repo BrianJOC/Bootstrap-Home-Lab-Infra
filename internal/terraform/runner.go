@@ -704,8 +704,35 @@ func equivalentStatePayload(localState, remoteState []byte) (bool, error) {
 	for _, snapshot := range []map[string]any{local, remote} {
 		delete(snapshot, "serial")
 		delete(snapshot, "terraform_version")
+		normalizeStateCheckResults(snapshot)
 	}
 	return reflect.DeepEqual(local, remote), nil
+}
+
+// Terraform may reorder the check_results list when state is pushed to the
+// HTTP backend. The checks themselves are significant, but their list order
+// is not, so compare them in canonical order.
+func normalizeStateCheckResults(snapshot map[string]any) {
+	raw, ok := snapshot["check_results"].([]any)
+	if !ok || len(raw) < 2 {
+		return
+	}
+	type entry struct {
+		key   string
+		value any
+	}
+	entries := make([]entry, 0, len(raw))
+	for _, item := range raw {
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return
+		}
+		entries = append(entries, entry{key: string(encoded), value: item})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	for i, item := range entries {
+		raw[i] = item.value
+	}
 }
 
 func copyTree(source, destination string) error {
