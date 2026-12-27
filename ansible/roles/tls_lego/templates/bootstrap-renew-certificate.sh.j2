@@ -29,8 +29,9 @@ export CLOUDFLARE_DNS_API_TOKEN_FILE=/etc/bootstrap-home-infra/cloudflare-dns-to
   --domains="*.$domain" \
   --domains="$domain" \
   --dns={{ lego_dns_provider | quote }} \
-  --dns.disable-cp \
-  --server={{ acme_server_url | quote }} \
+{% if lego_dns_disable_cp | bool %}  --dns.disable-cp \
+{% endif %}{% if lego_dns_provider == 'cloudflare' %}{% for resolver in lego_dns_resolvers %}  --dns.resolvers={{ resolver | quote }} \
+{% endfor %}{% endif %}  --server={{ acme_server_url | quote }} \
   --path="$stage/acme" \
   renew --days={{ certificate_renew_before_days | int }}
 unset CLOUDFLARE_DNS_API_TOKEN_FILE

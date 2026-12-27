@@ -299,6 +299,23 @@ func TestEquivalentStatePayloadAllowsOnlyWriterMetadataChanges(t *testing.T) {
 	}
 }
 
+func TestEquivalentStatePayloadIgnoresCheckResultOrdering(t *testing.T) {
+	local := []byte(`{"lineage":"same","serial":9,"check_results":[{"config_addr":"var.b","status":"pass"},{"config_addr":"var.a","status":"pass"}],"resources":[]}`)
+	remote := []byte(`{"lineage":"same","serial":10,"check_results":[{"config_addr":"var.a","status":"pass"},{"config_addr":"var.b","status":"pass"}],"resources":[]}`)
+	equivalent, err := equivalentStatePayload(local, remote)
+	if err != nil || !equivalent {
+		t.Fatalf("check result ordering should not change payload equivalence: equivalent=%t err=%v", equivalent, err)
+	}
+	remote = []byte(`{"lineage":"same","serial":10,"check_results":[{"config_addr":"var.a","status":"fail"},{"config_addr":"var.b","status":"pass"}],"resources":[]}`)
+	equivalent, err = equivalentStatePayload(local, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if equivalent {
+		t.Fatal("check result status drift was treated as equivalent")
+	}
+}
+
 func TestTerraformEnvReplacesSensitiveInheritedValues(t *testing.T) {
 	t.Setenv("TF_VAR_token", "old")
 	t.Setenv("TF_DATA_DIR", "old-data")
