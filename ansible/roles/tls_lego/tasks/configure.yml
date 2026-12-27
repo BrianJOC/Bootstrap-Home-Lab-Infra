@@ -95,7 +95,8 @@
     --domains=*.{{ internal_domain }}
     --domains={{ internal_domain }}
     --dns={{ lego_dns_provider }}
-    --dns.disable-cp
+    {% if lego_dns_disable_cp | bool %}--dns.disable-cp{% endif %}
+    {% if lego_dns_provider == 'cloudflare' %}{% for resolver in lego_dns_resolvers %}--dns.resolvers={{ resolver }} {% endfor %}{% endif %}
     --server={{ acme_server_url }}
     --path={{ cert_dir }}
     run
@@ -126,7 +127,8 @@
         --domains=*.{{ internal_domain }}
         --domains={{ internal_domain }}
         --dns={{ lego_dns_provider }}
-        --dns.disable-cp
+        {% if lego_dns_disable_cp | bool %}--dns.disable-cp{% endif %}
+        {% if lego_dns_provider == 'cloudflare' %}{% for resolver in lego_dns_resolvers %}--dns.resolvers={{ resolver }} {% endfor %}{% endif %}
         --server={{ acme_server_url }}
         --path={{ certificate_reconcile_workspace.path }}
         run

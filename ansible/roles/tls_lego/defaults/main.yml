@@ -24,6 +24,17 @@ cloudflare_api_base_url: "https://api.cloudflare.com"
 # DNS provider for lego. Use "cloudflare" for production.
 # Override to "httpreq" for testing with a mock HTTP endpoint.
 lego_dns_provider: "cloudflare"
+# Public recursive resolvers for DNS-01 apex-zone discovery in production.
+# The target's local Technitium is authoritative for internal_domain, so the
+# system resolver makes lego treat internal_domain as the apex instead of the
+# parent Cloudflare-managed zone. Not used with the httpreq test provider.
+lego_dns_resolvers:
+  - "1.1.1.1:53"
+  - "8.8.8.8:53"
+# Skip the propagation wait only for the local httpreq test provider.
+# Production Cloudflare waits for the TXT record to propagate before ACME
+# validation; disabling it races Let's Encrypt's resolver.
+lego_dns_disable_cp: "{{ lego_dns_provider != 'cloudflare' }}"
 # Endpoint for httpreq DNS provider (used when lego_dns_provider=httpreq).
 # The server must handle POST /present and POST /cleanup requests.
 lego_httpreq_endpoint: ""
